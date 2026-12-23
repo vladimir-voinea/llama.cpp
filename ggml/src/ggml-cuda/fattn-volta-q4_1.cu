@@ -42,8 +42,8 @@ static __device__ __forceinline__ void volta_fattn_dq_store_q4_1_half(
 #endif
 
 // Must be declared BEFORE #include "fattn-mma-f16.cuh" so flash_attn_load_tile picks it up.
-template <int nwarps, int stride_tile, bool oob_check, bool KV_indirection>
-struct flash_attn_load_tile_impl<32, nwarps, 64, 128, stride_tile, false, oob_check, false, KV_indirection, false, block_q4_1, half2> {
+template <int nwarps, int stride_tile, bool use_cp_async, bool oob_check, bool KV_indirection, bool use_swizzle>
+struct flash_attn_load_tile_impl<32, nwarps, 64, 128, stride_tile, use_cp_async, oob_check, false, KV_indirection, use_swizzle, block_q4_1, half2> {
     static __device__ __forceinline__ void load(
             const block_q4_1 * const __restrict__ KV,
             half2 * const __restrict__ tile_KV,

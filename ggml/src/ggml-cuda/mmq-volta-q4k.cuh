@@ -71,4 +71,15 @@ bool ggml_cuda_volta_q4k_dequant_repacked_f32(
     float * y,
     int64_t k,
     cudaStream_t stream);
+
+void ggml_cuda_volta_q4k_fwd_exact_k_f16(
+    const void * W_repacked,
+    const half * X_f16,
+    float * Y_f32,
+    int M, int N, int K,
+    cudaStream_t stream);
+
+bool ggml_cuda_volta_q4k_ensure_repacked(
+    ggml_backend_t backend,
+    const ggml_tensor * src0);
 #endif

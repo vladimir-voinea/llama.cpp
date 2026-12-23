@@ -86,6 +86,14 @@ struct llama_context {
     float * get_logits();
     float * get_logits_ith(int32_t i);
 
+    void  set_rl_capture_lse(bool enable) { rl_capture_lse = enable; }
+    bool  get_rl_capture_lse() const      { return rl_capture_lse; }
+    float get_rl_lse_ith    (int32_t i);
+    float get_rl_lp_pol_ith (int32_t i, llama_token tok);
+    bool  eval_rl_target_logprobs(const int32_t * batch_idxs, const llama_token * tgt_toks, int32_t n_queries, float * lp_out);
+    bool  rl_baton_step(const llama_rl_baton_episode * episodes, int32_t n_episodes, const llama_rl_baton_step_cfg * cfg, llama_rl_baton_step_result * out);
+    bool  rl_baton_fd_check(const llama_rl_baton_episode * ep, int32_t leg_len, float fd_eps, llama_rl_baton_fd_result * out);
+
     float * get_embeddings();
     float * get_embeddings_ith(int32_t i);
     float * get_embeddings_seq(llama_seq_id seq_id);
@@ -406,6 +414,15 @@ private:
     };
 
     sampling_info sampling;
+
+    // RL full-vocab LSE capture (Volta Baton RL M1)
+    bool                 rl_capture_lse         = false;
+    std::vector<float>   rl_lse;
+    std::vector<int32_t> rl_row_to_dev;
+    ggml_tensor *        rl_last_t_logits       = nullptr;
+    ggml_backend_t       rl_last_logits_backend = nullptr;
+    int32_t              rl_last_outputs_base   = 0;
+    int32_t              rl_last_n_outputs      = 0;
 
     // sequence embeddings output (map of [n_embd] vectors)
     // populated only when pooling_type != LLAMA_POOLING_TYPE_NONE

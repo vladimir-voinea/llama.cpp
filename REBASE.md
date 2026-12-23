@@ -1,0 +1,57 @@
+# Sovereign `llama.cpp` — Modular Fork & Rebase Guide
+
+`sovereign/main` is our unified, rebase-friendly `llama.cpp` fork carrying hardware acceleration kernels and the native C++/CUDA Baton-chunked RL training engine across heterogeneous GPUs:
+
+- **`gpu1` (Tesla V100-SXM2-32GB, `sm_70` + Quadro K620 `sm_50`):** `Muse-Glimmer-1.5-30B` (`Q4_K` + DFlash-2 + `mmproj`) inference & Baton RL backward.
+- **`dgx5` (NVIDIA GB10, `sm_121`):** `Mistral 5 Nano` (`nemochonk.cpp`, 95B-A7B MXFP4 + MTP + Pixtral `mmproj`) inference & Baton RL backward.
+
+## Clean Commit Stack (Branched off `origin/master`)
+
+Keep every customization strictly isolated in linear, topic-scoped commits on top of upstream `origin/master` so rebasing onto new upstream `ggml-org/llama.cpp` releases is mechanical and conflict-free:
+
+1. **`hw/volta-sm70`** — Volta `sm_70` inference kernels (`mmq-volta-q4k.{cu,cuh}`, `fattn-volta-q4_1.{cu,cuh}`) and `cc == GGML_CUDA_CC_VOLTA`-guarded hooks in `ggml/src/ggml-cuda/` (zero impact on `sm_121` / `sm_80` / `sm_90`).
+2. **`baton/core-and-glimmer`** — Modular Baton RL stack:
+   - **Architecture-agnostic core (`baton-core`):**
+     - `ggml/src/ggml-cuda/volta-rl-lse.{cuh,cu}` (exact full-vocab LSE + DFlash-safe GPU logits snapshot)
+     - `ggml/src/ggml-cuda/volta-rl-bwd-ops.{cuh,cu}` (RMSNorm/RoPE/SwiGLU/gate backward, chunked softcap TIS LM-head, dynamic loss-scaled FP32 AdamW, batch-invariant `uint4` FP16 LoRA GEMM)
+     - `include/llama.h`, `src/llama-adapter.{h,cpp}`, `src/llama-context.{h,cpp}`, `common/sampling.{h,cpp}`
+     - `tools/server/{server.cpp,server-task.{h,cpp},server-context.{h,cpp},server-schema.cpp}` (`/rl/rollout`, `/rl/teacher_lp`, `/rl/lora/{init,load,export}`, `/rl/steering/set`, `/rl/baton_step`, `/rl/baton_fd_check`)
+     - `scripts/llama_cpp_baton_client.py`, `scripts/test_m3_baton_step.py`
+   - **Glimmer architecture backend (`baton-arch-glimmer`):**
+     - `ggml/src/ggml-cuda/volta-rl-bwd-q4k.{cuh,cu}`, `volta-rl-bwd-fattn.{cuh,cu}`, `volta-rl-baton.{cuh,cu}`
+3. **`hw/gb10-sm121` (Phase 2)** — GB10 `sm_121` NemoChonk inference optimizations (isolated, guarded by `cc >= 1200`).
+4. **`baton/arch-nemochonk` (Phase 3)** — NemoChonk Baton RL backward (`MXFP4` MoE, GDP `r=3` Householder, DSA sparse-MQA) plugging into the exact same `llama_rl_baton_step` / `/rl/baton_step` dispatcher.
+
+## Rebase Workflow (New Upstream Release)
+
+```bash
+git fetch origin master
+git checkout sovereign/main
+git rebase origin/master
+```
+
+Because custom kernels and Baton engines live in dedicated `volta-rl-*.{cu,cuh}` / `mmq-volta-q4k.{cu,cuh}` / `fattn-volta-q4_1.{cu,cuh}` files, any upstream merge conflict is confined to 1–3 dispatch hook lines in `fusion.cu`, `mm.cu`, `ggml-cuda.cu`, or `server-context.cpp`.
+
+## Hardware Build Commands
+
+### `dgx5` (NVIDIA GB10, ARM64, CUDA 13.0, `sm_121`)
+```bash
+CUDA_MPS_PIPE_DIRECTORY=/tmp/nomps PATH=/usr/local/cuda/bin:$PATH cmake -B build -G Ninja \
+  -DGGML_CUDA=ON \
+  -DGGML_CUDA_GRAPHS=ON \
+  -DCMAKE_CUDA_ARCHITECTURES="121a"
+CUDA_MPS_PIPE_DIRECTORY=/tmp/nomps PATH=/usr/local/cuda/bin:$PATH cmake --build build --target llama-server llama-bench -j16
+```
+
+### `gpu1` (Tesla V100-SXM2-32GB `sm_70` + Quadro K620 `sm_50`)
+```bash
+cmake -B build \
+  -DGGML_CUDA=ON \
+  -DGGML_CUDA_GRAPHS=ON \
+  -DCMAKE_CUDA_ARCHITECTURES="70;50"
+cmake --build build --target llama-server -j2
+```
+
+## Mandatory Post-Rebase Verification Gates
+- **Production Inference (no `VOLTA_RL_EXACT_K`):** `gate.py --skip-needles` -> `GATE GREEN` (5/5).
+- **Baton RL Parity (`VOLTA_RL_EXACT_K=1`):** `test_m3_baton_step.py` -> 52L FD `max_rel_err < 5e-3`, DFlash-2 & `B != 0` LoRA `rollout` vs `teacher_lp` **`0.00000000`**, 10-step live RL convergence, `VmSwap = 0`.

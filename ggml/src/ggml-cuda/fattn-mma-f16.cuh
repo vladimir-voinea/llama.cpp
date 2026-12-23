@@ -108,6 +108,9 @@ static constexpr __host__ __device__ fattn_mma_config ggml_cuda_fattn_mma_get_co
     GGML_CUDA_FATTN_MMA_CONFIG_CASE(576, 512, 32, 128, 2,  32, 160, 128, 128, 1, false);
     GGML_CUDA_FATTN_MMA_CONFIG_CASE(576, 512, 64, 256, 1,  32, 160, 128, 128, 1, false);
 
+    // Allow Volta Q4_1 ncols=128 (8x16) TU to compile cleanly on sm_80..sm_121 targets
+    GGML_CUDA_FATTN_MMA_CONFIG_CASE(128, 128, 128, 256, 1,  64,  64,  64,  64, 1, true);
+
     return fattn_mma_config(32, 1, 0, 0, 0, 0, 0, false);
 }
 

@@ -32,6 +32,13 @@ enum server_task_type {
     SERVER_TASK_TYPE_GET_LORA,
     SERVER_TASK_TYPE_SET_LORA,
     SERVER_TASK_TYPE_TTS,
+    SERVER_TASK_TYPE_RL_LORA_INIT,
+    SERVER_TASK_TYPE_RL_LORA_LOAD,
+    SERVER_TASK_TYPE_RL_LORA_EXPORT,
+    SERVER_TASK_TYPE_RL_STEERING_SET,
+    SERVER_TASK_TYPE_RL_TEACHER_LP,
+    SERVER_TASK_TYPE_RL_BATON_STEP,
+    SERVER_TASK_TYPE_RL_BATON_FD_CHECK,
 };
 
 // TODO: change this to more generic "response_format" to replace the "format_response_*" in server-common
@@ -104,6 +111,7 @@ struct task_params {
 
     bool timings_per_token   = false;
     bool post_sampling_probs = false;
+    bool rl_logprobs         = false;
 
     struct common_params_sampling sampling;
     struct common_params_speculative speculative;
@@ -251,7 +259,10 @@ struct server_task {
     decision decision;
 
     // used by SERVER_TASK_TYPE_SET_LORA
-    std::map<int, float> set_lora; // mapping adapter ID -> scale
+    std::map<int, float> set_lora;
+
+    // used by SERVER_TASK_TYPE_RL_*
+    json rl_payload; // mapping adapter ID -> scale
 
     // used by SERVER_TASK_TYPE_TTS
     mtmd_helper::gen_audio::inp tts_inp;
@@ -397,6 +408,8 @@ using server_task_result_ptr = std::unique_ptr<server_task_result>;
 struct completion_token_output {
     llama_token tok;
     float prob;
+    float rl_lp_pol = 0.0f;
+    float rl_lp_smp = 0.0f;
     std::string text_to_send;
     struct prob_info {
         llama_token tok;
@@ -434,6 +447,10 @@ struct server_task_result_cmpl_final : server_task_result {
     stop_type stop = STOP_TYPE_NONE;
 
     bool post_sampling_probs;
+    bool rl_logprobs = false;
+    uint64_t rl_lora_version = 0;
+    std::vector<float> rl_lp_pol;
+    std::vector<float> rl_lp_smp;
     std::vector<completion_token_output> probs_output;
     std::vector<std::string>  response_fields;
 
@@ -707,3 +724,14 @@ struct server_task_result_router : server_task_result {
         return new server_task_result_router(*this);
     }
 };
+
+struct server_task_result_rl_json : server_task_result {
+    json data;
+
+    virtual json to_json() override {
+        return data;
+    }
+};
+
+std::string rl_base64_encode(const void * data, size_t nbytes);
+std::vector<uint8_t> rl_base64_decode(const std::string & b64);

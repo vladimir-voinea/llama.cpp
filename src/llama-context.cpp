@@ -1451,6 +1451,94 @@ float * llama_context::get_logits_ith(int32_t i) {
     }
 }
 
+float llama_context::get_rl_lse_ith(int32_t i) {
+    output_reorder();
+    const int64_t j = output_resolve_row(i);
+    if (j < 0 || (size_t) j >= rl_lse.size()) {
+        return 0.0f;
+    }
+    return rl_lse[(size_t) j];
+}
+
+float llama_context::get_rl_lp_pol_ith(int32_t i, llama_token tok) {
+    float out_lp = 0.0f;
+    if (eval_rl_target_logprobs(&i, &tok, 1, &out_lp)) {
+        return out_lp;
+    }
+    return 0.0f;
+}
+
+bool llama_context::eval_rl_target_logprobs(
+        const int32_t * batch_idxs,
+        const llama_token * tgt_toks,
+        int32_t n_queries,
+        float * lp_out) {
+    if (!batch_idxs || !tgt_toks || !lp_out || n_queries <= 0) {
+        return false;
+    }
+    output_reorder();
+    const int32_t n_vocab = model.vocab.n_tokens();
+
+    std::vector<int32_t> dev_rows;
+    std::vector<int32_t> dev_toks;
+    std::vector<float>   dev_lses;
+    dev_rows.reserve((size_t) n_queries);
+    dev_toks.reserve((size_t) n_queries);
+    dev_lses.reserve((size_t) n_queries);
+
+    bool all_in_last_dev = (rl_last_t_logits != nullptr && rl_last_logits_backend != nullptr && rl_last_n_outputs > 0);
+    for (int32_t q = 0; q < n_queries; ++q) {
+        const int64_t j = output_resolve_row(batch_idxs[q]);
+        if (j < 0 || (size_t) j >= rl_lse.size()) {
+            return false;
+        }
+        const int32_t dev_j   = ((size_t) j < rl_row_to_dev.size()) ? rl_row_to_dev[(size_t) j] : (int32_t) j;
+        const int32_t local_r = dev_j - rl_last_outputs_base;
+        if (local_r < 0 || local_r >= rl_last_n_outputs) {
+            all_in_last_dev = false;
+        }
+        dev_rows.push_back(local_r);
+        dev_toks.push_back((int32_t) tgt_toks[q]);
+        dev_lses.push_back(rl_lse[(size_t) j]);
+    }
+
+    if (all_in_last_dev) {
+        using rl_gather_fn_t = bool (*)(ggml_backend_t, const ggml_tensor *, const float *, const int32_t *, const int32_t *, int, float *);
+        auto * reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(rl_last_logits_backend));
+        auto fn_g = reg ? (rl_gather_fn_t) ggml_backend_reg_get_proc_address(reg, "ggml_cuda_rl_gather_lp_pol") : nullptr;
+        if (fn_g && fn_g(rl_last_logits_backend, rl_last_t_logits, dev_lses.data(), dev_rows.data(), dev_toks.data(), n_queries, lp_out)) {
+            return true;
+        }
+        // Generic backend 4-byte scalar read fallback
+        for (int32_t q = 0; q < n_queries; ++q) {
+            const int32_t tok = dev_toks[q];
+            if (tok < 0 || tok >= n_vocab) {
+                lp_out[q] = 0.0f;
+                continue;
+            }
+            float raw_lg = 0.0f;
+            const size_t off = ((size_t) dev_rows[q] * (size_t) n_vocab + (size_t) tok) * sizeof(float);
+            ggml_backend_tensor_get(rl_last_t_logits, &raw_lg, off, sizeof(float));
+            lp_out[q] = raw_lg - dev_lses[q];
+        }
+        return true;
+    }
+
+    if (logits.data != nullptr) {
+        for (int32_t q = 0; q < n_queries; ++q) {
+            const int64_t j = output_resolve_row(batch_idxs[q]);
+            const int32_t tok = (int32_t) tgt_toks[q];
+            if (tok >= 0 && tok < n_vocab) {
+                lp_out[q] = logits.data[j * n_vocab + tok] - rl_lse[(size_t) j];
+            } else {
+                lp_out[q] = 0.0f;
+            }
+        }
+        return true;
+    }
+    return false;
+}
+
 float * llama_context::get_embeddings() {
     output_reorder();
 
@@ -2706,6 +2794,15 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     }
 
     int64_t n_outputs_prev = 0;
+    if (rl_capture_lse) {
+        rl_lse.assign((size_t) std::max<int64_t>(0, n_outputs_all), 0.0f);
+        rl_row_to_dev.resize((size_t) std::max<int64_t>(0, n_outputs_all));
+        for (size_t k = 0; k < rl_row_to_dev.size(); ++k) rl_row_to_dev[k] = (int32_t) k;
+        rl_last_t_logits       = nullptr;
+        rl_last_logits_backend = nullptr;
+        rl_last_outputs_base   = 0;
+        rl_last_n_outputs      = 0;
+    }
     int64_t n_tokens_prev  = 0;
 
     // ordering for the layer input device buffer
@@ -2811,8 +2908,37 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
         auto * t_embd_span = cparams.embeddings && ubatch.span ? res->get_embd_span() : nullptr;
 
+        // RL full-vocab LSE capture on GPU (runs before top-k truncation even when backend sampling is active)
+        if (rl_capture_lse && t_logits && n_outputs > 0) {
+            ggml_backend_t backend_res = ggml_backend_sched_get_tensor_backend(sched.get(), t_logits);
+            GGML_ASSERT(backend_res != nullptr);
+            using rl_lse_fn_t = bool (*)(ggml_backend_t, const ggml_tensor *, int, float *, const int32_t *, float *);
+            auto * reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend_res));
+            auto fn_lse = reg ? (rl_lse_fn_t) ggml_backend_reg_get_proc_address(reg, "ggml_cuda_rl_full_vocab_lse") : nullptr;
+            bool ok_lse = false;
+            if (fn_lse) {
+                ok_lse = fn_lse(backend_res, t_logits, (int) n_outputs, rl_lse.data() + n_outputs_prev, nullptr, nullptr);
+            }
+            if (!ok_lse) {
+                // CPU fallback
+                std::vector<float> row_tmp((size_t) n_vocab);
+                for (int64_t r = 0; r < n_outputs; ++r) {
+                    ggml_backend_tensor_get(t_logits, row_tmp.data(), (size_t)(r * n_vocab) * sizeof(float), (size_t)n_vocab * sizeof(float));
+                    float mx = -INFINITY;
+                    for (uint32_t v = 0; v < n_vocab; ++v) mx = std::max(mx, row_tmp[v]);
+                    double s = 0.0;
+                    for (uint32_t v = 0; v < n_vocab; ++v) s += std::exp((double)(row_tmp[v] - mx));
+                    rl_lse[(size_t)(n_outputs_prev + r)] = mx + (float)std::log(s);
+                }
+            }
+            rl_last_t_logits       = t_logits;
+            rl_last_logits_backend = backend_res;
+            rl_last_outputs_base   = (int32_t) n_outputs_prev;
+            rl_last_n_outputs      = (int32_t) n_outputs;
+        }
+
         // extract logits
-        if (logits.data && t_logits && n_outputs > 0 && needs_raw_logits(ubatch, sampling.samplers)) {
+        if (logits.data && t_logits && n_outputs > 0 && (needs_raw_logits(ubatch, sampling.samplers) || (rl_capture_lse && n_outputs_all > n_outputs))) {
             ggml_backend_t backend_res = ggml_backend_sched_get_tensor_backend(sched.get(), t_logits);
             GGML_ASSERT(backend_res != nullptr);
             GGML_ASSERT(logits.data != nullptr);
@@ -3230,6 +3356,13 @@ void llama_context::output_reorder() {
             for (uint64_t k = 0; k < n_vocab; k++) {
                 std::swap(logits.data[i0*n_vocab + k], logits.data[i1*n_vocab + k]);
             }
+        }
+
+        if (i0 < rl_lse.size() && i1 < rl_lse.size()) {
+            std::swap(rl_lse[i0], rl_lse[i1]);
+        }
+        if (i0 < rl_row_to_dev.size() && i1 < rl_row_to_dev.size()) {
+            std::swap(rl_row_to_dev[i0], rl_row_to_dev[i1]);
         }
 
         if (embd.size > 0) {
@@ -5193,6 +5326,290 @@ float * llama_get_logits_ith(llama_context * ctx, int32_t i) {
     }
 
     return res;
+}
+
+void llama_set_rl_capture_lse(struct llama_context * ctx, bool enable) {
+    if (ctx) ctx->set_rl_capture_lse(enable);
+}
+
+bool llama_get_rl_capture_lse(const struct llama_context * ctx) {
+    return ctx ? ctx->get_rl_capture_lse() : false;
+}
+
+float llama_get_rl_lse_ith(struct llama_context * ctx, int32_t i) {
+    ctx->synchronize();
+    return ctx->get_rl_lse_ith(i);
+}
+
+float llama_get_rl_lp_pol_ith(struct llama_context * ctx, int32_t i, llama_token tok) {
+    ctx->synchronize();
+    return ctx->get_rl_lp_pol_ith(i, tok);
+}
+
+bool llama_eval_rl_target_logprobs(
+        struct llama_context * ctx,
+        const int32_t * batch_idxs,
+        const llama_token * tgt_toks,
+        int32_t n_queries,
+        float * lp_out) {
+    ctx->synchronize();
+    return ctx->eval_rl_target_logprobs(batch_idxs, tgt_toks, n_queries, lp_out);
+}
+
+// ===========================================================================
+// M3: Native C++/CUDA 52-Layer Baton-Chunked RL Backward Bridge
+// ===========================================================================
+
+namespace {
+struct vb_layer_desc {
+    const void * w_q4k[8];
+    int          w_M[8];
+    int          w_K[8];
+    const float * attn_norm;
+    const float * attn_post_norm;
+    const float * attn_q_norm;
+    const float * attn_k_norm;
+    const float * ffn_norm;
+    const float * ffn_post_norm;
+    void *  lora_a[8];
+    void *  lora_b[8];
+    int     lora_r[8];
+    float   lora_scale[8];
+    const float * cvec;
+    int is_swa;
+    int apply_rope;
+};
+
+struct vb_model_desc {
+    int   n_layer;
+    int   D;
+    int   I;
+    int   H;
+    int   H_kv;
+    int   Hd;
+    int   V;
+    int   n_swa;
+    float rms_eps;
+    float post_norm_eps;
+    float rope_theta;
+    float logit_scale;
+    float softcap;
+    const void  * tok_embd_q4k;
+    const float * output_norm;
+    const void  * output_w_q4k;
+    uint64_t lora_version;
+    const vb_layer_desc * layers;
+};
+} // namespace
+
+static bool build_vb_model_desc(
+        const llama_model & model,
+        const llama_adapter_loras * loras,
+        const llama_adapter_cvec * cvec,
+        ggml_backend_t backend,
+        std::vector<vb_layer_desc> & layer_descs,
+        vb_model_desc & out_desc,
+        llama_adapter_lora *& out_active_lora,
+        char * err_buf,
+        size_t err_cap)
+{
+    out_active_lora = nullptr;
+    if (model.arch != LLM_ARCH_MUSE_GLIMMER) {
+        snprintf(err_buf, err_cap, "Volta Baton RL currently supports LLM_ARCH_MUSE_GLIMMER only");
+        return false;
+    }
+    if (!backend) {
+        snprintf(err_buf, err_cap, "no CUDA backend found for model output");
+        return false;
+    }
+    auto * reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
+    using ensure_repack_fn_t = bool (*)(ggml_backend_t, const ggml_tensor *);
+    auto fn_repack = reg ? (ensure_repack_fn_t) ggml_backend_reg_get_proc_address(reg, "ggml_cuda_volta_q4k_ensure_repacked") : nullptr;
+    if (!fn_repack) {
+        snprintf(err_buf, err_cap, "ggml_cuda_volta_q4k_ensure_repacked proc not available");
+        return false;
+    }
+
+    if (!model.tok_embd || model.tok_embd->type != GGML_TYPE_Q4_K ||
+        !model.output || model.output->type != GGML_TYPE_Q4_K ||
+        !model.output_norm || model.output_norm->type != GGML_TYPE_F32) {
+        snprintf(err_buf, err_cap, "unexpected tok_embd/output/output_norm tensor types (require Q4_K + F32 norms)");
+        return false;
+    }
+    if (!fn_repack(backend, model.output)) {
+        snprintf(err_buf, err_cap, "failed to repack model.output to tile_q4k_r32");
+        return false;
+    }
+
+    // Find active RL LoRA adapter (first non-null with non-zero scale)
+    float active_scale = 0.0f;
+    if (loras) {
+        for (const auto & kv : *loras) {
+            if (kv.first && kv.second != 0.0f) {
+                out_active_lora = kv.first;
+                active_scale    = kv.second;
+                break;
+            }
+        }
+    }
+
+    const int n_layer = (int) model.hparams.n_layer();
+    layer_descs.assign((size_t) n_layer, vb_layer_desc{});
+
+    for (int il = 0; il < n_layer; ++il) {
+        const auto & L = model.layers[il];
+        auto & D = layer_descs[il];
+        ggml_tensor * ws[8] = {
+            L.wq, L.wk, L.wv, L.wqkv_gate, L.wo,
+            L.ffn_gate, L.ffn_up, L.ffn_down
+        };
+        for (int p = 0; p < 8; ++p) {
+            if (!ws[p] || ws[p]->type != GGML_TYPE_Q4_K) {
+                snprintf(err_buf, err_cap, "layer %d proj %d is not Q4_K", il, p);
+                return false;
+            }
+            if (!fn_repack(backend, ws[p])) {
+                snprintf(err_buf, err_cap, "failed to repack layer %d proj %d", il, p);
+                return false;
+            }
+            D.w_q4k[p] = ws[p]->data;
+            D.w_K[p]   = (int) ws[p]->ne[0];
+            D.w_M[p]   = (int) ws[p]->ne[1];
+            D.lora_a[p]     = nullptr;
+            D.lora_b[p]     = nullptr;
+            D.lora_r[p]     = 0;
+            D.lora_scale[p] = 0.0f;
+            if (out_active_lora) {
+                if (auto * lw = out_active_lora->get_weight(ws[p])) {
+                    if (lw->a && lw->b && lw->a->type == GGML_TYPE_F16 && lw->b->type == GGML_TYPE_F16) {
+                        D.lora_a[p]     = lw->a->data;
+                        D.lora_b[p]     = lw->b->data;
+                        D.lora_r[p]     = (int) lw->b->ne[0];
+                        D.lora_scale[p] = lw->get_scale(out_active_lora->alpha, active_scale);
+                    }
+                }
+            }
+        }
+        D.attn_norm      = (const float *) L.attn_norm->data;
+        D.attn_post_norm = (const float *) L.attn_post_norm->data;
+        D.attn_q_norm    = (const float *) L.attn_q_norm->data;
+        D.attn_k_norm    = (const float *) L.attn_k_norm->data;
+        D.ffn_norm       = (const float *) L.ffn_norm->data;
+        D.ffn_post_norm  = (const float *) L.ffn_post_norm->data;
+
+        ggml_tensor * cv = cvec ? cvec->tensor_for(il) : nullptr;
+        D.cvec       = (cv && cv->type == GGML_TYPE_F32) ? (const float *) cv->data : nullptr;
+        D.is_swa     = model.hparams.is_swa(il) ? 1 : 0;
+        D.apply_rope = model.hparams.is_swa(il) ? 1 : 0;
+    }
+
+    out_desc.n_layer       = n_layer;
+    out_desc.D             = (int) model.hparams.n_embd;
+    out_desc.I             = (int) model.hparams.n_ff(0);
+    out_desc.H             = (int) model.hparams.n_head(0);
+    out_desc.H_kv          = (int) model.hparams.n_head_kv(0);
+    out_desc.Hd            = (int) model.hparams.n_embd_head_k();
+    out_desc.V             = (int) model.vocab.n_tokens();
+    out_desc.n_swa         = (int) model.hparams.n_swa;
+    out_desc.rms_eps       = model.hparams.f_norm_rms_eps;
+    out_desc.post_norm_eps = 1e-8f;
+    out_desc.rope_theta    = model.hparams.rope_freq_base_train_swa;
+    out_desc.logit_scale   = model.hparams.f_logit_scale;
+    out_desc.softcap       = model.hparams.f_final_logit_softcapping;
+    out_desc.tok_embd_q4k  = model.tok_embd->data;
+    out_desc.output_norm   = (const float *) model.output_norm->data;
+    out_desc.output_w_q4k  = model.output->data;
+    out_desc.lora_version  = out_active_lora ? out_active_lora->version : 0;
+    out_desc.layers        = layer_descs.data();
+    return true;
+}
+
+bool llama_context::rl_baton_step(
+        const llama_rl_baton_episode * episodes,
+        int32_t n_episodes,
+        const llama_rl_baton_step_cfg * cfg,
+        llama_rl_baton_step_result * out) {
+    if (!out) return false;
+    memset(out, 0, sizeof(*out));
+    synchronize();
+
+    ggml_backend_dev_t dev = model.dev_output();
+    ggml_backend_t backend = dev ? backend_from_dev(dev) : nullptr;
+    if (!backend) {
+        snprintf(out->err, sizeof(out->err), "no GPU backend for model output");
+        return false;
+    }
+    auto * reg = ggml_backend_dev_backend_reg(dev);
+    using step_fn_t = bool (*)(ggml_backend_t, const vb_model_desc *, const llama_rl_baton_episode *, int32_t, const llama_rl_baton_step_cfg *, llama_rl_baton_step_result *);
+    auto fn_step = reg ? (step_fn_t) ggml_backend_reg_get_proc_address(reg, "ggml_cuda_rl_baton_step") : nullptr;
+    if (!fn_step) {
+        snprintf(out->err, sizeof(out->err), "ggml_cuda_rl_baton_step proc not found");
+        return false;
+    }
+
+    std::vector<vb_layer_desc> layer_descs;
+    vb_model_desc mdesc{};
+    llama_adapter_lora * active_lora = nullptr;
+    if (!build_vb_model_desc(model, loras.get(), cvec.get(), backend, layer_descs, mdesc, active_lora, out->err, sizeof(out->err))) {
+        return false;
+    }
+
+    const bool ok = fn_step(backend, &mdesc, episodes, n_episodes, cfg, out);
+    if (ok && cfg && cfg->do_step && !out->found_inf && active_lora) {
+        active_lora->version += 1;
+    }
+    return ok;
+}
+
+bool llama_context::rl_baton_fd_check(
+        const llama_rl_baton_episode * ep,
+        int32_t leg_len,
+        float fd_eps,
+        llama_rl_baton_fd_result * out) {
+    if (!out) return false;
+    memset(out, 0, sizeof(*out));
+    synchronize();
+
+    ggml_backend_dev_t dev = model.dev_output();
+    ggml_backend_t backend = dev ? backend_from_dev(dev) : nullptr;
+    if (!backend) {
+        snprintf(out->err, sizeof(out->err), "no GPU backend for model output");
+        return false;
+    }
+    auto * reg = ggml_backend_dev_backend_reg(dev);
+    using fd_fn_t = bool (*)(ggml_backend_t, const vb_model_desc *, const llama_rl_baton_episode *, int32_t, float, llama_rl_baton_fd_result *);
+    auto fn_fd = reg ? (fd_fn_t) ggml_backend_reg_get_proc_address(reg, "ggml_cuda_rl_baton_fd_check") : nullptr;
+    if (!fn_fd) {
+        snprintf(out->err, sizeof(out->err), "ggml_cuda_rl_baton_fd_check proc not found");
+        return false;
+    }
+
+    std::vector<vb_layer_desc> layer_descs;
+    vb_model_desc mdesc{};
+    llama_adapter_lora * active_lora = nullptr;
+    if (!build_vb_model_desc(model, loras.get(), cvec.get(), backend, layer_descs, mdesc, active_lora, out->err, sizeof(out->err))) {
+        return false;
+    }
+
+    return fn_fd(backend, &mdesc, ep, leg_len, fd_eps, out);
+}
+
+bool llama_rl_baton_step(
+        struct llama_context * ctx,
+        const struct llama_rl_baton_episode * episodes,
+        int32_t n_episodes,
+        const struct llama_rl_baton_step_cfg * cfg,
+        struct llama_rl_baton_step_result * out) {
+    return ctx->rl_baton_step(episodes, n_episodes, cfg, out);
+}
+
+bool llama_rl_baton_fd_check(
+        struct llama_context * ctx,
+        const struct llama_rl_baton_episode * ep,
+        int32_t leg_len,
+        float fd_eps,
+        struct llama_rl_baton_fd_result * out) {
+    return ctx->rl_baton_fd_check(ep, leg_len, fd_eps, out);
 }
 
 float * llama_get_embeddings(llama_context * ctx) {

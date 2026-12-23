@@ -1,3 +1,4 @@
+#include "ggml-backend-impl.h"
 #include "mmq-volta-q4k.cuh"
 #include "convert.cuh"
 
@@ -2506,6 +2507,15 @@ static inline bool volta_q4k_fused_sk_enabled() {
     return en != 0;
 }
 
+static inline bool volta_rl_exact_k_enabled() {
+    static int en = -1;
+    if (en < 0) {
+        const char * e = std::getenv("VOLTA_RL_EXACT_K");
+        en = (e && e[0] == '1') ? 1 : 0;
+    }
+    return en != 0;
+}
+
 static inline bool volta_q4k_b16_cache_enabled() {
     static int en = -1;
     if (en < 0) {
@@ -2597,8 +2607,17 @@ static void dispatch_volta_q4k_repacked(
     const bool use_fused = volta_q4k_fused_sk_enabled();
     uint32_t * sem = get_sk_sem(ctx.device, stream);
 
+    const bool exact_k = volta_rl_exact_k_enabled();
     if (N == 1) {
-        const int actual_sk = pick_sk_v2(gm, 1, nb_row, M, N, 640, sp);
+        if constexpr (std::is_same_v<BType, half>) {
+            if (exact_k) {
+                set_bk128_smem_carveout(ctx.device);
+                volta_q4k_repacked_hmma_bk128_kernel<1, 8, 0><<<dim3(gm, 1), 128, 0, stream>>>(
+                    dAR, dB, dC, M, N, K, nb_row, nb_row);
+                return;
+            }
+        }
+        const int actual_sk = exact_k ? 1 : pick_sk_v2(gm, 1, nb_row, M, N, 640, sp);
         if (actual_sk == 1) {
             volta_q4k_repacked_dp4a_gemv_kernel<BType, 4, 0><<<gm, 128, 0, stream>>>(
                 dAR, dB, dC, M, K, nb_row, nb_row);
@@ -2627,7 +2646,7 @@ static void dispatch_volta_q4k_repacked(
         constexpr int PQ = decltype(pq_t)::value;
         constexpr bool PB = decltype(pb_t)::value;
         constexpr int NTHR = WM * WN * 32;
-        const int actual_sk = pick_sk_v2(gm, gn, nb_row, M, N, slots, sp);
+        const int actual_sk = exact_k ? 1 : pick_sk_v2(gm, gn, nb_row, M, N, slots, sp);
         if (actual_sk == 1) {
             volta_q4k_repacked_hmma_kernel<BType, WM, WN, WT, 0, MB, PQ, PB><<<dim3(gm, gn), NTHR, 0, stream>>>(
                 dAR, dB, dC, M, N, K, nb_row, nb_row);
@@ -2653,7 +2672,7 @@ static void dispatch_volta_q4k_repacked(
             constexpr int WT = decltype(wt_t)::value;
             constexpr int MB = decltype(mb_t)::value;
             set_bk128_smem_carveout(ctx.device);
-            const int actual_sk = pick_sk_v2(gm, 1, nb_row, M, N, slots, sp);
+            const int actual_sk = exact_k ? 1 : pick_sk_v2(gm, 1, nb_row, M, N, slots, sp);
             if (actual_sk == 1) {
                 volta_q4k_repacked_hmma_bk128_kernel<WT, MB, 0><<<dim3(gm, 1), 128, 0, stream>>>(
                     dAR, dB, dC, M, N, K, nb_row, nb_row);
@@ -2708,6 +2727,10 @@ static void dispatch_volta_q4k_repacked(
         set_prefill_smem_carveout(ctx.device);
         auto pick_sk_p = [&](int gm_p, int gn_p, int slots, int & out_sp) -> int {
             int best_sk = 1, best_sp = nb_row;
+            if (exact_k) {
+                out_sp = nb_row;
+                return 1;
+            }
             const int base_blocks = gm_p * gn_p;
             const int sk_cap = (M <= 512) ? 6 : 3;
             const int sp_min = (M <= 512) ? 4 : 8;
@@ -2970,7 +2993,7 @@ void ggml_cuda_mul_mat_volta_q4k(
         const tile_q4k_r32 * dAR = reinterpret_cast<const tile_q4k_r32 *>(src0->data);
         if (src1->type == GGML_TYPE_F16) {
             dispatch_volta_q4k_repacked<half>(ctx, src1, dAR, reinterpret_cast<const half *>(src1->data), dC, M, N, K, nb_row, stream);
-        } else if (N >= 2 && N <= 64 && (K & 7) == 0) {
+        } else if (N >= (volta_rl_exact_k_enabled() ? 1 : 2) && N <= 64 && (K & 7) == 0) {
             ggml_cuda_pool_alloc<half> b_half;
             const half * dBh = volta_q4k_get_small_b16(ctx, src1, N, K, stream, b_half);
             dispatch_volta_q4k_repacked<half>(ctx, src1, dAR, dBh, dC, M, N, K, nb_row, stream);
@@ -3332,7 +3355,7 @@ bool ggml_cuda_should_use_volta_q4k_swiglu(
     const ggml_tensor * dst,
     int cc)
 {
-    if (!volta_q4k_fused_swiglu_enabled() || cc != GGML_CUDA_CC_VOLTA) {
+    if (!volta_q4k_fused_swiglu_enabled() || volta_rl_exact_k_enabled() || cc != GGML_CUDA_CC_VOLTA) {
         return false;
     }
     if (gate_w == nullptr || up_w == nullptr || src1 == nullptr || dst == nullptr) {
@@ -3485,7 +3508,7 @@ bool ggml_cuda_mul_mat_volta_q4k_multi_mm(
 
     const int slots = (N <= 8) ? 640 : (N <= 16) ? 480 : (N <= 24) ? 400 : 320;
     int sp = nb_row;
-    int actual_sk = pick_sk_v2(gm, 1, nb_row, M_tot, N, slots, sp);
+    int actual_sk = volta_rl_exact_k_enabled() ? 1 : pick_sk_v2(gm, 1, nb_row, M_tot, N, slots, sp);
     // For N=32, gm=68, nb_row=26: pick_sk_v2 with slots=320 picks sk=5 (4.70ms)!
     // Ensure actual_sk >= 1 (ws holds actual_sk * N * M_tot floats)
     const int64_t tot = (int64_t)N * M_tot;
@@ -3586,4 +3609,79 @@ void ggml_cuda_mul_mat_volta_q4k(
     GGML_ABORT("fatal error: volta q4k kernel unavailable");
 }
 
+#endif
+
+
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+bool ggml_cuda_volta_q4k_ensure_repacked(
+    ggml_backend_t backend,
+    const ggml_tensor * src0)
+{
+    if (!backend || !src0) return false;
+    auto * ctx = reinterpret_cast<ggml_backend_cuda_context *>(backend->context);
+    cudaSetDevice(ctx->device);
+    return ensure_repacked(*ctx, src0, ctx->stream());
+}
+
+void ggml_cuda_volta_q4k_fwd_exact_k_f16(
+    const void * W_repacked,
+    const half * X_f16,
+    float * Y_f32,
+    int M, int N, int K,
+    cudaStream_t stream)
+{
+    if (!W_repacked || !X_f16 || !Y_f32 || M <= 0 || N <= 0 || K <= 0) return;
+    int dev = 0;
+    cudaGetDevice(&dev);
+    const tile_q4k_r32 * dAR = reinterpret_cast<const tile_q4k_r32 *>(W_repacked);
+    const int nb_row = K / QK_K;
+    const int gm = (M + 127) / 128;
+
+    if (N <= 8) {
+        set_bk128_smem_carveout(dev);
+        volta_q4k_repacked_hmma_bk128_kernel<1, 8, 0><<<dim3(gm, 1), 128, 0, stream>>>(
+            dAR, X_f16, Y_f32, M, N, K, nb_row, nb_row);
+    } else if (N <= 16) {
+        set_bk128_smem_carveout(dev);
+        volta_q4k_repacked_hmma_bk128_kernel<2, 6, 0><<<dim3(gm, 1), 128, 0, stream>>>(
+            dAR, X_f16, Y_f32, M, N, K, nb_row, nb_row);
+    } else if (N <= 24) {
+        set_bk128_smem_carveout(dev);
+        volta_q4k_repacked_hmma_bk128_kernel<3, 5, 0><<<dim3(gm, 1), 128, 0, stream>>>(
+            dAR, X_f16, Y_f32, M, N, K, nb_row, nb_row);
+    } else if (N <= 32) {
+        set_bk128_smem_carveout(dev);
+        volta_q4k_repacked_hmma_bk128_kernel<4, 5, 0><<<dim3(gm, 1), 128, 0, stream>>>(
+            dAR, X_f16, Y_f32, M, N, K, nb_row, nb_row);
+    } else if (N <= 48) {
+        volta_q4k_repacked_hmma_kernel<half, 4, 2, 3, 0, 2, 0, false><<<dim3(gm, 1), 256, 0, stream>>>(
+            dAR, X_f16, Y_f32, M, N, K, nb_row, nb_row);
+    } else if (N <= 64) {
+        volta_q4k_repacked_hmma_kernel<half, 4, 2, 4, 0, 2, 0, false><<<dim3(gm, 1), 256, 0, stream>>>(
+            dAR, X_f16, Y_f32, M, N, K, nb_row, nb_row);
+    } else {
+        set_prefill_smem_carveout(dev);
+        const bool force_64 = (M <= 512) || (N <= 256 && M <= 6656 && K <= 6656);
+        const int n_tail = (N > 128) ? (N % 128) : 0;
+        const bool split_n = !force_64 && (N > 128) && (n_tail > 0) && (n_tail <= 64);
+        if (force_64) {
+            const int gn64 = (N + 63) / 64;
+            volta_q4k_prefill_v3_128x64x32_kernel<3, 0><<<dim3(gm, gn64), 128, 0, stream>>>(
+                dAR, X_f16, Y_f32, M, N, K, nb_row, nb_row);
+        } else if (split_n) {
+            const int N_main = N - n_tail;
+            const int gm256 = (M + 255) / 256;
+            const int gn128 = N_main / 128;
+            volta_q4k_prefill_v3_256x128x32_kernel<0><<<dim3(gm256, gn128), 256, 53248, stream>>>(
+                dAR, X_f16, Y_f32, M, N_main, K, nb_row, nb_row);
+            volta_q4k_prefill_v3_128x64x32_kernel<3, 0><<<dim3(gm, 1), 128, 0, stream>>>(
+                dAR, X_f16 + (size_t)N_main * K, Y_f32 + (size_t)N_main * M, M, n_tail, K, nb_row, nb_row);
+        } else {
+            const int gm256 = (M + 255) / 256;
+            const int gn128 = (N + 127) / 128;
+            volta_q4k_prefill_v3_256x128x32_kernel<0><<<dim3(gm256, gn128), 256, 53248, stream>>>(
+                dAR, X_f16, Y_f32, M, N, K, nb_row, nb_row);
+        }
+    }
+}
 #endif

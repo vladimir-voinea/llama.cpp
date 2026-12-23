@@ -761,6 +761,36 @@ extern "C" {
     // NOTE: loaded adapters that are not manually freed will be freed when the associated model is deleted
     LLAMA_API void llama_adapter_lora_free(struct llama_adapter_lora * adapter);
 
+    // RL Training LoRA APIs (Volta Baton RL M1):
+    // Initialize a mutable in-memory LoRA adapter across all dense attention/FFN projections
+    // with fixed GPU buffer addresses (0 CUDA graph reallocs on in-place weight updates).
+    LLAMA_API struct llama_adapter_lora * llama_adapter_lora_init_rl(
+            struct llama_model * model,
+            int32_t r_att,
+            int32_t r_ffn,
+            float alpha,
+            uint64_t seed,
+            enum ggml_type dtype);
+
+    // Hot-swap LoRA weights from a GGUF LoRA file IN-PLACE into an existing adapter's buffers.
+    // Device pointers remain invariant; increments adapter version.
+    LLAMA_API bool llama_adapter_lora_reload_inplace(
+            struct llama_adapter_lora * adapter,
+            const char * path_lora);
+
+    // Atomically stream an adapter to a standard GGUF v3 LoRA file (<=16 MiB host staging).
+    LLAMA_API bool llama_adapter_lora_export_gguf(
+            const struct llama_adapter_lora * adapter,
+            const char * path_out);
+
+    LLAMA_API uint64_t llama_adapter_lora_get_version(const struct llama_adapter_lora * adapter);
+    LLAMA_API float    llama_adapter_lora_get_alpha  (const struct llama_adapter_lora * adapter);
+    LLAMA_API void     llama_adapter_lora_get_stats  (
+            const struct llama_adapter_lora * adapter,
+            uint64_t * n_tensors,
+            uint64_t * n_params,
+            uint64_t * n_bytes);
+
     // Get the invocation tokens if the current lora is an alora
     LLAMA_API uint64_t            llama_adapter_get_alora_n_invocation_tokens(const struct llama_adapter_lora * adapter);
     LLAMA_API const llama_token * llama_adapter_get_alora_invocation_tokens  (const struct llama_adapter_lora * adapter);
@@ -1170,6 +1200,100 @@ extern "C" {
     // Negative indices can be used to access logits in reverse order, -1 is the last logit.
     // returns NULL for invalid ids.
     LLAMA_API float * llama_get_logits_ith(struct llama_context * ctx, int32_t i);
+
+    // RL full-vocab LSE capture (computes exact 202k-vocab logsumexp on GPU without copying logits to host)
+    LLAMA_API void  llama_set_rl_capture_lse(struct llama_context * ctx, bool enable);
+    LLAMA_API bool  llama_get_rl_capture_lse(const struct llama_context * ctx);
+    LLAMA_API float llama_get_rl_lse_ith    (struct llama_context * ctx, int32_t i);
+    LLAMA_API float llama_get_rl_lp_pol_ith (struct llama_context * ctx, int32_t i, llama_token tok);
+    LLAMA_API bool  llama_eval_rl_target_logprobs(
+            struct llama_context * ctx,
+            const int32_t * batch_idxs,
+            const llama_token * tgt_toks,
+            int32_t n_queries,
+            float * lp_out);
+
+    // M3: Native C++/CUDA 52-Layer Baton-Chunked RL Backward Engine
+    struct llama_rl_baton_mm_span {
+        int32_t       pos;
+        int32_t       n_tok;
+        const float * embd_f32;
+        const void  * embd_f16;
+    };
+
+    struct llama_rl_baton_episode {
+        const int32_t * ids;
+        int32_t         seq_len;
+        const uint8_t * train_mask;
+        const float   * lp_pol;
+        const float   * lp_smp;
+        const float   * adv;
+        int32_t         n_asst_packed;
+        const float   * ref_exact_lp;
+        const struct llama_rl_baton_mm_span * mm_spans;
+        int32_t         n_mm_spans;
+    };
+
+    struct llama_rl_baton_step_cfg {
+        int32_t ntok_total;
+        int32_t leg_len;
+        float   tis;
+        int32_t use_is;
+        float   lr;
+        float   beta1;
+        float   beta2;
+        float   eps;
+        float   weight_decay;
+        float   max_grad_norm;
+        int32_t do_step;
+        int32_t zero_grad_before;
+        int32_t reset_opt;
+    };
+
+    struct llama_rl_baton_step_result {
+        int32_t  ok;
+        uint64_t opt_step;
+        double   loss;
+        double   grad_norm;
+        double   loss_scale;
+        int32_t  found_inf;
+        double   mismatch_kl_k1;
+        double   kl_k3;
+        double   mismatch_max_abs;
+        double   tis_clip_frac;
+        int64_t  ntok;
+        int32_t  legs_grad;
+        int32_t  legs_nograd;
+        int32_t  prefix_cache_hits;
+        double   elapsed_ms;
+        double   bwd_tok_s;
+        char     err[256];
+    };
+
+    struct llama_rl_baton_fd_result {
+        int32_t ok;
+        int32_t n_checked;
+        double  max_rel_err;
+        double  layer_rel_err[3];
+        double  layer_ana_grad[3];
+        double  layer_fd_grad[3];
+        int32_t layer_idx[3];
+        char    err[256];
+    };
+
+    LLAMA_API bool llama_rl_baton_step(
+            struct llama_context * ctx,
+            const struct llama_rl_baton_episode * episodes,
+            int32_t n_episodes,
+            const struct llama_rl_baton_step_cfg * cfg,
+            struct llama_rl_baton_step_result * out);
+
+    LLAMA_API bool llama_rl_baton_fd_check(
+            struct llama_context * ctx,
+            const struct llama_rl_baton_episode * ep,
+            int32_t leg_len,
+            float fd_eps,
+            struct llama_rl_baton_fd_result * out);
 
     // Get all output token embeddings.
     // when pooling_type == LLAMA_POOLING_TYPE_NONE or when using a generative model,

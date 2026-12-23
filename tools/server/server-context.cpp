@@ -404,6 +404,8 @@ struct server_slot {
     size_t n_sent_text = 0; // number of sent text character (i.e. handle partial UTF-8 on streaming)
 
     std::vector<completion_token_output> generated_token_probs;
+    std::vector<float> rl_lp_pol;
+    std::vector<float> rl_lp_smp;
 
     bool has_next_token = true;
     bool has_new_line   = false;
@@ -549,6 +551,8 @@ struct server_slot {
         }
         generated_tokens.clear();
         generated_token_probs.clear();
+        rl_lp_pol.clear();
+        rl_lp_smp.clear();
         json_schema = json();
 
         preempt_tokens.clear();
@@ -1215,6 +1219,25 @@ private:
     uint64_t n_slot_release = 0;
 
     std::unique_ptr<server_prompt_cache> prompt_cache;
+    int rl_lora_idx = -1; // index into params_base.lora_adapters for mutable GPU RL LoRA
+
+    uint64_t get_rl_lora_version() const {
+        if (rl_lora_idx >= 0 && (size_t) rl_lora_idx < params_base.lora_adapters.size() && params_base.lora_adapters[rl_lora_idx].ptr) {
+            return llama_adapter_lora_get_version(params_base.lora_adapters[rl_lora_idx].ptr);
+        }
+        return 0;
+    }
+
+    void clear_all_caches_for_rl() {
+        for (auto & slot : slots) {
+            if (!slot.is_processing()) {
+                slot.prompt_clear();
+            }
+        }
+        if (prompt_cache) {
+            prompt_cache->states.clear();
+        }
+    }
 
     server_metrics metrics;
 
@@ -2400,8 +2423,12 @@ private:
         slot.sampled = result.tok;
 
         slot.generated.append(token_str, result.tok);
-        if (slot.task->params.return_tokens) {
+        if (slot.task->params.return_tokens || slot.task->params.rl_logprobs) {
             slot.generated_tokens.push_back(result.tok);
+        }
+        if (slot.task->params.rl_logprobs) {
+            slot.rl_lp_pol.push_back(result.rl_lp_pol);
+            slot.rl_lp_smp.push_back(result.rl_lp_smp);
         }
         slot.has_next_token = true;
 
@@ -2698,6 +2725,12 @@ private:
         res->stopping_word         = slot.stopping_word;
         res->stop                  = slot.stop;
         res->post_sampling_probs   = slot.task->params.post_sampling_probs;
+        res->rl_logprobs           = slot.task->params.rl_logprobs;
+        res->rl_lora_version       = get_rl_lora_version();
+        if (slot.task->params.rl_logprobs) {
+            res->rl_lp_pol = std::move(slot.rl_lp_pol);
+            res->rl_lp_smp = std::move(slot.rl_lp_smp);
+        }
 
         res->verbose           = slot.task->params.verbose;
         res->stream            = slot.task->params.stream;
@@ -3690,6 +3723,557 @@ private:
                     params_base.lora_adapters = new_loras;
                     auto res = std::make_unique<server_task_result_apply_lora>();
                     res->id = task.id;
+                    queue_results.send(std::move(res));
+                } break;
+            case SERVER_TASK_TYPE_RL_LORA_INIT:
+                {
+                    auto res = std::make_unique<server_task_result_rl_json>();
+                    res->id = task.id;
+                    try {
+                        const auto & p = task.rl_payload;
+                        const int32_t  r_att = p.value("r_att", 32);
+                        const int32_t  r_ffn = p.value("r_ffn", r_att);
+                        const float    alpha = p.value("alpha", (float) std::max(r_att, r_ffn));
+                        const uint64_t seed  = p.value("seed",  (uint64_t) 0);
+                        const float    scale = p.value("scale", 1.0f);
+                        const std::string dt_s = p.value("dtype", std::string("f16"));
+                        const ggml_type dtype = (dt_s == "f32") ? GGML_TYPE_F32 : GGML_TYPE_F16;
+
+                        // Replace existing mutable RL LoRA if already created
+                        if (rl_lora_idx >= 0 && (size_t) rl_lora_idx < params_base.lora_adapters.size()) {
+                            llama_adapter_lora * old_ptr = params_base.lora_adapters[rl_lora_idx].ptr;
+                            params_base.lora_adapters[rl_lora_idx].ptr   = nullptr;
+                            params_base.lora_adapters[rl_lora_idx].scale = 0.0f;
+                            std::vector<common_adapter_lora_info> empty_loras;
+                            common_set_adapter_lora(ctx_tgt, empty_loras);
+                            if (old_ptr) {
+                                llama_adapter_lora_free(old_ptr);
+                            }
+                        }
+
+                        llama_adapter_lora * adapter = llama_adapter_lora_init_rl(model_tgt, r_att, r_ffn, alpha, seed, dtype);
+                        if (!adapter) {
+                            throw std::runtime_error("llama_adapter_lora_init_rl failed");
+                        }
+
+                        common_adapter_lora_info info;
+                        info.path  = "<rl-mutable-lora>";
+                        info.scale = scale;
+                        info.ptr   = adapter;
+                        if (rl_lora_idx >= 0 && (size_t) rl_lora_idx < params_base.lora_adapters.size()) {
+                            params_base.lora_adapters[rl_lora_idx] = info;
+                        } else {
+                            rl_lora_idx = (int) params_base.lora_adapters.size();
+                            params_base.lora_adapters.push_back(info);
+                        }
+                        clear_all_caches_for_rl();
+
+                        uint64_t n_tensors = 0, n_params = 0, n_bytes = 0;
+                        llama_adapter_lora_get_stats(adapter, &n_tensors, &n_params, &n_bytes);
+                        res->data = json {
+                            {"ok",           true},
+                            {"lora_id",      rl_lora_idx},
+                            {"lora_version", llama_adapter_lora_get_version(adapter)},
+                            {"alpha",        llama_adapter_lora_get_alpha(adapter)},
+                            {"scale",        scale},
+                            {"n_tensors",    n_tensors},
+                            {"n_params",     n_params},
+                            {"vram_mib",     (double) n_bytes / (1024.0 * 1024.0)},
+                        };
+                    } catch (const std::exception & e) {
+                        res->data = json {{"ok", false}, {"error", e.what()}};
+                    }
+                    queue_results.send(std::move(res));
+                } break;
+            case SERVER_TASK_TYPE_RL_LORA_LOAD:
+                {
+                    auto res = std::make_unique<server_task_result_rl_json>();
+                    res->id = task.id;
+                    try {
+                        const auto & p = task.rl_payload;
+                        const std::string path = p.at("path").get<std::string>();
+                        const bool has_scale   = p.contains("scale");
+                        const float scale      = has_scale ? p.at("scale").get<float>() : 1.0f;
+
+                        if (rl_lora_idx >= 0 && (size_t) rl_lora_idx < params_base.lora_adapters.size() && params_base.lora_adapters[rl_lora_idx].ptr) {
+                            auto * adapter = params_base.lora_adapters[rl_lora_idx].ptr;
+                            if (!llama_adapter_lora_reload_inplace(adapter, path.c_str())) {
+                                throw std::runtime_error("llama_adapter_lora_reload_inplace failed for " + path);
+                            }
+                            if (has_scale) {
+                                params_base.lora_adapters[rl_lora_idx].scale = scale;
+                            }
+                            clear_all_caches_for_rl();
+                            res->data = json {
+                                {"ok",           true},
+                                {"inplace",      true},
+                                {"lora_id",      rl_lora_idx},
+                                {"lora_version", llama_adapter_lora_get_version(adapter)},
+                                {"alpha",        llama_adapter_lora_get_alpha(adapter)},
+                                {"scale",        params_base.lora_adapters[rl_lora_idx].scale},
+                            };
+                        } else {
+                            // First load when /rl/lora/init wasn't called yet
+                            auto * adapter = llama_adapter_lora_init(model_tgt, path.c_str());
+                            if (!adapter) {
+                                throw std::runtime_error("llama_adapter_lora_init failed for " + path);
+                            }
+                            common_adapter_lora_info info;
+                            info.path  = path;
+                            info.scale = scale;
+                            info.ptr   = adapter;
+                            rl_lora_idx = (int) params_base.lora_adapters.size();
+                            params_base.lora_adapters.push_back(info);
+                            clear_all_caches_for_rl();
+                            res->data = json {
+                                {"ok",           true},
+                                {"inplace",      false},
+                                {"lora_id",      rl_lora_idx},
+                                {"lora_version", llama_adapter_lora_get_version(adapter)},
+                                {"alpha",        llama_adapter_lora_get_alpha(adapter)},
+                                {"scale",        scale},
+                            };
+                        }
+                    } catch (const std::exception & e) {
+                        res->data = json {{"ok", false}, {"error", e.what()}};
+                    }
+                    queue_results.send(std::move(res));
+                } break;
+            case SERVER_TASK_TYPE_RL_LORA_EXPORT:
+                {
+                    auto res = std::make_unique<server_task_result_rl_json>();
+                    res->id = task.id;
+                    try {
+                        const auto & p = task.rl_payload;
+                        const std::string path = p.at("path").get<std::string>();
+                        if (rl_lora_idx < 0 || (size_t) rl_lora_idx >= params_base.lora_adapters.size() || !params_base.lora_adapters[rl_lora_idx].ptr) {
+                            throw std::runtime_error("no active RL LoRA adapter initialized");
+                        }
+                        auto * adapter = params_base.lora_adapters[rl_lora_idx].ptr;
+                        if (!llama_adapter_lora_export_gguf(adapter, path.c_str())) {
+                            throw std::runtime_error("llama_adapter_lora_export_gguf failed for " + path);
+                        }
+                        uint64_t fbytes = 0;
+                        if (std::filesystem::exists(path)) {
+                            fbytes = (uint64_t) std::filesystem::file_size(path);
+                        }
+                        res->data = json {
+                            {"ok",           true},
+                            {"path",         path},
+                            {"lora_version", llama_adapter_lora_get_version(adapter)},
+                            {"bytes",        fbytes},
+                        };
+                    } catch (const std::exception & e) {
+                        res->data = json {{"ok", false}, {"error", e.what()}};
+                    }
+                    queue_results.send(std::move(res));
+                } break;
+            case SERVER_TASK_TYPE_RL_STEERING_SET:
+                {
+                    auto res = std::make_unique<server_task_result_rl_json>();
+                    res->id = task.id;
+                    try {
+                        const auto & p = task.rl_payload;
+                        if (!p.contains("vectors") || p.at("vectors").empty()) {
+                            llama_set_adapter_cvec(ctx_tgt, nullptr, 0, 0, -1, -1);
+                            res->data = json {{"ok", true}, {"cleared", true}};
+                        } else {
+                            const int32_t n_embd  = llama_model_n_embd(model_tgt);
+                            const int32_t n_layer = llama_model_n_layer(model_tgt);
+                            std::vector<float> buf((size_t)(n_layer - 1) * (size_t)n_embd, 0.0f);
+                            int32_t il_min = n_layer, il_max = 0;
+                            for (auto it = p.at("vectors").begin(); it != p.at("vectors").end(); ++it) {
+                                const int32_t il = std::stoi(it.key());
+                                if (il < 1 || il >= n_layer) {
+                                    throw std::runtime_error("steering layer index out of range [1, n_layer-1]: " + it.key());
+                                }
+                                auto bytes = rl_base64_decode(it.value().get<std::string>());
+                                if (bytes.size() != (size_t) n_embd * sizeof(float)) {
+                                    throw std::runtime_error("steering vector byte length mismatch at layer " + it.key());
+                                }
+                                std::memcpy(buf.data() + (size_t)(il - 1) * (size_t)n_embd, bytes.data(), bytes.size());
+                                il_min = std::min(il_min, il);
+                                il_max = std::max(il_max, il);
+                            }
+                            if (llama_set_adapter_cvec(ctx_tgt, buf.data(), buf.size(), n_embd, il_min, il_max) != 0) {
+                                throw std::runtime_error("llama_set_adapter_cvec failed");
+                            }
+                            res->data = json {{"ok", true}, {"il_start", il_min}, {"il_end", il_max}};
+                        }
+                    } catch (const std::exception & e) {
+                        res->data = json {{"ok", false}, {"error", e.what()}};
+                    }
+                    queue_results.send(std::move(res));
+                } break;
+            case SERVER_TASK_TYPE_RL_TEACHER_LP:
+                {
+                    auto res = std::make_unique<server_task_result_rl_json>();
+                    res->id = task.id;
+                    const int64_t t0 = ggml_time_us();
+                    try {
+                        const auto & p = task.rl_payload;
+                        const auto ids = p.at("ids").get<std::vector<llama_token>>();
+                        if (ids.size() < 2) {
+                            throw std::runtime_error("ids must have length >= 2");
+                        }
+                        const size_t N = ids.size() - 1;
+                        std::vector<uint8_t> mask;
+                        if (p.contains("train_mask_b64")) {
+                            mask = rl_base64_decode(p.at("train_mask_b64").get<std::string>());
+                        } else if (p.contains("train_mask")) {
+                            const auto mv = p.at("train_mask").get<std::vector<int>>();
+                            mask.resize(mv.size());
+                            for (size_t i = 0; i < mv.size(); ++i) mask[i] = mv[i] ? 1 : 0;
+                        } else {
+                            mask.assign(N, 1);
+                        }
+                        if (mask.size() != N) {
+                            throw std::runtime_error("train_mask length must equal len(ids) - 1");
+                        }
+
+                        const bool use_lora = p.value("use_lora", false);
+                        const int32_t leg_req = p.value("leg_len", 512);
+                        const int32_t leg_len = std::max<int32_t>(1, std::min<int32_t>(leg_req, (int32_t) llama_n_ubatch(ctx_tgt)));
+
+                        // Select clean sequence 0 (clear slot 0 cache so KV cells are pristine)
+                        const llama_seq_id seq_id = 0;
+                        if (!slots.empty()) {
+                            slots[0].prompt_clear();
+                        }
+                        llama_memory_seq_rm(llama_get_memory(ctx_tgt), seq_id, -1, -1);
+
+                        // Configure LoRA (NO_LORA when use_lora=false) and disable backend sampler on seq 0
+                        auto saved_loras = params_base.lora_adapters;
+                        if (!use_lora) {
+                            std::vector<common_adapter_lora_info> no_loras;
+                            common_set_adapter_lora(ctx_tgt, no_loras);
+                        } else {
+                            common_set_adapter_lora(ctx_tgt, params_base.lora_adapters);
+                        }
+                        llama_set_sampler(ctx_tgt, seq_id, nullptr);
+
+                        // Optional temporary steering vectors for this teacher scoring call
+                        bool temp_steer = false;
+                        if (p.contains("steering_vectors") && !p.at("steering_vectors").empty()) {
+                            const int32_t n_embd  = llama_model_n_embd(model_tgt);
+                            const int32_t n_layer = llama_model_n_layer(model_tgt);
+                            std::vector<float> sbuf((size_t)(n_layer - 1) * (size_t)n_embd, 0.0f);
+                            int32_t il_min = n_layer, il_max = 0;
+                            for (auto it = p.at("steering_vectors").begin(); it != p.at("steering_vectors").end(); ++it) {
+                                const int32_t il = std::stoi(it.key());
+                                auto bytes = rl_base64_decode(it.value().get<std::string>());
+                                if (il >= 1 && il < n_layer && bytes.size() == (size_t) n_embd * sizeof(float)) {
+                                    std::memcpy(sbuf.data() + (size_t)(il - 1) * (size_t)n_embd, bytes.data(), bytes.size());
+                                    il_min = std::min(il_min, il);
+                                    il_max = std::max(il_max, il);
+                                }
+                            }
+                            if (il_min <= il_max) {
+                                llama_set_adapter_cvec(ctx_tgt, sbuf.data(), sbuf.size(), n_embd, il_min, il_max);
+                                temp_steer = true;
+                            }
+                        }
+
+                        const bool prev_lse = llama_get_rl_capture_lse(ctx_tgt);
+                        llama_set_rl_capture_lse(ctx_tgt, true);
+
+                        const int32_t max_out = std::max<int32_t>(1, std::min<int32_t>(
+                                (int32_t) params_base.n_outputs_max,
+                                (int32_t) params_base.n_outputs_max_per_seq));
+                        std::vector<float> out_lps;
+                        llama_batch b = llama_batch_init(leg_len, 0, 1);
+
+                        for (size_t s = 0; s < N; ) {
+                            std::vector<int32_t> q_rows;
+                            std::vector<llama_token> q_tgts;
+                            q_rows.reserve((size_t) std::min(leg_len, max_out));
+                            q_tgts.reserve((size_t) std::min(leg_len, max_out));
+
+                            int32_t T = 0;
+                            int32_t n_out = 0;
+                            while (T < leg_len && (s + (size_t) T) < N) {
+                                const bool want = (mask[s + (size_t) T] != 0);
+                                if (want && n_out >= max_out) {
+                                    break;
+                                }
+                                b.token[T]     = ids[s + (size_t) T];
+                                b.pos[T]       = (llama_pos)(s + (size_t) T);
+                                b.n_seq_id[T]  = 1;
+                                b.seq_id[T][0] = seq_id;
+                                b.logits[T]    = want ? 1 : 0;
+                                if (want) {
+                                    q_rows.push_back(T);
+                                    q_tgts.push_back(ids[s + (size_t) T + 1]);
+                                    ++n_out;
+                                }
+                                ++T;
+                            }
+                            b.n_tokens = T;
+                            s += (size_t) T;
+
+                            const int rc = llama_decode(ctx_tgt, b);
+                            if (rc != 0) {
+                                llama_batch_free(b);
+                                llama_set_rl_capture_lse(ctx_tgt, prev_lse);
+                                if (temp_steer) llama_set_adapter_cvec(ctx_tgt, nullptr, 0, 0, -1, -1);
+                                llama_memory_seq_rm(llama_get_memory(ctx_tgt), seq_id, -1, -1);
+                                common_set_adapter_lora(ctx_tgt, saved_loras);
+                                throw std::runtime_error("llama_decode failed during /rl/teacher_lp with rc=" + std::to_string(rc));
+                            }
+
+                            if (!q_rows.empty()) {
+                                const size_t base = out_lps.size();
+                                out_lps.resize(base + q_rows.size());
+                                if (!llama_eval_rl_target_logprobs(ctx_tgt, q_rows.data(), q_tgts.data(), (int32_t) q_rows.size(), out_lps.data() + base)) {
+                                    llama_batch_free(b);
+                                    llama_set_rl_capture_lse(ctx_tgt, prev_lse);
+                                    if (temp_steer) llama_set_adapter_cvec(ctx_tgt, nullptr, 0, 0, -1, -1);
+                                    llama_memory_seq_rm(llama_get_memory(ctx_tgt), seq_id, -1, -1);
+                                    common_set_adapter_lora(ctx_tgt, saved_loras);
+                                    throw std::runtime_error("llama_eval_rl_target_logprobs failed");
+                                }
+                            }
+                        }
+
+                        llama_batch_free(b);
+                        llama_set_rl_capture_lse(ctx_tgt, prev_lse);
+                        if (temp_steer) {
+                            llama_set_adapter_cvec(ctx_tgt, nullptr, 0, 0, -1, -1);
+                        }
+                        llama_memory_seq_rm(llama_get_memory(ctx_tgt), seq_id, -1, -1);
+                        common_set_adapter_lora(ctx_tgt, saved_loras);
+
+                        const double elapsed_ms = (double)(ggml_time_us() - t0) / 1000.0;
+                        res->data = json {
+                            {"ok",                 true},
+                            {"n_asst",             out_lps.size()},
+                            {"use_lora",           use_lora},
+                            {"lora_version",       get_rl_lora_version()},
+                            {"elapsed_ms",         elapsed_ms},
+                            {"teacher_lp_f32_b64", rl_base64_encode(out_lps.data(), out_lps.size() * sizeof(float))},
+                        };
+                    } catch (const std::exception & e) {
+                        res->data = json {{"ok", false}, {"error", e.what()}};
+                    }
+                    queue_results.send(std::move(res));
+                } break;
+            case SERVER_TASK_TYPE_RL_BATON_STEP:
+                {
+                    auto res = std::make_unique<server_task_result_rl_json>();
+                    res->id = task.id;
+                    try {
+                        const auto & p = task.rl_payload;
+                        if (!p.contains("episodes") || !p.at("episodes").is_array() || p.at("episodes").empty()) {
+                            throw std::runtime_error("episodes must be a non-empty array");
+                        }
+
+                        auto parse_f32_arr = [&](const json & obj, const char * b64_key, const char * arr_key, std::vector<float> & dst) {
+                            if (obj.contains(b64_key) && obj.at(b64_key).is_string() && !obj.at(b64_key).get<std::string>().empty()) {
+                                auto raw = rl_base64_decode(obj.at(b64_key).get<std::string>());
+                                if (raw.size() % sizeof(float) != 0) throw std::runtime_error(std::string("bad byte len for ") + b64_key);
+                                dst.resize(raw.size() / sizeof(float));
+                                std::memcpy(dst.data(), raw.data(), raw.size());
+                            } else if (obj.contains(arr_key) && obj.at(arr_key).is_array()) {
+                                dst = obj.at(arr_key).get<std::vector<float>>();
+                            }
+                        };
+
+                        struct owned_ep {
+                            std::vector<int32_t> ids;
+                            std::vector<uint8_t> mask;
+                            std::vector<float>   lp_pol;
+                            std::vector<float>   lp_smp;
+                            std::vector<float>   adv;
+                            std::vector<std::vector<uint8_t>> mm_bytes;
+                            std::vector<llama_rl_baton_mm_span> mm_spans;
+                        };
+                        const auto & ep_arr = p.at("episodes");
+                        std::vector<owned_ep> owned(ep_arr.size());
+                        std::vector<llama_rl_baton_episode> c_eps(ep_arr.size());
+                        int64_t total_active = 0;
+
+                        for (size_t i = 0; i < ep_arr.size(); ++i) {
+                            const auto & ej = ep_arr[i];
+                            auto & oe = owned[i];
+                            oe.ids = ej.at("ids").get<std::vector<int32_t>>();
+                            if (oe.ids.size() < 2) throw std::runtime_error("episode ids must have len >= 2");
+                            const size_t N = oe.ids.size() - 1;
+                            if (ej.contains("train_mask_b64")) {
+                                oe.mask = rl_base64_decode(ej.at("train_mask_b64").get<std::string>());
+                            } else if (ej.contains("train_mask")) {
+                                const auto mv = ej.at("train_mask").get<std::vector<int>>();
+                                oe.mask.resize(mv.size());
+                                for (size_t k = 0; k < mv.size(); ++k) oe.mask[k] = mv[k] ? 1 : 0;
+                            } else {
+                                oe.mask.assign(N, 1);
+                            }
+                            if (oe.mask.size() != N) throw std::runtime_error("train_mask len must equal len(ids)-1");
+                            int32_t n_asst = 0;
+                            for (auto m : oe.mask) if (m) ++n_asst;
+                            total_active += n_asst;
+
+                            parse_f32_arr(ej, "lp_pol_f32_b64", "lp_pol", oe.lp_pol);
+                            parse_f32_arr(ej, "lp_smp_f32_b64", "lp_smp", oe.lp_smp);
+                            parse_f32_arr(ej, "adv_f32_b64",    "adv",    oe.adv);
+
+                            int32_t n_packed = 0;
+                            if (!oe.adv.empty()) {
+                                if ((int32_t)oe.adv.size() == n_asst && n_asst != (int32_t)N) n_packed = n_asst;
+                                else if (oe.adv.size() == N) n_packed = 0;
+                                else if ((int32_t)oe.adv.size() == n_asst) n_packed = n_asst;
+                                else throw std::runtime_error("adv length must equal n_asst or len(ids)-1");
+                            }
+
+                            if (ej.contains("mm_spans") && ej.at("mm_spans").is_array()) {
+                                const auto & mms = ej.at("mm_spans");
+                                oe.mm_bytes.reserve(mms.size());
+                                oe.mm_spans.reserve(mms.size());
+                                for (const auto & sj : mms) {
+                                    llama_rl_baton_mm_span sp{};
+                                    sp.pos   = sj.at("pos").get<int32_t>();
+                                    sp.n_tok = sj.at("n_tok").get<int32_t>();
+                                    if (sj.contains("embd_f32_b64")) {
+                                        oe.mm_bytes.push_back(rl_base64_decode(sj.at("embd_f32_b64").get<std::string>()));
+                                        sp.embd_f32 = reinterpret_cast<const float *>(oe.mm_bytes.back().data());
+                                    } else if (sj.contains("embd_f16_b64")) {
+                                        oe.mm_bytes.push_back(rl_base64_decode(sj.at("embd_f16_b64").get<std::string>()));
+                                        sp.embd_f16 = oe.mm_bytes.back().data();
+                                    }
+                                    oe.mm_spans.push_back(sp);
+                                }
+                            }
+
+                            c_eps[i] = llama_rl_baton_episode {
+                                /*.ids           =*/ oe.ids.data(),
+                                /*.seq_len       =*/ (int32_t) oe.ids.size(),
+                                /*.train_mask    =*/ oe.mask.data(),
+                                /*.lp_pol        =*/ oe.lp_pol.empty() ? nullptr : oe.lp_pol.data(),
+                                /*.lp_smp        =*/ oe.lp_smp.empty() ? nullptr : oe.lp_smp.data(),
+                                /*.adv           =*/ oe.adv.empty()    ? nullptr : oe.adv.data(),
+                                /*.n_asst_packed =*/ n_packed,
+                                /*.ref_exact_lp  =*/ nullptr,
+                                /*.mm_spans      =*/ oe.mm_spans.empty() ? nullptr : oe.mm_spans.data(),
+                                /*.n_mm_spans    =*/ (int32_t) oe.mm_spans.size(),
+                            };
+                        }
+
+                        llama_rl_baton_step_cfg cfg{};
+                        cfg.ntok_total       = p.value("ntok_total", (int32_t) std::max<int64_t>(total_active, 1));
+                        cfg.leg_len          = p.value("leg_len", 512);
+                        cfg.tis              = p.value("tis", 2.0f);
+                        cfg.use_is           = p.value("use_is", true) ? 1 : 0;
+                        cfg.lr               = p.value("lr", 3e-5f);
+                        cfg.beta1            = p.value("beta1", 0.9f);
+                        cfg.beta2            = p.value("beta2", 0.95f);
+                        cfg.eps              = p.value("eps", 1e-8f);
+                        cfg.weight_decay     = p.value("weight_decay", 0.0f);
+                        cfg.max_grad_norm    = p.value("max_grad_norm", 1.0f);
+                        cfg.do_step          = p.value("do_step", true) ? 1 : 0;
+                        cfg.zero_grad_before = p.value("zero_grad_before", true) ? 1 : 0;
+                        cfg.reset_opt        = p.value("reset_opt", false) ? 1 : 0;
+
+                        // Ensure active LoRAs are attached to ctx_tgt
+                        common_set_adapter_lora(ctx_tgt, params_base.lora_adapters);
+
+                        llama_rl_baton_step_result bres{};
+                        if (!llama_rl_baton_step(ctx_tgt, c_eps.data(), (int32_t) c_eps.size(), &cfg, &bres) || !bres.ok) {
+                            throw std::runtime_error(bres.err[0] ? std::string(bres.err) : std::string("llama_rl_baton_step failed"));
+                        }
+
+                        if (cfg.do_step && !bres.found_inf) {
+                            clear_all_caches_for_rl();
+                        }
+
+                        res->data = json {
+                            {"ok",                true},
+                            {"lora_version",      get_rl_lora_version()},
+                            {"opt_step",          bres.opt_step},
+                            {"loss",              bres.loss},
+                            {"grad_norm",         bres.grad_norm},
+                            {"loss_scale",        bres.loss_scale},
+                            {"found_inf",         bres.found_inf != 0},
+                            {"mismatch_kl_k1",    bres.mismatch_kl_k1},
+                            {"kl_k3",             bres.kl_k3},
+                            {"mismatch_max_abs",  bres.mismatch_max_abs},
+                            {"tis_clip_frac",     bres.tis_clip_frac},
+                            {"ntok",              bres.ntok},
+                            {"legs_grad",         bres.legs_grad},
+                            {"legs_nograd",       bres.legs_nograd},
+                            {"prefix_cache_hits", bres.prefix_cache_hits},
+                            {"elapsed_ms",        bres.elapsed_ms},
+                            {"bwd_tok_s",         bres.bwd_tok_s},
+                        };
+                    } catch (const std::exception & e) {
+                        res->data = json {{"ok", false}, {"error", e.what()}};
+                    }
+                    queue_results.send(std::move(res));
+                } break;
+            case SERVER_TASK_TYPE_RL_BATON_FD_CHECK:
+                {
+                    auto res = std::make_unique<server_task_result_rl_json>();
+                    res->id = task.id;
+                    try {
+                        const auto & p = task.rl_payload;
+                        auto ids = p.at("ids").get<std::vector<int32_t>>();
+                        if (ids.size() < 2) throw std::runtime_error("ids must have len >= 2");
+                        const size_t N = ids.size() - 1;
+                        std::vector<uint8_t> mask;
+                        if (p.contains("train_mask_b64")) {
+                            mask = rl_base64_decode(p.at("train_mask_b64").get<std::string>());
+                        } else if (p.contains("train_mask")) {
+                            auto mv = p.at("train_mask").get<std::vector<int>>();
+                            mask.resize(mv.size());
+                            for (size_t k = 0; k < mv.size(); ++k) mask[k] = mv[k] ? 1 : 0;
+                        } else {
+                            mask.assign(N, 1);
+                        }
+                        std::vector<float> adv;
+                        if (p.contains("adv_f32_b64")) {
+                            auto raw = rl_base64_decode(p.at("adv_f32_b64").get<std::string>());
+                            adv.resize(raw.size() / sizeof(float));
+                            std::memcpy(adv.data(), raw.data(), raw.size());
+                        } else if (p.contains("adv")) {
+                            adv = p.at("adv").get<std::vector<float>>();
+                        } else {
+                            adv.assign(N, 1.0f);
+                        }
+                        int32_t n_asst = 0;
+                        for (auto m : mask) if (m) ++n_asst;
+                        int32_t n_packed = ((int32_t)adv.size() == n_asst && n_asst != (int32_t)N) ? n_asst : 0;
+
+                        llama_rl_baton_episode ep{};
+                        ep.ids           = ids.data();
+                        ep.seq_len       = (int32_t) ids.size();
+                        ep.train_mask    = mask.data();
+                        ep.adv           = adv.data();
+                        ep.n_asst_packed = n_packed;
+
+                        const int32_t leg_len = p.value("leg_len", 512);
+                        const float   fd_eps  = p.value("fd_eps", 2e-2f);
+
+                        common_set_adapter_lora(ctx_tgt, params_base.lora_adapters);
+                        llama_rl_baton_fd_result fres{};
+                        if (!llama_rl_baton_fd_check(ctx_tgt, &ep, leg_len, fd_eps, &fres) || !fres.ok) {
+                            throw std::runtime_error(fres.err[0] ? std::string(fres.err) : std::string("fd_check failed"));
+                        }
+                        json layers_j = json::array();
+                        for (int i = 0; i < fres.n_checked; ++i) {
+                            layers_j.push_back(json {
+                                {"layer",    fres.layer_idx[i]},
+                                {"ana_grad", fres.layer_ana_grad[i]},
+                                {"fd_grad",  fres.layer_fd_grad[i]},
+                                {"rel_err",  fres.layer_rel_err[i]},
+                            });
+                        }
+                        res->data = json {
+                            {"ok",          true},
+                            {"n_checked",   fres.n_checked},
+                            {"max_rel_err", fres.max_rel_err},
+                            {"layers",      layers_j},
+                        };
+                    } catch (const std::exception & e) {
+                        res->data = json {{"ok", false}, {"error", e.what()}};
+                    }
                     queue_results.send(std::move(res));
                 } break;
         }
@@ -5086,6 +5670,15 @@ private:
             has_output |= batch.tokens[i].output;
         }
 
+        bool want_rl_lse = false;
+        for (const auto & slot : slots) {
+            if (slot.is_processing() && slot.task && slot.task->params.rl_logprobs) {
+                want_rl_lse = true;
+                break;
+            }
+        }
+        llama_set_rl_capture_lse(ctx_tgt, want_rl_lse);
+
         // yield to the queue, so we can still handle metrics tasks while decoding
         // note: the sync is done here too, so that the wait is also covered by the yield
         int ret = 0;
@@ -5314,6 +5907,22 @@ private:
                 populate_token_probs(slot, result, slot.task->params.post_sampling_probs, params_base.special, tok_idx);
             }
 
+            if (slot.task->params.rl_logprobs) {
+                result.rl_lp_pol = llama_get_rl_lp_pol_ith(slot.ctx_tgt, tok_idx, result.tok);
+                if (slot.task->params.sampling.temp <= 0.0f) {
+                    result.rl_lp_smp = 0.0f;
+                } else {
+                    float p_smp = 0.0f;
+                    const auto * cur_p = common_sampler_get_candidates(slot.smpl.get(), true);
+                    if (cur_p) {
+                        for (size_t k = 0; k < cur_p->size; ++k) {
+                            if (cur_p->data[k].id == result.tok) { p_smp = cur_p->data[k].p; break; }
+                        }
+                    }
+                    result.rl_lp_smp = std::log(std::max(p_smp, 1e-30f));
+                }
+            }
+
             if (!process_token(result, slot)) {
                 // release slot because of stop condition
                 slot.print_timings();
@@ -5342,6 +5951,7 @@ private:
             auto spec_i_batch = std::move(slot.spec_i_batch);
 
             // verify and try to accept the draft
+            std::vector<float> spec_out_probs;
             {
                 common_sampler_ptr smpl_save(common_sampler_clone(slot.smpl.get()));
 
@@ -5353,6 +5963,7 @@ private:
                 const bool use_rejection = slot.use_spec_rejection() && !slot.spec_draft_q.empty();
 
                 std::vector<llama_token> accepted;
+                std::vector<float> * p_out_probs = slot.task->params.rl_logprobs ? &spec_out_probs : nullptr;
                 if (!synth_probs.empty()) {
                     // synthetic acceptance replaces verification entirely, so it comes first
                     accepted = server_sample_and_accept_synth(
@@ -5361,9 +5972,9 @@ private:
                 } else if (slot.spec_is_replay) {
                     accepted = server_accept_replay(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft);
                 } else if (use_rejection) {
-                    accepted = common_sampler_sample_and_accept_n_rejection(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft, slot.spec_draft_q);
+                    accepted = common_sampler_sample_and_accept_n_rejection(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft, slot.spec_draft_q, false, p_out_probs);
                 } else {
-                    accepted = common_sampler_sample_and_accept_n(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft);
+                    accepted = common_sampler_sample_and_accept_n(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft, false, p_out_probs);
                 }
 
                 GGML_ASSERT(accepted.size() >= 1);
@@ -5455,6 +6066,26 @@ private:
                 // post_sampling_probs is not supported with speculative decoding
                 if (slot.task->params.sampling.n_probs > 0 && !slot.task->params.post_sampling_probs) {
                     populate_token_probs(slot, result, false, params_base.special, spec_i_batch[i]);
+                }
+
+                if (slot.task->params.rl_logprobs) {
+                    result.rl_lp_pol = llama_get_rl_lp_pol_ith(slot.ctx_tgt, spec_i_batch[i], result.tok);
+                    if (slot.task->params.sampling.temp <= 0.0f) {
+                        result.rl_lp_smp = 0.0f;
+                    } else {
+                        float p_smp = (i < spec_out_probs.size()) ? spec_out_probs[i] : 0.0f;
+                        if (p_smp <= 0.0f) {
+                            const float * probs_arr = llama_get_sampled_probs_ith(slot.ctx_tgt, spec_i_batch[i]);
+                            const llama_token * cands_arr = llama_get_sampled_candidates_ith(slot.ctx_tgt, spec_i_batch[i]);
+                            const uint32_t n_p = llama_get_sampled_probs_count_ith(slot.ctx_tgt, spec_i_batch[i]);
+                            if (probs_arr && cands_arr && n_p > 0) {
+                                for (uint32_t k = 0; k < n_p; ++k) {
+                                    if (cands_arr[k] == result.tok) { p_smp = probs_arr[k]; break; }
+                                }
+                            }
+                        }
+                        result.rl_lp_smp = std::log(std::max(p_smp, 1e-30f));
+                    }
                 }
 
                 slot.stats.n_gen += 1;
@@ -7120,6 +7751,158 @@ void server_routes::init_routes() {
 
         GGML_ASSERT(dynamic_cast<server_task_result_apply_lora*>(result.get()) != nullptr);
         res->ok(result->to_json());
+        return res;
+    };
+
+    auto make_rl_simple_handler = [this](server_task_type ttype) -> server_http_context::handler_t {
+        return [this, ttype](const server_http_req & req) {
+            auto res = create_response();
+            json body = req.body.empty() ? json::object() : json::parse(req.body);
+            auto & rd = res->rd;
+            {
+                server_task task(ttype);
+                task.id = rd.get_new_id();
+                task.rl_payload = std::move(body);
+                rd.post_task(std::move(task));
+            }
+            auto result = rd.next(req.should_stop);
+            if (!result) {
+                GGML_ASSERT(req.should_stop());
+                return res;
+            }
+            if (result->is_error()) {
+                res->error(result->to_json());
+                return res;
+            }
+            res->ok(result->to_json());
+            return res;
+        };
+    };
+
+    this->post_rl_lora_init    = make_rl_simple_handler(SERVER_TASK_TYPE_RL_LORA_INIT);
+    this->post_rl_lora_load    = make_rl_simple_handler(SERVER_TASK_TYPE_RL_LORA_LOAD);
+    this->post_rl_lora_export  = make_rl_simple_handler(SERVER_TASK_TYPE_RL_LORA_EXPORT);
+    this->post_rl_steering_set = make_rl_simple_handler(SERVER_TASK_TYPE_RL_STEERING_SET);
+    this->post_rl_teacher_lp   = make_rl_simple_handler(SERVER_TASK_TYPE_RL_TEACHER_LP);
+    this->post_rl_baton_step     = make_rl_simple_handler(SERVER_TASK_TYPE_RL_BATON_STEP);
+    this->post_rl_baton_fd_check = make_rl_simple_handler(SERVER_TASK_TYPE_RL_BATON_FD_CHECK);
+
+    this->post_rl_rollout = [this](const server_http_req & req) {
+        auto res = create_response();
+        try {
+            const json body = json::parse(req.body);
+            json cmpl_req = json::object();
+            if (body.contains("prompt_ids")) {
+                cmpl_req["prompt"] = body.at("prompt_ids");
+            } else if (body.contains("prompt")) {
+                cmpl_req["prompt"] = body.at("prompt");
+            } else {
+                res->error(format_error_response("Missing 'prompt_ids' or 'prompt'", ERROR_TYPE_INVALID_REQUEST));
+                return res;
+            }
+            const int n_cmpl = std::max(1, body.value("n", 1));
+            cmpl_req["n_predict"]          = body.value("max_tokens", body.value("n_predict", 256));
+            cmpl_req["temperature"]        = body.value("temperature", 1.0f);
+            cmpl_req["top_p"]              = body.value("top_p", 0.95f);
+            cmpl_req["top_k"]              = body.value("top_k", 64);
+            cmpl_req["min_p"]              = body.value("min_p", 0.0f);
+            cmpl_req["seed"]               = body.value("seed", (int) LLAMA_DEFAULT_SEED);
+            cmpl_req["cache_prompt"]       = body.value("save_cache", true);
+            cmpl_req["return_tokens"]      = true;
+            cmpl_req["rl_return_logprobs"] = true;
+            cmpl_req["stream"]             = false;
+            if (body.contains("stop")) {
+                cmpl_req["stop"] = body.at("stop");
+            }
+            if (body.contains("use_lora") && !body.at("use_lora").get<bool>()) {
+                cmpl_req["lora"] = json::array(); // all adapters scale=0.0 (NO_LORA)
+            } else if (body.contains("lora")) {
+                cmpl_req["lora"] = body.at("lora");
+            }
+
+            // Tokenize prompt once and dispatch n_cmpl completion tasks with native sibling prefix-sharing + DFlash-2
+            auto prompt_tokens = tokenize_input_prompts(
+                ctx_server.vocab,
+                ctx_server.mctx,
+                cmpl_req.at("prompt"),
+                /*add_special=*/ false,
+                /*parse_special=*/ true,
+                ctx_server.init_opt);
+            if (prompt_tokens.empty()) {
+                res->error(format_error_response("Empty prompt", ERROR_TYPE_INVALID_REQUEST));
+                return res;
+            }
+            const auto prompt_id_vec = prompt_tokens[0].get_text_tokens();
+
+            auto & rd = res->rd;
+            std::vector<server_task> tasks;
+            server_task task(SERVER_TASK_TYPE_COMPLETION);
+            task.id     = rd.get_new_id();
+            task.index  = 0;
+            task.tokens = std::move(prompt_tokens[0]);
+            task.params = server_schema::eval_llama_cmpl_schema(
+                ctx_server.vocab,
+                params,
+                meta->logit_bias_eog,
+                cmpl_req);
+            task.params.n_cmpl        = n_cmpl;
+            task.params.return_tokens = true;
+            task.params.rl_logprobs   = true;
+            task.params.stream        = false;
+            if (body.contains("use_lora") && !body.at("use_lora").get<bool>()) {
+                task.params.lora.clear();
+                task.params.lora[-1] = 0.0f; // non-empty map => construct_lora_list sets ALL adapters to 0.0 (NO_LORA)
+            }
+            for (int j = 1; j < n_cmpl; ++j) {
+                task.add_child(task.id, rd.get_new_id());
+            }
+            tasks.push_back(std::move(task));
+            rd.post_tasks(std::move(tasks));
+
+            std::vector<json> completions((size_t) n_cmpl);
+            uint64_t lora_ver = 0;
+            int got = 0;
+            while (got < n_cmpl) {
+                auto result = rd.next(req.should_stop);
+                if (!result) {
+                    GGML_ASSERT(req.should_stop());
+                    return res;
+                }
+                if (result->is_error()) {
+                    res->error(result->to_json());
+                    return res;
+                }
+                auto * fin = dynamic_cast<server_task_result_cmpl_final *>(result.get());
+                if (!fin) continue;
+                lora_ver = fin->rl_lora_version;
+                const int idx = (fin->index < (size_t) n_cmpl) ? (int) fin->index : got;
+                const char * fr_str = (fin->stop == STOP_TYPE_EOS) ? "eos" :
+                                      (fin->stop == STOP_TYPE_WORD) ? "word" :
+                                      (fin->stop == STOP_TYPE_LIMIT_TOKEN || fin->stop == STOP_TYPE_LIMIT_CONTEXT || fin->stop == STOP_TYPE_LIMIT_TIME) ? "length" : "none";
+                completions[(size_t) idx] = json {
+                    {"index",          idx},
+                    {"comp_ids",       fin->tokens},
+                    {"text",           fin->content.text},
+                    {"lp_pol_f32_b64", rl_base64_encode(fin->rl_lp_pol.data(), fin->rl_lp_pol.size() * sizeof(float))},
+                    {"lp_smp_f32_b64", rl_base64_encode(fin->rl_lp_smp.data(), fin->rl_lp_smp.size() * sizeof(float))},
+                    {"finish_reason",  fr_str},
+                    {"n_drafted",      fin->stats.n_draft_verif_steps},
+                    {"n_accepted",     fin->stats.n_draft_accepted},
+                    {"timings",        fin->stats.to_json()},
+                };
+                ++got;
+            }
+
+            json out = json {
+                {"ok",           true},
+                {"lora_version", lora_ver},
+                {"prompt_ids",   prompt_id_vec},
+                {"completions",  completions},
+            };
+            res->ok(out);
+        } catch (const std::exception & e) {
+            res->error(format_error_response(e.what(), ERROR_TYPE_INVALID_REQUEST));
+        }
         return res;
     };
 }

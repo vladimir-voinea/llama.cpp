@@ -8,6 +8,7 @@
 #include "getrows.cuh"
 #include "mmq-few.cuh"
 #include "mmq-volta-q4k.cuh"
+#include "volta-rl-bwd-ops.cuh"
 #include "mmvf.cuh"
 #include "mmvq.cuh"
 #include "mm-small-k.cuh"
@@ -548,7 +549,25 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
         volta_bf16_f16_mmvf = (e && e[0] == '0') ? 0 : 1;
     }
     const bool volta_bf16_tc = (cc == GGML_CUDA_CC_VOLTA && volta_bf16_f16_mmvf && src0->type == GGML_TYPE_BF16 && ne11 >= 8);
-    if (!use_mmq_few && !volta_bf16_tc && ggml_cuda_should_use_mmvf(src0, src1->type, dst->type, cc, warp_size, ne11, /*mul_mat_id =*/ false, ne12*ne13)) {
+    static int volta_rl_exact_k_mm = -1;
+    if (volta_rl_exact_k_mm < 0) {
+        const char * e = getenv("VOLTA_RL_EXACT_K");
+        volta_rl_exact_k_mm = (e && e[0] == '1') ? 1 : 0;
+    }
+    const bool rl_exact_f16_cublas = (volta_rl_exact_k_mm && src0->type == GGML_TYPE_F16);
+    if (rl_exact_f16_cublas && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32
+            && ne2 == 1 && ne3 == 1 && ne12 == 1 && ne13 == 1
+            && ggml_is_contiguous(src0) && ggml_is_contiguous(src1) && ggml_is_contiguous(dst)
+            && (ne00 <= 256 || ne01 <= 256)) {
+        volta_rl_exact_f16_mm(
+            reinterpret_cast<const half *>(src0->data),
+            src1->data, false,
+            reinterpret_cast<float *>(dst->data),
+            (int)ne01, (int)ne11, (int)ne00,
+            1.0f, 0.0f, ctx.stream());
+        return false;
+    }
+    if (!use_mmq_few && !volta_bf16_tc && !rl_exact_f16_cublas && ggml_cuda_should_use_mmvf(src0, src1->type, dst->type, cc, warp_size, ne11, /*mul_mat_id =*/ false, ne12*ne13)) {
         // The custom vector kernel can be used over batched cuBLAS GEMM.
         // But this is only faster for GPUs without tensor cores or with a thin src0 matrix (particularly KQV in attention)
         ggml_cuda_mul_mat_vec_f(ctx, src0, src1, nullptr, dst);
@@ -568,7 +587,7 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
         ggml_cuda_mul_mat_vec_f(ctx, src1, src0, nullptr, &dst_vec);
         return false;
     }
-    if (src1->type == GGML_TYPE_F32 && ggml_cuda_should_use_mmf(src0->type, cc, warp_size, src0->ne, src0->nb, ne11, /*mul_mat_id =*/ false)) {
+    if (!rl_exact_f16_cublas && src1->type == GGML_TYPE_F32 && ggml_cuda_should_use_mmf(src0->type, cc, warp_size, src0->ne, src0->nb, ne11, /*mul_mat_id =*/ false)) {
         if (dst->type != GGML_TYPE_F32) {
             // MMF writes only F32
             ggml_cuda_mul_mat_via_type(ctx, dst, GGML_TYPE_F32, [&](ggml_tensor * dst_f32) {

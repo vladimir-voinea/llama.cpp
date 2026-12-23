@@ -192,6 +192,8 @@ std::vector<std::unique_ptr<field>> make_llama_cmpl_schema(const common_params &
 
     add((new field_bool("post_sampling_probs", params.post_sampling_probs))
         ->set_desc("Return probabilities of top n_probs tokens after applying the sampling chain"));
+    add((new field_bool("rl_return_logprobs", params.rl_logprobs))
+        ->set_desc("Return exact full-vocab lp_pol and post-filter lp_smp for RL training"));
 
     //
     // Speculative decoding params

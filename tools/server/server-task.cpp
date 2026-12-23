@@ -361,6 +361,12 @@ json server_task_result_cmpl_final::to_json_non_oaicompat() {
     if (!stream && !probs_output.empty()) {
         res["completion_probabilities"] = completion_token_output::probs_vector_to_json(probs_output, post_sampling_probs);
     }
+    if (!stream && rl_logprobs) {
+        res["rl_lora_version"]   = rl_lora_version;
+        res["rl_comp_ids"]       = tokens;
+        res["rl_lp_pol_f32_b64"] = rl_base64_encode(rl_lp_pol.data(), rl_lp_pol.size() * sizeof(float));
+        res["rl_lp_smp_f32_b64"] = rl_base64_encode(rl_lp_smp.data(), rl_lp_smp.size() * sizeof(float));
+    }
     return response_fields.empty() ? res : json_get_nested_values(response_fields, res);
 }
 
@@ -1884,4 +1890,52 @@ json server_task_result_get_lora::to_json() {
 
 json server_task_result_apply_lora::to_json() {
     return json {{ "success", true }};
+}
+
+
+std::string rl_base64_encode(const void * data, size_t nbytes) {
+    static const char k_tbl[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    const auto * src = reinterpret_cast<const uint8_t *>(data);
+    std::string out;
+    out.reserve(((nbytes + 2) / 3) * 4);
+    for (size_t i = 0; i < nbytes; i += 3) {
+        const uint32_t a = src[i];
+        const uint32_t b = (i + 1 < nbytes) ? src[i + 1] : 0;
+        const uint32_t c = (i + 2 < nbytes) ? src[i + 2] : 0;
+        const uint32_t v = (a << 16) | (b << 8) | c;
+        out.push_back(k_tbl[(v >> 18) & 63]);
+        out.push_back(k_tbl[(v >> 12) & 63]);
+        out.push_back((i + 1 < nbytes) ? k_tbl[(v >> 6) & 63] : '=');
+        out.push_back((i + 2 < nbytes) ? k_tbl[v & 63] : '=');
+    }
+    return out;
+}
+
+std::vector<uint8_t> rl_base64_decode(const std::string & b64) {
+    static const int8_t k_dec[128] = {
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,62,-1,-1,-1,63,
+        52,53,54,55,56,57,58,59,60,61,-1,-1,-1,-1,-1,-1,
+        -1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9,10,11,12,13,14,
+        15,16,17,18,19,20,21,22,23,24,25,-1,-1,-1,-1,-1,
+        -1,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,
+        41,42,43,44,45,46,47,48,49,50,51,-1,-1,-1,-1,-1
+    };
+    std::vector<uint8_t> out;
+    out.reserve((b64.size() * 3) / 4);
+    uint32_t val = 0;
+    int valb = -8;
+    for (unsigned char c : b64) {
+        if (c == '=' || c >= 128) continue;
+        const int8_t d = k_dec[c];
+        if (d < 0) continue;
+        val = (val << 6) + (uint32_t)d;
+        valb += 6;
+        if (valb >= 0) {
+            out.push_back((uint8_t)((val >> valb) & 0xFF));
+            valb -= 8;
+        }
+    }
+    return out;
 }

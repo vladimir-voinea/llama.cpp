@@ -144,6 +144,14 @@ struct server_routes {
     server_http_context::handler_t post_systemone;
     server_http_context::handler_t get_lora_adapters;
     server_http_context::handler_t post_lora_adapters;
+    server_http_context::handler_t post_rl_rollout;
+    server_http_context::handler_t post_rl_teacher_lp;
+    server_http_context::handler_t post_rl_lora_init;
+    server_http_context::handler_t post_rl_lora_load;
+    server_http_context::handler_t post_rl_lora_export;
+    server_http_context::handler_t post_rl_steering_set;
+    server_http_context::handler_t post_rl_baton_step;
+    server_http_context::handler_t post_rl_baton_fd_check;
 
     // to be used in router mode
     json get_model_info() const;

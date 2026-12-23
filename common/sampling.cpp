@@ -695,7 +695,8 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
     return id;
 }
 
-std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sampler * gsmpl, struct llama_context * ctx, const std::vector<int> & idxs, const llama_tokens & draft, bool grammar_first) {
+std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sampler * gsmpl, struct llama_context * ctx, const std::vector<int> & idxs, const llama_tokens & draft, bool grammar_first, std::vector<float> * out_probs) {
+    if (out_probs) { out_probs->clear(); out_probs->reserve(idxs.size()); }
     GGML_ASSERT(idxs.size() == draft.size() + 1 && "idxs.size() must be draft.size() + 1");
 
     std::vector<llama_token> result;
@@ -706,6 +707,17 @@ std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sample
     size_t i = 0;
     for (; i < draft.size(); i++) {
         const llama_token id = common_sampler_sample(gsmpl, ctx, idxs[i], grammar_first);
+
+        if (out_probs) {
+            const auto * cur_p = common_sampler_get_candidates(gsmpl, true);
+            float p_id = 0.0f;
+            if (cur_p) {
+                for (size_t k = 0; k < cur_p->size; ++k) {
+                    if (cur_p->data[k].id == id) { p_id = cur_p->data[k].p; break; }
+                }
+            }
+            out_probs->push_back(p_id);
+        }
 
         common_sampler_accept(gsmpl, id, true);
 
@@ -720,6 +732,17 @@ std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sample
 
     if (i == draft.size()) {
         const llama_token id = common_sampler_sample(gsmpl, ctx, idxs[i], grammar_first);
+
+        if (out_probs) {
+            const auto * cur_p = common_sampler_get_candidates(gsmpl, true);
+            float p_id = 0.0f;
+            if (cur_p) {
+                for (size_t k = 0; k < cur_p->size; ++k) {
+                    if (cur_p->data[k].id == id) { p_id = cur_p->data[k].p; break; }
+                }
+            }
+            out_probs->push_back(p_id);
+        }
 
         common_sampler_accept(gsmpl, id, true);
 
@@ -741,7 +764,8 @@ static float prob_of(const llama_token_data * data, size_t n, llama_token id) {
 // Accept a drafted token with probability min(1, p/q), else draw from norm(max(0, p - q)).
 // Preserves the target distribution exactly, and accepts more often than matching does when the
 // draft samples instead of taking its argmax.
-std::vector<llama_token> common_sampler_sample_and_accept_n_rejection(struct common_sampler * gsmpl, struct llama_context * ctx, const std::vector<int> & idxs, const llama_tokens & draft, const std::vector<std::vector<llama_token_data>> & draft_q, bool grammar_first) {
+std::vector<llama_token> common_sampler_sample_and_accept_n_rejection(struct common_sampler * gsmpl, struct llama_context * ctx, const std::vector<int> & idxs, const llama_tokens & draft, const std::vector<std::vector<llama_token_data>> & draft_q, bool grammar_first, std::vector<float> * out_probs) {
+    if (out_probs) { out_probs->clear(); out_probs->reserve(idxs.size()); }
     GGML_ASSERT(idxs.size()    == draft.size() + 1 && "idxs.size() must be draft.size() + 1");
     GGML_ASSERT(draft_q.size() == draft.size() && "draft_q must have one entry per draft token");
 
@@ -801,6 +825,7 @@ std::vector<llama_token> common_sampler_sample_and_accept_n_rejection(struct com
         }
 
         if (q_x > 0.0f && (p_x >= q_x || uni(gsmpl->rng) < p_x / q_x)) {
+            if (out_probs) out_probs->push_back(p_x);
             common_sampler_accept(gsmpl, draft[i], true);
             result.push_back(draft[i]);
             continue;
@@ -830,6 +855,13 @@ std::vector<llama_token> common_sampler_sample_and_accept_n_rejection(struct com
             }
         }
 
+        if (out_probs) {
+            float p_corr = 0.0f;
+            for (size_t k = 0; k < cur_p->size; ++k) {
+                if (cur_p->data[k].id == id) { p_corr = p_of(k); break; }
+            }
+            out_probs->push_back(p_corr);
+        }
         common_sampler_accept(gsmpl, id, true);
         result.push_back(id);
 
@@ -838,6 +870,17 @@ std::vector<llama_token> common_sampler_sample_and_accept_n_rejection(struct com
 
     if (i == draft.size()) {
         const llama_token id = common_sampler_sample(gsmpl, ctx, idxs[i], grammar_first);
+
+        if (out_probs) {
+            const auto * cur_p = common_sampler_get_candidates(gsmpl, true);
+            float p_id = 0.0f;
+            if (cur_p) {
+                for (size_t k = 0; k < cur_p->size; ++k) {
+                    if (cur_p->data[k].id == id) { p_id = cur_p->data[k].p; break; }
+                }
+            }
+            out_probs->push_back(p_id);
+        }
 
         common_sampler_accept(gsmpl, id, true);
 
