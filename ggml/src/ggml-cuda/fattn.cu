@@ -7,10 +7,19 @@
 #include "fattn-mma-f16.cuh"
 #include "fattn-tile.cuh"
 #include "fattn-vec.cuh"
+#include "fattn-volta-q4_1.cuh"
 #include "fattn.cuh"
 
+static __global__ void flash_attn_init_KV_min_max(int * __restrict__ KV_max, const int ne_KV_max, const int n_kv_cols) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < ne_KV_max) {
+        KV_max[idx] = 0;
+        KV_max[ne_KV_max + idx] = n_kv_cols;
+    }
+}
+
 template <int ncols1>
-__launch_bounds__(FATTN_KQ_STRIDE/2, 1)
+__launch_bounds__(FATTN_KQ_STRIDE/2, 2)
 static __global__ void flash_attn_mask_to_KV_max(
         const half2 * mask_ptr, int * KV_max_ptr, const int ne30, const int64_t s31, const uint3 ne33, const int64_t s33) {
     const half2 * GGML_CUDA_RESTRICT mask   = mask_ptr;
@@ -20,54 +29,72 @@ static __global__ void flash_attn_mask_to_KV_max(
     const int tid      = threadIdx.x;
     const int sequence = blockIdx.y;
     const int jt       = blockIdx.x;
+    const int chunk    = blockIdx.z;
+    const int n_chunks = gridDim.z;
 
     mask += fastmodulo(sequence, ne33)*s33 + jt*ncols1*s31;
 
-    __shared__ int buf_iw[WARP_SIZE];
-    if (tid < WARP_SIZE) {
-        buf_iw[tid] = 1;
-    }
-    ggml_cuda_pdl_sync();
-    __syncthreads();
+    const int k_beg = int((int64_t(chunk)     * ne30) / n_chunks);
+    const int k_end = int((int64_t(chunk + 1) * ne30) / n_chunks);
 
-    int KV_max_sj = (ne30 - 1) * FATTN_KQ_STRIDE;
-    for (; KV_max_sj >= 0; KV_max_sj -= FATTN_KQ_STRIDE) {
-        int all_inf = 1;
+    int thr_min = ne30 * FATTN_KQ_STRIDE;
+    int thr_max = 0;
 
+    for (int k = k_beg; k < k_end; ++k) {
+        const int kv_pos = k * FATTN_KQ_STRIDE;
+        uint32_t non_inf = 0;
 #pragma unroll
         for (int j = 0; j < ncols1; ++j) {
-            const float2 tmp = __half22float2(mask[j*s31 + KV_max_sj/2 + tid]);
-            all_inf = all_inf && int(isinf(tmp.x)) && int(isinf(tmp.y));
+            const uint32_t raw = *reinterpret_cast<const uint32_t *>(&mask[j*s31 + kv_pos/2 + tid]);
+            non_inf |= ((raw & 0x7FFF7FFFu) ^ 0x7C007C00u);
         }
-
-        all_inf = warp_reduce_all(all_inf);
-        if (tid % WARP_SIZE == 0) {
-            buf_iw[tid / WARP_SIZE] = all_inf;
-        }
-        __syncthreads();
-        all_inf = buf_iw[tid % WARP_SIZE];
-        __syncthreads();
-        all_inf = warp_reduce_all(all_inf);
-
-        if (!all_inf) {
-            break;
+        if (non_inf != 0) {
+            thr_min = min(thr_min, kv_pos);
+            thr_max = max(thr_max, kv_pos + FATTN_KQ_STRIDE);
         }
     }
 
-    // If the break in the loop was not triggered, KV_max_sj is now -FATTN_KQ_STRIDE.
-    // If the break was triggered it's the lower edge of the tile with the first non-masked values.
-    // In either case, walk back the decrementation by FATTN_KQ_STRIDE.
-    KV_max_sj += FATTN_KQ_STRIDE;
-
-    if (threadIdx.x != 0) {
-        return;
+    constexpr int nwarps = (FATTN_KQ_STRIDE / 2) / WARP_SIZE;
+#pragma unroll
+    for (int off = WARP_SIZE / 2; off >= 1; off >>= 1) {
+        thr_max = max(thr_max, ggml_cuda_shfl_xor(thr_max, off, WARP_SIZE));
+        thr_min = min(thr_min, ggml_cuda_shfl_xor(thr_min, off, WARP_SIZE));
     }
 
-    KV_max[sequence*ne31 + jt] = KV_max_sj;
+    __shared__ int buf_max[nwarps];
+    __shared__ int buf_min[nwarps];
+    if (tid % WARP_SIZE == 0) {
+        buf_max[tid / WARP_SIZE] = thr_max;
+        buf_min[tid / WARP_SIZE] = thr_min;
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        int cta_max = buf_max[0];
+        int cta_min = buf_min[0];
+#pragma unroll
+        for (int w = 1; w < nwarps; ++w) {
+            cta_max = max(cta_max, buf_max[w]);
+            cta_min = min(cta_min, buf_min[w]);
+        }
+        if (cta_max > 0) {
+            const int out_idx = sequence*ne31 + jt;
+            if (n_chunks == 1) {
+                KV_max[out_idx] = cta_max;
+                KV_max[gridDim.x*gridDim.y + out_idx] = cta_min;
+            } else {
+                atomicMax(&KV_max[out_idx], cta_max);
+                atomicMin(&KV_max[gridDim.x*gridDim.y + out_idx], cta_min);
+            }
+        }
+    }
 }
 
 template <int ncols1>
 void launch_fattn_mask_to_KV_max(const ggml_cuda_kernel_launch_params & params, const half2 * mask, int * KV_max, int iter_k, int64_t s31, uint3 ne33, int64_t s33) {
+    const int ne_KV_max = int(params.block_nums.x * params.block_nums.y);
+    const int init_blocks = (ne_KV_max + 255) / 256;
+    flash_attn_init_KV_min_max<<<init_blocks, 256, 0, params.stream>>>(KV_max, ne_KV_max, iter_k * FATTN_KQ_STRIDE);
     ggml_cuda_kernel_launch(flash_attn_mask_to_KV_max<ncols1>, params, mask, KV_max, iter_k, s31, ne33, s33);
 }
 
@@ -504,7 +531,7 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1(ggml_backend_cuda_con
     }
 
     if constexpr (ncols2 <= 16) {
-        if (Q->ne[1] <= 16/ncols2) {
+        if (!volta_mma_available(cc) && Q->ne[1] <= 16/ncols2) {
             ggml_cuda_flash_attn_ext_mma_f16_case<DKQ, DV, 16/ncols2, ncols2, type_K, type_V>(ctx, dst);
             return;
         }
@@ -749,6 +776,10 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_head_size(ggml_backend_cuda_
 }
 
 static void ggml_cuda_flash_attn_ext_mma_f16(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    if (ggml_cuda_fattn_mma_volta_q4_1_supported(ggml_cuda_info().devices[ctx.device].cc, dst)) {
+        ggml_cuda_flash_attn_ext_mma_f16_volta_q4_1(ctx, dst);
+        return;
+    }
     const ggml_tensor * K = dst->src[1];
     const ggml_tensor * V = dst->src[2];
 
@@ -1043,7 +1074,7 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
 
     // without a bias only the MMA and vec kernels read K/V through kv_rows
     if (kv_rows) {
-        if (!(GGML_CUDA_CC_IS_NVIDIA(cc) && turing_mma_available(cc) && mask)) {
+        if (!(GGML_CUDA_CC_IS_NVIDIA(cc) && (turing_mma_available(cc) || volta_mma_available(cc)) && mask)) {
             return BEST_FATTN_KERNEL_NONE;
         }
         float logit_softcap = 0.0f;
@@ -1052,7 +1083,7 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
         // the vec kernel reads quantized/bf16/f8 K/V in place, the MMA kernel would convert the whole cache to f16
         // only for K/V pairs with a compiled vec kernel, the f16 fallback of the vec kernel also converts the whole cache
         const bool vec_rows = n_kv % FATTN_KQ_STRIDE == 0 &&
-            (K->type != GGML_TYPE_F16 || V->type != GGML_TYPE_F16) && K->type != GGML_TYPE_F32 && V->type != GGML_TYPE_F32 &&
+            (volta_mma_available(cc) || K->type != GGML_TYPE_F16 || V->type != GGML_TYPE_F16) && K->type != GGML_TYPE_F32 && V->type != GGML_TYPE_F32 &&
             Q->ne[1] == 1 && logit_softcap == 0.0f && ggml_cuda_get_fattn_vec_case(Q->ne[0], K->type, V->type) != nullptr;
         if (vec_rows) {
             return BEST_FATTN_KERNEL_VEC;
@@ -1202,10 +1233,11 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
             need_f16_K = !ggml_cuda_flash_attn_ext_tile_can_use_quant(ggml_cuda_info().devices[device].cc, dst);
             need_f16_V = need_f16_K;
             break;
-        case BEST_FATTN_KERNEL_MMA_F16:
-            need_f16_K = true;
-            need_f16_V = true;
-            break;
+        case BEST_FATTN_KERNEL_MMA_F16: {
+            const bool native_volta_q4_1 = ggml_cuda_fattn_mma_volta_q4_1_supported(ggml_cuda_info().devices[device].cc, dst);
+            need_f16_K = !native_volta_q4_1;
+            need_f16_V = !native_volta_q4_1;
+        } break;
         case BEST_FATTN_KERNEL_VEC: {
             const bool f16_fallback = ggml_cuda_get_fattn_vec_case(Q->ne[0], K->type, V->type) == nullptr;
             need_f16_K = K->type == GGML_TYPE_F32 || f16_fallback;

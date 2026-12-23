@@ -1,0 +1,8 @@
+#pragma once
+
+#include "common.cuh"
+#include "common-context.cuh"
+
+bool ggml_cuda_fattn_mma_volta_q4_1_supported(int cc, const ggml_tensor * dst);
+
+void ggml_cuda_flash_attn_ext_mma_f16_volta_q4_1(ggml_backend_cuda_context & ctx, ggml_tensor * dst);

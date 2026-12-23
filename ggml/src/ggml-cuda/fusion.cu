@@ -9,6 +9,7 @@
 #include "inkling2.cuh"
 #include "mm.cuh"
 #include "mmq-few.cuh"
+#include "mmq-volta-q4k.cuh"
 #include "mmvf.cuh"
 #include "mmvq.cuh"
 #include "moe-weighted-reduction.cuh"
@@ -52,6 +53,16 @@ static bool ggml_cuda_should_fuse_mul_mat(const ggml_tensor * ffn_up,
 
     if (!is_mul_mat && !is_mul_mat_id) {
         return false;
+    }
+
+    if (is_mul_mat) {
+        const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
+        if (ggml_cuda_volta_q4k_is_repacked(ffn_up->src[0]->data, nullptr, nullptr) ||
+            ggml_cuda_volta_q4k_is_repacked(ffn_gate->src[0]->data, nullptr, nullptr) ||
+            ggml_cuda_volta_q4k_can_repack(ffn_up->src[0], cc) ||
+            ggml_cuda_volta_q4k_can_repack(ffn_gate->src[0], cc)) {
+            return false;
+        }
     }
 
     if (ggml_get_src_scale(ffn_up, 0) || ggml_get_src_scale(ffn_gate, 0)) {
@@ -2173,12 +2184,467 @@ static int ggml_cuda_try_fuse_mul_mat_vec_q_group(ggml_backend_cuda_context * cu
 }
 
 // try and fuse nodes and return the number of nodes to skip
+static int ggml_cuda_try_fuse_volta_q4k_swiglu(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    if (i + 2 >= cgraph->n_nodes) {
+        return 0;
+    }
+    const ggml_tensor * n0 = cgraph->nodes[i];
+    const ggml_tensor * n1 = cgraph->nodes[i + 1];
+    ggml_tensor * glu      = cgraph->nodes[i + 2];
+    if (n0->op != GGML_OP_MUL_MAT || n1->op != GGML_OP_MUL_MAT || glu->op != GGML_OP_GLU) {
+        return 0;
+    }
+    if (ggml_get_glu_op(glu) != GGML_GLU_OP_SWIGLU || ggml_get_op_params_i32(glu, 1) != 0) {
+        return 0;
+    }
+    const ggml_tensor * gate_mm = glu->src[0];
+    const ggml_tensor * up_mm   = glu->src[1];
+    const bool pair_ok = (gate_mm == n0 && up_mm == n1) || (gate_mm == n1 && up_mm == n0);
+    if (!pair_ok || gate_mm->src[1] != up_mm->src[1]) {
+        return 0;
+    }
+    if (ggml_get_src_scale(gate_mm, 0) != nullptr || ggml_get_src_scale(up_mm, 0) != nullptr) {
+        return 0;
+    }
+    if (ggml_get_op_params_i32(gate_mm, 1) != GGML_HINT_NONE || ggml_get_op_params_i32(up_mm, 1) != GGML_HINT_NONE) {
+        return 0;
+    }
+    if (!ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_GLU }, { i + 2 })) {
+        return 0;
+    }
+    const int cc = ggml_cuda_info().devices[cuda_ctx->device].cc;
+    if (!ggml_cuda_should_use_volta_q4k_swiglu(gate_mm->src[0], up_mm->src[0], gate_mm->src[1], glu, cc)) {
+        return 0;
+    }
+    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(cuda_ctx->stream(), &cap) != cudaSuccess || cap != cudaStreamCaptureStatusNone) {
+        if (!ggml_cuda_volta_q4k_is_repacked(gate_mm->src[0]->data, nullptr, nullptr) ||
+                !ggml_cuda_volta_q4k_is_repacked(up_mm->src[0]->data, nullptr, nullptr)) {
+            return 0;
+        }
+    }
+    int out_nodes[] = { i + 2 };
+    if (!ggml_cuda_check_fusion_memory_ranges(cgraph, i, 3, out_nodes, 1)) {
+        return 0;
+    }
+    if (!ggml_cuda_mul_mat_volta_q4k_swiglu(*cuda_ctx, gate_mm->src[0], up_mm->src[0], gate_mm->src[1], glu)) {
+        return 0;
+    }
+    return 2;
+}
+
+static int ggml_cuda_try_fuse_volta_q4k_multi_mm(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    if (i + 2 >= cgraph->n_nodes) {
+        return 0;
+    }
+    const ggml_tensor * first = cgraph->nodes[i];
+    if (first->op != GGML_OP_MUL_MAT || first->src[1] == nullptr) {
+        return 0;
+    }
+    const ggml_tensor * shared_x = first->src[1];
+    const int max_k = std::min(4, cgraph->n_nodes - i);
+    const ggml_tensor * src0s[4];
+    ggml_tensor * dsts[4];
+    int out_nodes[4];
+    int k = 0;
+    for (; k < max_k; ++k) {
+        ggml_tensor * nd = cgraph->nodes[i + k];
+        if (nd->op != GGML_OP_MUL_MAT || nd->src[1] != shared_x) break;
+        if (nd->type != GGML_TYPE_F32) break;
+        if (ggml_get_src_scale(nd, 0) != nullptr) break;
+        if (ggml_get_op_params_i32(nd, 1) != GGML_HINT_NONE) break;
+        src0s[k] = nd->src[0];
+        dsts[k]  = nd;
+        out_nodes[k] = i + k;
+    }
+    if (k < 3) {
+        return 0;
+    }
+    const int cc = ggml_cuda_info().devices[cuda_ctx->device].cc;
+    // Try k=4 first, then k=3 if 4th tensor failed shape/repack checks
+    for (int try_k = k; try_k >= 3; --try_k) {
+        if (!ggml_cuda_should_use_volta_q4k_multi_mm(src0s, shared_x, try_k, cc)) {
+            continue;
+        }
+        cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+        if (cudaStreamIsCapturing(cuda_ctx->stream(), &cap) != cudaSuccess || cap != cudaStreamCaptureStatusNone) {
+            bool all_rp = true;
+            for (int j = 0; j < try_k; ++j) {
+                if (!ggml_cuda_volta_q4k_is_repacked(src0s[j]->data, nullptr, nullptr)) {
+                    all_rp = false;
+                    break;
+                }
+            }
+            if (!all_rp) continue;
+        }
+        if (!ggml_cuda_check_fusion_memory_ranges(cgraph, i, try_k, out_nodes, try_k)) {
+            continue;
+        }
+        if (ggml_cuda_mul_mat_volta_q4k_multi_mm(*cuda_ctx, src0s, shared_x, dsts, try_k)) {
+            return try_k - 1;
+        }
+    }
+    return 0;
+}
+
+
+// =========================================================================
+// Iter 36: Fused 1-warp (32-thread) top_p + [temp] + dist backend sampler
+// Replaces ~25 serial GGML ops per output row (K <= 64) with ONE ~1.5 us warp kernel.
+// =========================================================================
+struct ggml_cuda_fused_sampler_match {
+    int last_idx = -1;
+    int K = 0;
+    float top_p = 1.0f;
+    float inv_temp = 1.0f;
+    const ggml_tensor * logits_in   = nullptr; // F32 [K]
+    const ggml_tensor * cands_in    = nullptr; // I32 [K] or nullptr
+    const ggml_tensor * inp_uniform = nullptr; // F32 [1]
+    ggml_tensor * cands_out   = nullptr;       // I32 [K] (top_p_candidates)
+    ggml_tensor * logits_out  = nullptr;       // F32 [K] (top_p_logits or temp-scaled logits)
+    ggml_tensor * probs_out   = nullptr;       // F32 [K] (dist_probs)
+    ggml_tensor * sampled_out = nullptr;       // I32 [1] (dist_sampled_token)
+};
+
+static inline const ggml_tensor * ggml_cuda_unwrap_reshape(const ggml_tensor * t) {
+    while (t && t->op == GGML_OP_RESHAPE && t->src[0]) {
+        t = t->src[0];
+    }
+    return t;
+}
+
+static bool ggml_cuda_match_fused_top_p_dist(const ggml_cgraph * cgraph, int start_idx, ggml_cuda_fused_sampler_match & m) {
+    static int enabled = -1;
+    if (enabled < 0) {
+        const char * e = std::getenv("VOLTA_FUSED_SAMPLER");
+        enabled = (e && e[0] == '0') ? 0 : 1;
+    }
+    if (!enabled) return false;
+
+    const ggml_tensor * sort_node = cgraph->nodes[start_idx];
+    if (sort_node->op != GGML_OP_ARGSORT || sort_node->type != GGML_TYPE_I32) return false;
+    if (ggml_get_op_params_i32(sort_node, 0) != GGML_SORT_ORDER_DESC) return false;
+    const int64_t K = sort_node->ne[0];
+    if (K < 1 || K > 64 || ggml_nrows(sort_node) != 1) return false;
+    if (!sort_node->src[0] || sort_node->src[0]->type != GGML_TYPE_F32) return false;
+    const ggml_tensor * logits_in = ggml_cuda_unwrap_reshape(sort_node->src[0]);
+    if (!logits_in || logits_in->type != GGML_TYPE_F32 || !ggml_is_contiguous(logits_in) || ggml_nelements(logits_in) != K) {
+        return false;
+    }
+
+    // Scan forward up to 36 nodes for the terminating dist_sampled_token (GET_ROWS producing 1 I32)
+    const int max_end = std::min(cgraph->n_nodes - 1, start_idx + 36);
+    int last_idx = -1;
+    for (int j = start_idx + 10; j <= max_end; ++j) {
+        const ggml_tensor * cand = cgraph->nodes[j];
+        if (cand->op == GGML_OP_GET_ROWS && cand->type == GGML_TYPE_I32 && ggml_nelements(cand) == 1) {
+            // Check if src[0] traces back to sort_node (either directly or via top_p_candidates GET_ROWS)
+            const ggml_tensor * c0 = ggml_cuda_unwrap_reshape(cand->src[0]);
+            if (c0 == sort_node || (c0 && c0->op == GGML_OP_GET_ROWS && c0->src[1] == sort_node)) {
+                last_idx = j;
+                break;
+            }
+        }
+    }
+    if (last_idx < 0) return false;
+
+    ggml_tensor * sampled_out = cgraph->nodes[last_idx];
+    // 1. Validate candidates path: sampled_out->src[0] = reshape(cands_out)
+    ggml_tensor * cands_out = const_cast<ggml_tensor *>(ggml_cuda_unwrap_reshape(sampled_out->src[0]));
+    const ggml_tensor * cands_in = nullptr;
+    if (cands_out != sort_node) {
+        if (!cands_out || cands_out->op != GGML_OP_GET_ROWS || cands_out->type != GGML_TYPE_I32 || cands_out->src[1] != sort_node) return false;
+        cands_in = ggml_cuda_unwrap_reshape(cands_out->src[0]);
+        if (!cands_in || cands_in->type != GGML_TYPE_I32 || !ggml_is_contiguous(cands_in) || ggml_nelements(cands_in) != K) {
+            return false;
+        }
+    }
+
+    // 2. Validate dist tail backward from sampled_out->src[1]:
+    //    CPY(I32) <- SCALE(-1, K) <- CLAMP(1, K) <- SUM <- STEP <- SUB(cumsum, inp_uniform) <- CUMSUM <- SOFT_MAX(dist_probs)
+    const ggml_tensor * n_idx = sampled_out->src[1];
+    if (!n_idx || n_idx->op != GGML_OP_CPY || n_idx->type != GGML_TYPE_I32) return false;
+    const ggml_tensor * n_sb = n_idx->src[0];
+    if (!n_sb || n_sb->op != GGML_OP_SCALE) return false;
+    if (ggml_get_op_params_f32(n_sb, 0) != -1.0f || ggml_get_op_params_f32(n_sb, 1) != (float) K) return false;
+    const ggml_tensor * n_cl = n_sb->src[0];
+    if (!n_cl || n_cl->op != GGML_OP_CLAMP) return false;
+    if (ggml_get_op_params_f32(n_cl, 0) != 1.0f || ggml_get_op_params_f32(n_cl, 1) != (float) K) return false;
+    const ggml_tensor * n_sum = n_cl->src[0];
+    if (!n_sum || n_sum->op != GGML_OP_SUM) return false;
+    const ggml_tensor * n_step = n_sum->src[0];
+    if (!n_step || n_step->op != GGML_OP_UNARY || ggml_get_unary_op(n_step) != GGML_UNARY_OP_STEP) return false;
+    const ggml_tensor * n_sub = n_step->src[0];
+    if (!n_sub || n_sub->op != GGML_OP_SUB || !n_sub->src[1] || n_sub->src[1]->type != GGML_TYPE_F32 || ggml_nelements(n_sub->src[1]) != 1) return false;
+    const ggml_tensor * inp_uniform = n_sub->src[1];
+    const ggml_tensor * n_cs2 = n_sub->src[0];
+    if (!n_cs2 || n_cs2->op != GGML_OP_CUMSUM) return false;
+    ggml_tensor * probs_out = const_cast<ggml_tensor *>(n_cs2->src[0]);
+    if (!probs_out || probs_out->op != GGML_OP_SOFT_MAX || probs_out->src[1] != nullptr || probs_out->src[2] != nullptr) return false;
+    if (ggml_get_op_params_f32(probs_out, 0) != 1.0f || ggml_get_op_params_f32(probs_out, 1) != 0.0f) return false;
+
+    // 3. Optional temperature SCALE between top_p_logits and dist_probs
+    float inv_temp = 1.0f;
+    ggml_tensor * final_logits = const_cast<ggml_tensor *>(ggml_cuda_unwrap_reshape(probs_out->src[0]));
+    const ggml_tensor * top_p_add = final_logits;
+    if (top_p_add && top_p_add->op == GGML_OP_SCALE && ggml_get_op_params_f32(top_p_add, 1) == 0.0f) {
+        inv_temp = ggml_get_op_params_f32(top_p_add, 0);
+        top_p_add = ggml_cuda_unwrap_reshape(top_p_add->src[0]);
+    }
+    if (!top_p_add || top_p_add->op != GGML_OP_ADD) return false;
+
+    // 4. Validate top_p body: ADD(sorted_logits, LOG(reshape(SET_ROWS(reshape(mask), ones, cast(clamp(sum(mask)))))))
+    const ggml_tensor * sorted_logits = ggml_cuda_unwrap_reshape(top_p_add->src[0]);
+    if (!sorted_logits || sorted_logits->op != GGML_OP_GET_ROWS || sorted_logits->src[1] != sort_node) return false;
+    if (ggml_cuda_unwrap_reshape(sorted_logits->src[0]) != logits_in) return false;
+
+    const ggml_tensor * n_log = top_p_add->src[1];
+    if (!n_log || n_log->op != GGML_OP_LOG) return false;
+    const ggml_tensor * n_set = ggml_cuda_unwrap_reshape(n_log->src[0]);
+    if (!n_set || n_set->op != GGML_OP_SET_ROWS) return false;
+    // ggml_set_rows(ctx, dst=mask_reshaped, src=ones, idxs=cast(idxf)) stores src[0]=ones, src[1]=idxs, src[2]=mask_reshaped
+    const ggml_tensor * n_ones   = n_set->src[0];
+    const ggml_tensor * n_p_idx  = n_set->src[1];
+    const ggml_tensor * n_p_mask = ggml_cuda_unwrap_reshape(n_set->src[2]);
+    if (!n_p_mask || n_p_mask->op != GGML_OP_UNARY || ggml_get_unary_op(n_p_mask) != GGML_UNARY_OP_STEP) return false;
+    const ggml_tensor * n_p_sb = n_p_mask->src[0];
+    if (!n_p_sb || n_p_sb->op != GGML_OP_SCALE || ggml_get_op_params_f32(n_p_sb, 0) != -1.0f) return false;
+    const float top_p = ggml_get_op_params_f32(n_p_sb, 1);
+    const ggml_tensor * n_p_cs = n_p_sb->src[0];
+    if (!n_p_cs || n_p_cs->op != GGML_OP_CUMSUM) return false;
+    const ggml_tensor * n_p_sm = n_p_cs->src[0];
+    if (!n_p_sm || n_p_sm->op != GGML_OP_SOFT_MAX || n_p_sm->src[1] != nullptr || n_p_sm->src[2] != nullptr) return false;
+    if (ggml_get_op_params_f32(n_p_sm, 0) != 1.0f || ggml_get_op_params_f32(n_p_sm, 1) != 0.0f) return false;
+    if (ggml_cuda_unwrap_reshape(n_p_sm->src[0]) != sorted_logits) return false;
+    if (!n_ones || n_ones->op != GGML_OP_SCALE || ggml_get_op_params_f32(n_ones, 0) != 0.0f || ggml_get_op_params_f32(n_ones, 1) != 1.0f) return false;
+    if (!n_p_idx || n_p_idx->op != GGML_OP_CPY || n_p_idx->type != GGML_TYPE_I32) return false;
+    const ggml_tensor * n_p_cl = n_p_idx->src[0];
+    if (!n_p_cl || n_p_cl->op != GGML_OP_CLAMP || n_p_cl != n_ones->src[0]) return false;
+    if (ggml_get_op_params_f32(n_p_cl, 0) != 0.0f || ggml_get_op_params_f32(n_p_cl, 1) != (float)(K - 1)) return false;
+    const ggml_tensor * n_p_sum = n_p_cl->src[0];
+    if (!n_p_sum || n_p_sum->op != GGML_OP_SUM || n_p_sum->src[0] != n_p_mask) return false;
+
+    // 5. Verify EVERY node in [start_idx .. last_idx] belongs strictly to this validated top_p + [temp] + dist chain
+    const ggml_tensor * allowed_chain[] = {
+        sort_node,
+        cands_out, sampled_out->src[0],
+        sorted_logits->src[0], sorted_logits, n_p_sm->src[0],
+        n_p_sm, n_p_cs, n_p_sb, n_p_mask,
+        n_p_sum, n_p_cl, n_ones, n_p_idx,
+        n_set->src[2], n_set, n_log->src[0], n_log, top_p_add,
+        final_logits, probs_out->src[0], probs_out, n_cs2,
+        inp_uniform, n_sub, n_step, n_sum, n_cl, n_sb, n_idx, sampled_out,
+    };
+    for (int k = start_idx; k <= last_idx; ++k) {
+        const ggml_tensor * nk = cgraph->nodes[k];
+        if (nk->op == GGML_OP_NONE) continue;
+        bool ok = false;
+        for (const ggml_tensor * a : allowed_chain) {
+            if (nk == a) { ok = true; break; }
+        }
+        if (!ok && nk->op == GGML_OP_RESHAPE) {
+            // allow intermediate reshape wrappers of chain nodes
+            for (const ggml_tensor * a : allowed_chain) {
+                if (nk->src[0] == a) { ok = true; break; }
+            }
+        }
+        if (!ok && nk->op == GGML_OP_VIEW && nk->type == GGML_TYPE_F32 && ggml_nelements(nk) == 1) {
+            // allow zero-op scalar uniform view node (e.g. uniform_i view of uniform_buf)
+            ok = true;
+        }
+        if (!ok) {
+            return false;
+        }
+    }
+
+    // Also verify no node AFTER last_idx references an unemitted intermediate node in [start_idx .. last_idx]
+    for (int k = last_idx + 1; k < cgraph->n_nodes; ++k) {
+        const ggml_tensor * nk = cgraph->nodes[k];
+        for (int s = 0; s < GGML_MAX_SRC; ++s) {
+            const ggml_tensor * src_t = nk->src[s];
+            if (!src_t) continue;
+            const ggml_tensor * src_u = ggml_cuda_unwrap_reshape(src_t);
+            if (src_u == cands_out || src_u == final_logits || src_u == probs_out || src_u == sampled_out || src_u == inp_uniform) continue;
+            for (int r = start_idx; r <= last_idx; ++r) {
+                if (cgraph->nodes[r] == src_t) return false;
+            }
+        }
+    }
+
+    // Verify outputs are contiguous and buffers are valid
+    if (!ggml_is_contiguous(cands_out) || !ggml_is_contiguous(final_logits) ||
+        !ggml_is_contiguous(probs_out) || !ggml_is_contiguous(sampled_out)) {
+        return false;
+    }
+
+    m.last_idx    = last_idx;
+    m.K           = (int) K;
+    m.top_p       = top_p;
+    m.inv_temp    = inv_temp;
+    m.logits_in   = logits_in;
+    m.cands_in    = cands_in;
+    m.inp_uniform = inp_uniform;
+    m.cands_out   = cands_out;
+    m.logits_out  = final_logits;
+    m.probs_out   = probs_out;
+    m.sampled_out = sampled_out;
+    return true;
+}
+
+static __global__ void ggml_cuda_fused_top_p_temp_dist_k64_kernel(
+        const float * __restrict__ logits_in,
+        const int   * __restrict__ cands_in,
+        const float * __restrict__ inp_uniform,
+        int         * __restrict__ sampled_out,
+        float       * __restrict__ probs_out,
+        float       * __restrict__ logits_out,
+        int         * __restrict__ cands_out,
+        int K, float top_p, float inv_temp) {
+    const int lane = threadIdx.x; // 0..31
+
+    __shared__ float s_val[64];
+    __shared__ int   s_idx[64];
+    __shared__ float s_cdf[64];
+
+    const int i0 = lane;
+    const int i1 = lane + 32;
+    s_val[i0] = (i0 < K) ? logits_in[i0] : -INFINITY;
+    s_idx[i0] = (i0 < K) ? (cands_in ? cands_in[i0] : i0) : -1;
+    s_val[i1] = (i1 < K) ? logits_in[i1] : -INFINITY;
+    s_idx[i1] = (i1 < K) ? (cands_in ? cands_in[i1] : i1) : -1;
+    const float u = inp_uniform[0];
+    __syncwarp();
+
+    // 64-element bitonic sort descending (stable-like tie-break on index for determinism)
+    #pragma unroll
+    for (int size = 2; size <= 64; size <<= 1) {
+        #pragma unroll
+        for (int stride = size >> 1; stride > 0; stride >>= 1) {
+            const int block_id = lane / stride;
+            const int offset   = lane % stride;
+            const int pos0     = block_id * (stride << 1) + offset;
+            const int pos1     = pos0 + stride;
+            const bool dir     = ((pos0 & size) == 0);
+            const float v0 = s_val[pos0], v1 = s_val[pos1];
+            const int   c0 = s_idx[pos0], c1 = s_idx[pos1];
+            const bool do_swap = dir ? (v0 < v1) : (v0 > v1);
+            if (do_swap) {
+                s_val[pos0] = v1; s_idx[pos0] = c1;
+                s_val[pos1] = v0; s_idx[pos1] = c0;
+            }
+            __syncwarp();
+        }
+    }
+
+    // Softmax #1 (for top_p)
+    const float max1 = s_val[0];
+    const float e0 = (i0 < K && isfinite(s_val[i0])) ? expf(s_val[i0] - max1) : 0.0f;
+    const float e1 = (i1 < K && isfinite(s_val[i1])) ? expf(s_val[i1] - max1) : 0.0f;
+    float sum1 = e0 + e1;
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) sum1 += __shfl_xor_sync(0xffffffffu, sum1, off);
+    const float inv_s1 = (sum1 > 0.0f) ? (1.0f / sum1) : 0.0f;
+    s_cdf[i0] = e0 * inv_s1;
+    s_cdf[i1] = e1 * inv_s1;
+    __syncwarp();
+
+    // Prefix sum #1 on contiguous pairs (j0 = 2*lane, j1 = 2*lane+1)
+    const int j0 = lane * 2;
+    const int j1 = lane * 2 + 1;
+    const float q0 = s_cdf[j0];
+    const float q1 = s_cdf[j1];
+    float ps1 = q0 + q1;
+    #pragma unroll
+    for (int off = 1; off < 32; off <<= 1) {
+        const float x = __shfl_up_sync(0xffffffffu, ps1, off);
+        if (lane >= off) ps1 += x;
+    }
+    const float prev_j0 = ps1 - (q0 + q1);
+    const float prev_j1 = prev_j0 + q0;
+
+    // Inclusive top_p (matches top_p_backend_apply: step(top_p - cdf[j]) + set_rows(idxf, 1))
+    const bool keep0 = (j0 < K) && (j0 == 0 || prev_j0 < top_p);
+    const bool keep1 = (j1 < K) && (j1 == 0 || prev_j1 < top_p);
+
+    const float l0 = keep0 ? (s_val[j0] * inv_temp) : -INFINITY;
+    const float l1 = keep1 ? (s_val[j1] * inv_temp) : -INFINITY;
+
+    if (j0 < K) {
+        cands_out[j0]  = s_idx[j0];
+        logits_out[j0] = l0;
+    }
+    if (j1 < K) {
+        cands_out[j1]  = s_idx[j1];
+        logits_out[j1] = l1;
+    }
+
+    // Softmax #2 (for dist)
+    const float max2 = __shfl_sync(0xffffffffu, l0, 0);
+    const float d0 = isfinite(l0) ? expf(l0 - max2) : 0.0f;
+    const float d1 = isfinite(l1) ? expf(l1 - max2) : 0.0f;
+    float sum2 = d0 + d1;
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) sum2 += __shfl_xor_sync(0xffffffffu, sum2, off);
+    const float inv_s2 = (sum2 > 0.0f) ? (1.0f / sum2) : 0.0f;
+    const float dp0 = d0 * inv_s2;
+    const float dp1 = d1 * inv_s2;
+
+    if (j0 < K) probs_out[j0] = dp0;
+    if (j1 < K) probs_out[j1] = dp1;
+
+    // Prefix sum #2 + multinomial draw (first j < K where cdf2[j] > u)
+    float ps2 = dp0 + dp1;
+    #pragma unroll
+    for (int off = 1; off < 32; off <<= 1) {
+        const float x = __shfl_up_sync(0xffffffffu, ps2, off);
+        if (lane >= off) ps2 += x;
+    }
+    const float base2  = ps2 - (dp0 + dp1);
+    const float cdf2_0 = base2 + dp0;
+    const float cdf2_1 = ps2;
+
+    const unsigned m0 = __ballot_sync(0xffffffffu, (j0 < K) && (cdf2_0 > u));
+    const unsigned m1 = __ballot_sync(0xffffffffu, (j1 < K) && (cdf2_1 > u));
+    if (lane == 0) {
+        int pick = K - 1;
+        const unsigned both = m0 | m1;
+        if (both) {
+            const int first_lane = __ffs(both) - 1;
+            pick = ((m0 >> first_lane) & 1u) ? (first_lane * 2) : (first_lane * 2 + 1);
+        }
+        sampled_out[0] = s_idx[pick];
+    }
+}
+
+
 int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    if (int n = ggml_cuda_try_fuse_volta_q4k_swiglu(cuda_ctx, cgraph, i)) {
+        return n;
+    }
+    if (int n = ggml_cuda_try_fuse_volta_q4k_multi_mm(cuda_ctx, cgraph, i)) {
+        return n;
+    }
     if (int n = ggml_cuda_try_fuse_inkling2(cuda_ctx, cgraph, i)) {
         return n;
     }
 
     ggml_tensor * node = cgraph->nodes[i];
+
+    if (node->op == GGML_OP_ARGSORT) {
+        ggml_cuda_fused_sampler_match sm;
+        if (ggml_cuda_match_fused_top_p_dist(cgraph, i, sm)) {
+            ggml_cuda_fused_top_p_temp_dist_k64_kernel<<<1, 32, 0, cuda_ctx->stream()>>>(
+                (const float *) sm.logits_in->data,
+                sm.cands_in ? (const int *) sm.cands_in->data : nullptr,
+                (const float *) sm.inp_uniform->data,
+                (int *) sm.sampled_out->data,
+                (float *) sm.probs_out->data,
+                (float *) sm.logits_out->data,
+                (int *) sm.cands_out->data,
+                sm.K, sm.top_p, sm.inv_temp);
+            return sm.last_idx - i;
+        }
+    }
 
     if (node->op == GGML_OP_GET_ROWS) {
         if (int n = ggml_cuda_try_fuse_ssm_conv_hist(cuda_ctx, cgraph, i)) {
@@ -2779,6 +3245,17 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
 
     ggml_cuda_set_device(cuda_ctx->device);
     for (int i = 0; i < cgraph->n_nodes; ++i) {
+        if (cgraph->nodes[i]->op == GGML_OP_ARGSORT) {
+            ggml_cuda_fused_sampler_match sm;
+            if (ggml_cuda_match_fused_top_p_dist(cgraph, i, sm)) {
+                add_alloc_deps(i, sm.last_idx);
+                for (ggml_tensor * t : { sm.cands_out, sm.logits_out, sm.probs_out }) {
+                    params->add_alloc_dep(params->user_data, t, sm.sampled_out);
+                }
+                i = sm.last_idx;
+                continue;
+            }
+        }
         ggml_cuda_gather_ssm_conv_state(cgraph, i, params);
         ggml_cuda_gather_gdn_prologue(cgraph, i, params);
     }

@@ -250,9 +250,187 @@ static __global__ void top_k_radix_gather(
     }
 }
 
+
+// 2-stage SMEM radix top-k for few rows, small k <= 64, large vocab (32K..262K):
+// 2 kernel launches instead of 10 (2.2x faster + -256 CUDA graph nodes/step at C4!).
+static __device__ __forceinline__ uint32_t top_k_smem_radix_select_k(
+        const uint32_t * s_ord, int n, int k, int * s_hist, int * s_meta) {
+    const int tid = threadIdx.x;
+    const int lane = tid & 31, wid = tid >> 5;
+    uint32_t prefix = 0, pmask = 0;
+    int rank = k;
+    __shared__ int warp_sums[8];
+
+    #pragma unroll
+    for (int pass = 0; pass < 4; ++pass) {
+        const int shift = 24 - pass * 8;
+        s_hist[tid] = 0;
+        __syncthreads();
+        for (int i = tid; i < n; i += 256) {
+            const uint32_t o = s_ord[i];
+            if ((o & pmask) == prefix) {
+                atomicAdd(&s_hist[(o >> shift) & 255u], 1);
+            }
+        }
+        __syncthreads();
+
+        const int cnt = s_hist[255 - tid];
+        int val = cnt;
+        #pragma unroll
+        for (int off = 1; off < 32; off <<= 1) {
+            int t = __shfl_up_sync(0xffffffffu, val, off);
+            if (lane >= off) val += t;
+        }
+        if (lane == 31) warp_sums[wid] = val;
+        __syncthreads();
+        if (wid == 0) {
+            int ws = (lane < 8) ? warp_sums[lane] : 0;
+            #pragma unroll
+            for (int off = 1; off < 8; off <<= 1) {
+                int t = __shfl_up_sync(0xffffffffu, ws, off);
+                if (lane >= off) ws += t;
+            }
+            if (lane < 8) warp_sums[lane] = ws;
+        }
+        __syncthreads();
+        const int inc = val + ((wid > 0) ? warp_sums[wid - 1] : 0);
+        const int exc = inc - cnt;
+        if (exc < rank && inc >= rank) {
+            s_meta[0] = 255 - tid;
+            s_meta[1] = rank - exc;
+        }
+        __syncthreads();
+        const uint32_t chosen = (uint32_t) s_meta[0];
+        rank = s_meta[1];
+        prefix |= (chosen << shift);
+        pmask  |= (0xFFu << shift);
+    }
+    return prefix;
+}
+
+template <int NBLK>
+static __global__ void top_k_2stage_s1(
+        const float * __restrict__ src,
+        uint32_t * __restrict__ tmp_ord,
+        int * __restrict__ tmp_idx,
+        int ncols, int k) {
+    __shared__ uint32_t s_ord[4096];
+    __shared__ int s_hist[256];
+    __shared__ int s_meta[4];
+
+    const int tid = threadIdx.x;
+    const int chunk = (ncols + NBLK - 1) / NBLK;
+    const int base  = blockIdx.x * chunk;
+    const int n     = min(chunk, max(0, ncols - base));
+    const int64_t row_off = (int64_t) blockIdx.y * ncols;
+    const int out_base = (blockIdx.y * NBLK + blockIdx.x) * k;
+
+    for (int i = tid; i < n; i += 256) {
+        s_ord[i] = top_k_float_to_ordered(__ldg(src + row_off + base + i));
+    }
+    __syncthreads();
+
+    if (n <= k) {
+        for (int i = tid; i < k; i += 256) {
+            if (i < n) { tmp_ord[out_base + i] = s_ord[i]; tmp_idx[out_base + i] = base + i; }
+            else       { tmp_ord[out_base + i] = 0u;       tmp_idx[out_base + i] = -1; }
+        }
+        return;
+    }
+
+    const uint32_t thresh = top_k_smem_radix_select_k(s_ord, n, k, s_hist, s_meta);
+    if (tid == 0) { s_meta[2] = 0; s_meta[3] = 0; }
+    __syncthreads();
+
+    for (int i = tid; i < n; i += 256) {
+        const uint32_t o = s_ord[i];
+        if (o > thresh) {
+            const int pos = atomicAdd(&s_meta[2], 1);
+            if (pos < k) { tmp_ord[out_base + pos] = o; tmp_idx[out_base + pos] = base + i; }
+        }
+    }
+    __syncthreads();
+    const int gt_cnt = s_meta[2];
+    const int rem = k - gt_cnt;
+    if (rem > 0) {
+        for (int i = tid; i < n; i += 256) {
+            const uint32_t o = s_ord[i];
+            if (o == thresh) {
+                const int pos = atomicAdd(&s_meta[3], 1);
+                if (pos < rem) { tmp_ord[out_base + gt_cnt + pos] = o; tmp_idx[out_base + gt_cnt + pos] = base + i; }
+            }
+        }
+    }
+}
+
+template <int NBLK>
+static __global__ void top_k_2stage_s2(
+        const uint32_t * __restrict__ tmp_ord,
+        const int * __restrict__ tmp_idx,
+        int * __restrict__ dst,
+        int k) {
+    __shared__ uint32_t s_ord[4096];
+    __shared__ int s_idx[4096];
+    __shared__ int s_hist[256];
+    __shared__ int s_meta[4];
+
+    const int tid = threadIdx.x;
+    const int n = NBLK * k;
+    const int in_base  = blockIdx.y * n;
+    const int out_base = blockIdx.y * k;
+
+    for (int i = tid; i < n; i += 256) {
+        s_ord[i] = __ldg(tmp_ord + in_base + i);
+        s_idx[i] = __ldg(tmp_idx + in_base + i);
+    }
+    __syncthreads();
+
+    const uint32_t thresh = top_k_smem_radix_select_k(s_ord, n, k, s_hist, s_meta);
+    if (tid == 0) { s_meta[2] = 0; s_meta[3] = 0; }
+    __syncthreads();
+
+    for (int i = tid; i < n; i += 256) {
+        if (s_ord[i] > thresh && s_idx[i] >= 0) {
+            const int pos = atomicAdd(&s_meta[2], 1);
+            if (pos < k) dst[out_base + pos] = s_idx[i];
+        }
+    }
+    __syncthreads();
+    const int gt_cnt = s_meta[2];
+    const int rem = k - gt_cnt;
+    if (rem > 0) {
+        for (int i = tid; i < n; i += 256) {
+            if (s_ord[i] == thresh && s_idx[i] >= 0) {
+                const int pos = atomicAdd(&s_meta[3], 1);
+                if (pos < rem) dst[out_base + gt_cnt + pos] = s_idx[i];
+            }
+        }
+    }
+}
+
+static void top_k_2stage_cuda(
+        ggml_cuda_pool & pool,
+        const float *    src,
+        int *            dst,
+        const int        ncols,
+        const int64_t    nrows,
+        const int        k,
+        cudaStream_t     stream) {
+    constexpr int NBLK = 64;
+    const size_t n_tmp = (size_t) nrows * NBLK * k;
+    ggml_cuda_pool_alloc<uint32_t> tmp_ord(pool, n_tmp);
+    ggml_cuda_pool_alloc<int>      tmp_idx(pool, n_tmp);
+    top_k_2stage_s1<NBLK><<<dim3(NBLK, (unsigned) nrows), 256, 0, stream>>>(src, tmp_ord.get(), tmp_idx.get(), ncols, k);
+    top_k_2stage_s2<NBLK><<<dim3(1,    (unsigned) nrows), 256, 0, stream>>>(tmp_ord.get(), tmp_idx.get(), dst, k);
+}
+
 static void top_k_radix_cuda(
         ggml_cuda_pool & pool,
         const float * src, int * dst, int ncols, int64_t nrows, int k, cudaStream_t stream) {
+    if (nrows >= 1 && nrows <= 4 && k >= 1 && k <= 64 && ncols >= 32768 && ncols <= 64 * 4096) {
+        top_k_2stage_cuda(pool, src, dst, ncols, nrows, k, stream);
+        return;
+    }
     constexpr int BLOCK_SIZE = 256;
     constexpr int RADIX_BITS = 8;
     constexpr int NBINS = 1 << RADIX_BITS;

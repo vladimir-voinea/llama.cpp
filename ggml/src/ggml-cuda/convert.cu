@@ -4,6 +4,7 @@
 #include "common-float.cuh"
 #include "common-math.cuh"
 #include "convert.cuh"
+#include "mmq-volta-q4k.cuh"
 #include "dequantize.cuh"
 
 #include <cstdint>
@@ -331,6 +332,114 @@ static void dequantize_row_q4_0_cuda(const void * vx, dst_t * y, const int64_t k
     dequantize_block_q4_0<<<nb, 32, 0, stream>>>(vx, y, nb32);
 }
 
+
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == GGML_CUDA_CC_VOLTA
+__device__ __forceinline__ half2 volta_dq_pair_f16(uint32_t pair_bits, half2 d_vec, half2 m_vec) {
+    uint32_t bits;
+    asm("or.b32 %0, %1, 0x64006400;" : "=r"(bits) : "r"(pair_bits));
+    half2 hv = __hadd2(*reinterpret_cast<const half2 *>(&bits), __float2half2_rn(-1024.0f));
+    return __hfma2(hv, d_vec, m_vec);
+}
+#endif
+
+static __global__ void fast_dequant_q4_1_f16_volta(const void * __restrict__ vx, half * __restrict__ yy, const int64_t nb32) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == GGML_CUDA_CC_VOLTA
+    const int64_t ib = (int64_t)blockIdx.x * (blockDim.x >> 2) + (threadIdx.x >> 2);
+    if (ib >= nb32) return;
+    const int t = threadIdx.x & 3;
+    const block_q4_1 * x = reinterpret_cast<const block_q4_1 *>(vx) + ib;
+    const half2 dm = __ldg(&x->dm);
+    const half2 d_vec = __low2half2(dm);
+    const half2 m_vec = __high2half2(dm);
+    const uint32_t w = __ldg(reinterpret_cast<const uint32_t *>(x->qs) + t);
+    const uint32_t l = w & 0x0F0F0F0Fu;
+    const uint32_t h = (w >> 4) & 0x0F0F0F0Fu;
+    uint2 out_lo, out_hi;
+    *reinterpret_cast<half2 *>(&out_lo.x) = volta_dq_pair_f16(__byte_perm(l, 0, 0x4140), d_vec, m_vec);
+    *reinterpret_cast<half2 *>(&out_lo.y) = volta_dq_pair_f16(__byte_perm(l, 0, 0x4342), d_vec, m_vec);
+    *reinterpret_cast<half2 *>(&out_hi.x) = volta_dq_pair_f16(__byte_perm(h, 0, 0x4140), d_vec, m_vec);
+    *reinterpret_cast<half2 *>(&out_hi.y) = volta_dq_pair_f16(__byte_perm(h, 0, 0x4342), d_vec, m_vec);
+    half * y = yy + ib * 32 + t * 4;
+    *reinterpret_cast<uint2 *>(y +  0) = out_lo;
+    *reinterpret_cast<uint2 *>(y + 16) = out_hi;
+#else
+    GGML_UNUSED_VARS(vx, yy, nb32);
+#endif
+}
+
+static __global__ void fast_dequant_q4_K_f16_volta(const void * __restrict__ vx, half * __restrict__ yy, const int64_t nblk) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == GGML_CUDA_CC_VOLTA
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int64_t sb = (int64_t)blockIdx.x * 32 + warp * 4 + (lane >> 3);
+    if (sb >= nblk) return;
+    const int t = lane & 7;
+    const block_q4_K * blk = reinterpret_cast<const block_q4_K *>(vx) + sb;
+    const uint4 qw = reinterpret_cast<const uint4 *>(blk->qs)[t];
+    const uint4 hdr = __ldg(reinterpret_cast<const uint4 *>(blk));
+    const half2 dm = *reinterpret_cast<const half2 *>(&hdr.x);
+    const float dall = __half2float(__low2half(dm)), dmin = __half2float(__high2half(dm));
+    const uint32_t s_pack[3] = {hdr.y, hdr.z, hdr.w};
+    const uint8_t * sc_b = reinterpret_cast<const uint8_t *>(s_pack);
+    const int il = t >> 1, hs = t & 1;
+    uint8_t sl, ml, sh, mh;
+    get_scale_min_k4(2*il+0, sc_b, sl, ml);
+    get_scale_min_k4(2*il+1, sc_b, sh, mh);
+    const half2 dl = __float2half2_rn(dall*sl), nml = __float2half2_rn(-dmin*ml);
+    const half2 dh = __float2half2_rn(dall*sh), nmh = __float2half2_rn(-dmin*mh);
+    half2 * dst_sb = reinterpret_cast<half2 *>(yy + sb * QK_K);
+    half2 * p_lo = dst_sb + il * 32 + hs * 8;
+    half2 * p_hi = dst_sb + il * 32 + 16 + hs * 8;
+    const uint32_t l0 = qw.x & 0x0F0F0F0Fu, h0 = (qw.x >> 4) & 0x0F0F0F0Fu;
+    const uint32_t l1 = qw.y & 0x0F0F0F0Fu, h1 = (qw.y >> 4) & 0x0F0F0F0Fu;
+    const uint32_t l2 = qw.z & 0x0F0F0F0Fu, h2 = (qw.z >> 4) & 0x0F0F0F0Fu;
+    const uint32_t l3 = qw.w & 0x0F0F0F0Fu, h3 = (qw.w >> 4) & 0x0F0F0F0Fu;
+    uint4 olo0, olo1, ohi0, ohi1;
+    *reinterpret_cast<half2 *>(&olo0.x) = volta_dq_pair_f16(__byte_perm(l0,0,0x4140), dl, nml);
+    *reinterpret_cast<half2 *>(&olo0.y) = volta_dq_pair_f16(__byte_perm(l0,0,0x4342), dl, nml);
+    *reinterpret_cast<half2 *>(&olo0.z) = volta_dq_pair_f16(__byte_perm(l1,0,0x4140), dl, nml);
+    *reinterpret_cast<half2 *>(&olo0.w) = volta_dq_pair_f16(__byte_perm(l1,0,0x4342), dl, nml);
+    *reinterpret_cast<half2 *>(&olo1.x) = volta_dq_pair_f16(__byte_perm(l2,0,0x4140), dl, nml);
+    *reinterpret_cast<half2 *>(&olo1.y) = volta_dq_pair_f16(__byte_perm(l2,0,0x4342), dl, nml);
+    *reinterpret_cast<half2 *>(&olo1.z) = volta_dq_pair_f16(__byte_perm(l3,0,0x4140), dl, nml);
+    *reinterpret_cast<half2 *>(&olo1.w) = volta_dq_pair_f16(__byte_perm(l3,0,0x4342), dl, nml);
+    *reinterpret_cast<uint4 *>(p_lo + 0) = olo0;
+    *reinterpret_cast<uint4 *>(p_lo + 4) = olo1;
+    *reinterpret_cast<half2 *>(&ohi0.x) = volta_dq_pair_f16(__byte_perm(h0,0,0x4140), dh, nmh);
+    *reinterpret_cast<half2 *>(&ohi0.y) = volta_dq_pair_f16(__byte_perm(h0,0,0x4342), dh, nmh);
+    *reinterpret_cast<half2 *>(&ohi0.z) = volta_dq_pair_f16(__byte_perm(h1,0,0x4140), dh, nmh);
+    *reinterpret_cast<half2 *>(&ohi0.w) = volta_dq_pair_f16(__byte_perm(h1,0,0x4342), dh, nmh);
+    *reinterpret_cast<half2 *>(&ohi1.x) = volta_dq_pair_f16(__byte_perm(h2,0,0x4140), dh, nmh);
+    *reinterpret_cast<half2 *>(&ohi1.y) = volta_dq_pair_f16(__byte_perm(h2,0,0x4342), dh, nmh);
+    *reinterpret_cast<half2 *>(&ohi1.z) = volta_dq_pair_f16(__byte_perm(h3,0,0x4140), dh, nmh);
+    *reinterpret_cast<half2 *>(&ohi1.w) = volta_dq_pair_f16(__byte_perm(h3,0,0x4342), dh, nmh);
+    *reinterpret_cast<uint4 *>(p_hi + 0) = ohi0;
+    *reinterpret_cast<uint4 *>(p_hi + 4) = ohi1;
+#else
+    GGML_UNUSED_VARS(vx, yy, nblk);
+#endif
+}
+
+static void dequantize_row_q4_1_f16_volta_cuda(const void * vx, half * y, const int64_t k, cudaStream_t stream) {
+    const int64_t nb32 = k / 32;
+    const int64_t grid = (nb32 + 63) / 64;
+    if (grid > 0) {
+        fast_dequant_q4_1_f16_volta<<<(int)grid, 256, 0, stream>>>(vx, y, nb32);
+    }
+}
+
+static void dequantize_row_q4_K_f16_volta_cuda(const void * vx, half * y, const int64_t k, cudaStream_t stream) {
+    if (ggml_cuda_volta_q4k_dequant_repacked_f16(vx, y, k, stream)) {
+        return;
+    }
+    const int64_t nblk = k / QK_K;
+    const int64_t grid = (nblk + 31) / 32;
+    if (grid > 0) {
+        fast_dequant_q4_K_f16_volta<<<(int)grid, 256, 0, stream>>>(vx, y, nblk);
+    }
+}
+#endif
+
 template<typename dst_t>
 static void dequantize_row_q4_1_cuda(const void * vx, dst_t * y, const int64_t k, cudaStream_t stream) {
     const int nb32 = k / 32;
@@ -606,6 +715,11 @@ to_fp16_cuda_t ggml_get_to_fp16_cuda(ggml_type type) {
         case GGML_TYPE_Q4_0:
             return dequantize_row_q4_0_cuda;
         case GGML_TYPE_Q4_1:
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+            if (ggml_cuda_info().devices[ggml_cuda_get_device()].cc == GGML_CUDA_CC_VOLTA) {
+                return dequantize_row_q4_1_f16_volta_cuda;
+            }
+#endif
             return dequantize_row_q4_1_cuda;
         case GGML_TYPE_Q5_0:
             return dequantize_block_cont_cuda<QK5_0, QR5_0, dequantize_q5_0>;
@@ -621,6 +735,11 @@ to_fp16_cuda_t ggml_get_to_fp16_cuda(ggml_type type) {
         case GGML_TYPE_Q3_K:
             return dequantize_row_q3_K_cuda;
         case GGML_TYPE_Q4_K:
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+            if (ggml_cuda_info().devices[ggml_cuda_get_device()].cc == GGML_CUDA_CC_VOLTA) {
+                return dequantize_row_q4_K_f16_volta_cuda;
+            }
+#endif
             return dequantize_row_q4_K_cuda;
         case GGML_TYPE_Q5_K:
             return dequantize_row_q5_K_cuda;
@@ -659,6 +778,15 @@ to_fp16_cuda_t ggml_get_to_fp16_cuda(ggml_type type) {
     }
 }
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+static void dequantize_row_q4_K_f32_volta_cuda(const void * vx, float * y, const int64_t k, cudaStream_t stream) {
+    if (ggml_cuda_volta_q4k_dequant_repacked_f32(vx, y, k, stream)) {
+        return;
+    }
+    dequantize_row_q4_K_cuda<float>(vx, y, k, stream);
+}
+#endif
+
 to_fp32_cuda_t ggml_get_to_fp32_cuda(ggml_type type) {
     switch (type) {
         case GGML_TYPE_Q1_0:
@@ -684,6 +812,11 @@ to_fp32_cuda_t ggml_get_to_fp32_cuda(ggml_type type) {
         case GGML_TYPE_Q3_K:
             return dequantize_row_q3_K_cuda;
         case GGML_TYPE_Q4_K:
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+            if (ggml_cuda_info().devices[ggml_cuda_get_device()].cc == GGML_CUDA_CC_VOLTA) {
+                return dequantize_row_q4_K_f32_volta_cuda;
+            }
+#endif
             return dequantize_row_q4_K_cuda;
         case GGML_TYPE_Q5_K:
             return dequantize_row_q5_K_cuda;

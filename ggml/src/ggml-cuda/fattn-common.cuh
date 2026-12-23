@@ -921,18 +921,19 @@ void launch_fattn(
     //     multiple sequences of possibly different lengths, or kv_rows lists that end with padding.
     // The scan reads ncols1 mask rows per tile, including the last tile.
     const bool scan_mask = !bias_indexed && !use_sparse && mask && mask->ne[2] == 1 && mask->ne[1]/ncols1 >= ntiles_x &&
-        n_kv_cols % FATTN_KQ_STRIDE == 0 && (Q->ne[1] >= 1024 || Q->ne[3] > 1 || kv_rows);
+        n_kv_cols % FATTN_KQ_STRIDE == 0 && (Q->ne[1] >= 1024 || Q->ne[3] > 1 || kv_rows || (cc == GGML_CUDA_CC_VOLTA && n_kv_cols >= 4096));
     if (scan_mask) {
         const int64_t s31 = mask->nb[1] / sizeof(half2);
         const int64_t s33 = mask->nb[3] / sizeof(half2);
 
-        const dim3 blocks_num_KV_max(ntiles_x, Q->ne[3], 1);
+        const int ne_KV_max = ntiles_x * int(Q->ne[3]);
+        const int iter_k = n_kv_cols / FATTN_KQ_STRIDE;
+        const int n_chunks = std::min(iter_k, std::max(1, 160 / std::max(1, ne_KV_max)));
+
+        const dim3 blocks_num_KV_max(ntiles_x, Q->ne[3], n_chunks);
         const dim3 block_dim_KV_max(FATTN_KQ_STRIDE/2, 1, 1);
 
-        const int ne_KV_max = blocks_num_KV_max.x*blocks_num_KV_max.y;
-        const int iter_k = n_kv_cols / FATTN_KQ_STRIDE;
-
-        KV_max.alloc(ne_KV_max);
+        KV_max.alloc(2 * ne_KV_max);
         ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(blocks_num_KV_max, block_dim_KV_max, 0, main_stream);
         launch_fattn_mask_to_KV_max<ncols1>(launch_params,
             (const half2 *) mask->data, KV_max.ptr, iter_k, s31, init_fastdiv_values(mask->ne[3]), s33);

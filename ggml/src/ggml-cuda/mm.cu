@@ -7,6 +7,7 @@
 #include "fwht.cuh"
 #include "getrows.cuh"
 #include "mmq-few.cuh"
+#include "mmq-volta-q4k.cuh"
 #include "mmvf.cuh"
 #include "mmvq.cuh"
 #include "mm-small-k.cuh"
@@ -377,6 +378,12 @@ static void ggml_cuda_mul_mat_via_type(ggml_backend_cuda_context & ctx, ggml_ten
 
 // returns true if the GEMM applied the weight scale of dst
 static bool ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+    ggml_tensor src0_f16_cublas_view;
+    if (src0->type == GGML_TYPE_BF16 && ggml_cuda_volta_bf16_is_f16(src0->data)) {
+        src0_f16_cublas_view = *src0;
+        src0_f16_cublas_view.type = GGML_TYPE_F16;
+        src0 = &src0_f16_cublas_view;
+    }
     const int cc = ggml_cuda_info().devices[ctx.device].cc;
     const ggml_prec prec = ggml_prec_get_acc(dst);
     ggml_type compute_type = src0->type;
@@ -391,8 +398,17 @@ static bool ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml
         if (GGML_CUDA_CC_IS_AMD(cc) && src1->ne[1] > 32) {
             compute_type = GGML_TYPE_F32;
         }
-        if (GGML_CUDA_CC_IS_NVIDIA(cc) && src1->ne[1] > (cc >= GGML_CUDA_CC_VOLTA ? 8 : 128)) {
-            compute_type = GGML_TYPE_F32;
+        if (GGML_CUDA_CC_IS_NVIDIA(cc)) {
+            static int volta_bf16_f16 = -1;
+            if (volta_bf16_f16 < 0) {
+                const char * e = getenv("VOLTA_BF16_AS_F16");
+                volta_bf16_f16 = (e && e[0] == '0') ? 0 : 1;
+            }
+            if (cc == GGML_CUDA_CC_VOLTA && volta_bf16_f16 && src1->ne[1] >= 8) {
+                compute_type = GGML_TYPE_F16;
+            } else if (src1->ne[1] > (cc >= GGML_CUDA_CC_VOLTA ? 8 : 128)) {
+                compute_type = GGML_TYPE_F32;
+            }
         }
     }
     // F16 is the only compute type that can not satisfy a request for BF16
@@ -474,6 +490,13 @@ static bool ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml
 // returns true if a scaled matmul applied its weight scale in-kernel (mmvq/mmq epilogue, cuBLASLt fp8 fold or cuBLAS alpha),
 // so the caller can skip the separate ggml_cuda_op_mul_mat_scale pass
 static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+    ggml_tensor src0_f16_view;
+    if (src0->type == GGML_TYPE_BF16 &&
+            ggml_cuda_volta_bf16_ensure_f16(src0, ggml_cuda_info().devices[ctx.device].cc, ctx.stream())) {
+        src0_f16_view = *src0;
+        src0_f16_view.type = GGML_TYPE_F16;
+        src0 = &src0_f16_view;
+    }
     GGML_TENSOR_BINARY_OP_LOCALS
 
     if (ggml_cuda_op_mul_mat_use_fwht(dst) && ggml_cuda_op_fwht(ctx, src1, dst)) {
@@ -494,6 +517,13 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     // Therefore, in such cases use cuBLAS.
     const bool bad_padding_clear = ggml_backend_buffer_get_usage(src0->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE
         && ggml_nbytes(src0) != ggml_backend_buffer_get_alloc_size(src0->buffer, src0) && src0->view_src;
+    if (!bad_padding_clear && !scale_fold && ggml_cuda_should_use_volta_q4k(src0, src1, dst, ggml_cuda_info().devices[ctx.device].cc)) {
+        ggml_cuda_mul_mat_volta_q4k(ctx, src0, src1, dst);
+        return false;
+    }
+    if (ggml_cuda_volta_q4k_is_repacked(src0->data, nullptr, nullptr)) {
+        return ggml_cuda_mul_mat_cublas(ctx, src0, src1, dst);
+    }
     // MMVQ, MMQ and MMVF (BF16 and FP8 weights) also read a BF16 src1, MMF only an F32 src1
     if (bad_padding_clear || (src1->type != GGML_TYPE_F32 && src1->type != GGML_TYPE_BF16) ||
             (dst->type != GGML_TYPE_F32 && dst->type != GGML_TYPE_BF16)) {
@@ -512,7 +542,13 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     // from a per-type number of src1 columns up to 24, few-row MMQ is faster than MMVF (F8_E4M3), MMVQ and MMQ
     const bool use_mmq_few = ggml_cuda_should_use_mmq_few(src0, src1, nullptr, dst, cc);
 
-    if (!use_mmq_few && ggml_cuda_should_use_mmvf(src0, src1->type, dst->type, cc, warp_size, ne11, /*mul_mat_id =*/ false, ne12*ne13)) {
+    static int volta_bf16_f16_mmvf = -1;
+    if (volta_bf16_f16_mmvf < 0) {
+        const char * e = getenv("VOLTA_BF16_AS_F16");
+        volta_bf16_f16_mmvf = (e && e[0] == '0') ? 0 : 1;
+    }
+    const bool volta_bf16_tc = (cc == GGML_CUDA_CC_VOLTA && volta_bf16_f16_mmvf && src0->type == GGML_TYPE_BF16 && ne11 >= 8);
+    if (!use_mmq_few && !volta_bf16_tc && ggml_cuda_should_use_mmvf(src0, src1->type, dst->type, cc, warp_size, ne11, /*mul_mat_id =*/ false, ne12*ne13)) {
         // The custom vector kernel can be used over batched cuBLAS GEMM.
         // But this is only faster for GPUs without tensor cores or with a thin src0 matrix (particularly KQV in attention)
         ggml_cuda_mul_mat_vec_f(ctx, src0, src1, nullptr, dst);
