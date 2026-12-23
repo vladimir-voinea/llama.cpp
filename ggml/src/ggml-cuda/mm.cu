@@ -8,6 +8,7 @@
 #include "getrows.cuh"
 #include "mmq-few.cuh"
 #include "mmq-volta-q4k.cuh"
+#include "mmv-sm121-bf16p12.cuh"
 #include "volta-rl-bwd-ops.cuh"
 #include "mmvf.cuh"
 #include "mmvq.cuh"
@@ -565,6 +566,9 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
             reinterpret_cast<float *>(dst->data),
             (int)ne01, (int)ne11, (int)ne00,
             1.0f, 0.0f, ctx.stream());
+        return false;
+    }
+    if (!rl_exact_f16_cublas && ggml_cuda_sm121_bf16p12_try_mul_mat(ctx, src0, src1, dst)) {
         return false;
     }
     if (!use_mmq_few && !volta_bf16_tc && !rl_exact_f16_cublas && ggml_cuda_should_use_mmvf(src0, src1->type, dst->type, cc, warp_size, ne11, /*mul_mat_id =*/ false, ne12*ne13)) {

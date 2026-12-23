@@ -24,6 +24,7 @@
 #include "ggml-cuda/conv3d.cuh"
 #include "ggml-cuda/convert.cuh"
 #include "ggml-cuda/mmq-volta-q4k.cuh"
+#include "ggml-cuda/mmv-sm121-bf16p12.cuh"
 #include "ggml-cuda/volta-rl-lse.cuh"
 #include "ggml-cuda/volta-rl-baton.cuh"
 #include "ggml-cuda/count-equal.cuh"
@@ -1195,6 +1196,7 @@ struct ggml_backend_cuda_buffer_context {
 static void ggml_backend_cuda_buffer_free_buffer(ggml_backend_buffer_t buffer) {
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
     ggml_cuda_volta_q4k_invalidate_range(ctx->dev_ptr, buffer->size);
+    ggml_cuda_sm121_bf16p12_invalidate_range(ctx->dev_ptr, buffer->size);
     delete ctx;
 }
 

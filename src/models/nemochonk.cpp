@@ -231,6 +231,16 @@ llama_model_nemochonk::graph::graph(const llm_graph_params & params) :
     cb(x, "result_norm", -1);
     res->t_embd = x;
     res->t_logits = build_lora_mm(model.output, x);
+    if (draft) {
+        ggml_tensor * mm = res->t_logits;
+        if (mm->op != GGML_OP_MUL_MAT && mm->src[0] && mm->src[0]->op == GGML_OP_MUL_MAT) {
+            mm = mm->src[0];
+        }
+        if (mm->op == GGML_OP_MUL_MAT) {
+            // Hint for draft-only Q4 lm_head acceleration (target trunk verification remains exact BF16).
+            mm->op_params[2] = 0x4D545034; // "MTP4"
+        }
+    }
     cb(res->t_logits, "result_output", -1);
 }
 

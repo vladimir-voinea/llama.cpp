@@ -19,7 +19,9 @@ Keep every customization strictly isolated in linear, topic-scoped commits on to
      - `scripts/llama_cpp_baton_client.py`, `scripts/test_m3_baton_step.py`
    - **Glimmer architecture backend (`baton-arch-glimmer`):**
      - `ggml/src/ggml-cuda/volta-rl-bwd-q4k.{cuh,cu}`, `volta-rl-bwd-fattn.{cuh,cu}`, `volta-rl-baton.{cuh,cu}`
-3. **`hw/gb10-sm121` (Phase 2)** — GB10 `sm_121` NemoChonk inference optimizations (isolated, guarded by `cc >= 1200`).
+3. **`hw/gb10-sm121`** — GB10 `sm_121a` NemoChonk inference optimizations (`mmv-sm121-bf16p12.{cuh,cu}`, guarded by `cc >= GGML_CUDA_CC_BLACKWELL`):
+   - **Lossless 12-bit BF16 weight packing (`SM121_BF16_PACK12=1`, default `MAX_M=4`):** automatic 3-mode axis selection (`GLOBAL` / `ROW` / `COL` exponent window to crush dead-ReLU² neuron escapes 84×–310×, 100.000% bit-identical BF16 reconstruction verified via `SM121_BF16_PACK12_VERIFY=1`, `0.15%` multi-escape fallback cutoff, lazy GPU cache evicted on `ggml_backend_cuda_buffer_free_buffer`).
+   - **Draft-only asymmetric INT4 `G=64` `lm_head` (`MTP_DRAFT_LM_HEAD_Q4=1`):** tagged via `GGML_HINT_MTP_DRAFT_LM_HEAD` (`op_params[2] = 0x4D545034`) in `nemochonk.cpp` `draft == true`; cuts MTP draft `lm_head` from `1.61 GB -> 432 MiB` while keeping target trunk verification 100% bit-exact BF16 (`pack12`).
 4. **`baton/arch-nemochonk` (Phase 3)** — NemoChonk Baton RL backward (`MXFP4` MoE, GDP `r=3` Householder, DSA sparse-MQA) plugging into the exact same `llama_rl_baton_step` / `/rl/baton_step` dispatcher.
 
 ## Rebase Workflow (New Upstream Release)
