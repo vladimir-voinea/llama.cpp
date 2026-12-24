@@ -908,6 +908,94 @@ static void convert_f8_e4m3_f16_rows_cuda(
     }
 }
 
+template <bool VEC8, bool DENSE>
+static __global__ void convert_f8_e4m3_f16_rows_strided(
+        const char * __restrict__ vx, half * __restrict__ y,
+        const int64_t ne00, const int64_t ne01,
+        const size_t src_stream_bytes, const int64_t dst_stream_elems,
+        const int32_t * __restrict__ rows, const int64_t n_rows_per_stream) {
+    const int64_t s = blockIdx.y;
+    const int64_t total_rows = DENSE ? ne01 : (n_rows_per_stream + 1);
+    const int64_t row_idx = int64_t(blockIdx.x) * blockDim.y + threadIdx.y;
+    if (row_idx >= total_rows) {
+        return;
+    }
+    int64_t i01;
+    if constexpr (DENSE) {
+        i01 = row_idx;
+    } else {
+        i01 = (row_idx < n_rows_per_stream) ? (int64_t) rows[s * n_rows_per_stream + row_idx] : 0;
+    }
+    if (i01 < 0 || i01 >= ne01) {
+        return;
+    }
+
+    const ggml_fp8_e4m3_t * x_row = (const ggml_fp8_e4m3_t *) (vx + s * src_stream_bytes) + i01 * ne00;
+    half * y_row = y + s * dst_stream_elems + i01 * ne00;
+
+    if constexpr (VEC8) {
+        // 8B uint2 FP8 load -> 4x hardware E4M3x2->FP16x2 -> 16B uint4 FP16 store (32 lanes x 8 = 256 elems in 1 iter!)
+        const int64_t k8 = ne00 >> 3;
+        const uint2 * x8 = reinterpret_cast<const uint2 *>(x_row);
+        uint4 * y8 = reinterpret_cast<uint4 *>(y_row);
+        for (int64_t j = threadIdx.x; j < k8; j += blockDim.x) {
+            const uint2 raw = __ldg(&x8[j]);
+            half2 h[4];
+#if defined(FP8_AVAILABLE) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+            h[0] = static_cast<half2>(__nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t)(raw.x & 0xFFFFu), __NV_E4M3));
+            h[1] = static_cast<half2>(__nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t)(raw.x >> 16),      __NV_E4M3));
+            h[2] = static_cast<half2>(__nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t)(raw.y & 0xFFFFu), __NV_E4M3));
+            h[3] = static_cast<half2>(__nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t)(raw.y >> 16),      __NV_E4M3));
+#else
+            const ggml_fp8_e4m3_t * fp8 = reinterpret_cast<const ggml_fp8_e4m3_t *>(&raw);
+            h[0] = __halves2half2(ggml_cuda_cast<half>(fp8[0]), ggml_cuda_cast<half>(fp8[1]));
+            h[1] = __halves2half2(ggml_cuda_cast<half>(fp8[2]), ggml_cuda_cast<half>(fp8[3]));
+            h[2] = __halves2half2(ggml_cuda_cast<half>(fp8[4]), ggml_cuda_cast<half>(fp8[5]));
+            h[3] = __halves2half2(ggml_cuda_cast<half>(fp8[6]), ggml_cuda_cast<half>(fp8[7]));
+#endif
+            y8[j] = *reinterpret_cast<const uint4 *>(h);
+        }
+    } else {
+        for (int64_t j = threadIdx.x; j < ne00; j += blockDim.x) {
+            y_row[j] = ggml_cuda_cast<half>(x_row[j]);
+        }
+    }
+}
+
+void convert_f8_e4m3_f16_rows_strided_cuda(
+        const void * vx, half * y, const int64_t ne00, const int64_t ne01, const int64_t n_streams,
+        const size_t src_stream_bytes, const int64_t dst_stream_elems,
+        const int32_t * rows, const int64_t n_rows_per_stream, cudaStream_t stream) {
+    const bool vec8_ok = (ne00 % 8 == 0) && (((uintptr_t) vx & 7u) == 0) &&
+                         ((src_stream_bytes & 7u) == 0) && (((uintptr_t) y & 15u) == 0) &&
+                         ((dst_stream_elems & 7) == 0);
+    const bool dense = (n_rows_per_stream + 1 >= ne01);
+    const int64_t total_rows = dense ? ne01 : (n_rows_per_stream + 1);
+    if (vec8_ok) {
+        constexpr int ROWS_PER_CTA = 4;
+        const dim3 block(32, ROWS_PER_CTA, 1);
+        const dim3 grid((unsigned int) ((total_rows + ROWS_PER_CTA - 1) / ROWS_PER_CTA), (unsigned int) n_streams, 1);
+        if (dense) {
+            convert_f8_e4m3_f16_rows_strided<true, true><<<grid, block, 0, stream>>>(
+                (const char *) vx, y, ne00, ne01, src_stream_bytes, dst_stream_elems, rows, n_rows_per_stream);
+        } else {
+            convert_f8_e4m3_f16_rows_strided<true, false><<<grid, block, 0, stream>>>(
+                (const char *) vx, y, ne00, ne01, src_stream_bytes, dst_stream_elems, rows, n_rows_per_stream);
+        }
+    } else {
+        const int nthreads = (int) std::min<int64_t>(256, std::max<int64_t>(32, ((ne00 + 31) / 32) * 32));
+        const dim3 block(nthreads, 1, 1);
+        const dim3 grid((unsigned int) total_rows, (unsigned int) n_streams, 1);
+        if (dense) {
+            convert_f8_e4m3_f16_rows_strided<false, true><<<grid, block, 0, stream>>>(
+                (const char *) vx, y, ne00, ne01, src_stream_bytes, dst_stream_elems, rows, n_rows_per_stream);
+        } else {
+            convert_f8_e4m3_f16_rows_strided<false, false><<<grid, block, 0, stream>>>(
+                (const char *) vx, y, ne00, ne01, src_stream_bytes, dst_stream_elems, rows, n_rows_per_stream);
+        }
+    }
+}
+
 to_fp16_rows_cuda_t ggml_get_to_fp16_rows_cuda(ggml_type type) {
     if (type == GGML_TYPE_Q8_0 && fp16_available(ggml_cuda_info().devices[ggml_cuda_get_device()].cc)) {
         return dequantize_block_q8_0_f16_rows_cuda;

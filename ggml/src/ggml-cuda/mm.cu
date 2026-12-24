@@ -599,7 +599,7 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     if (rl_exact_mode != 1 && !scale_fold
             && src0->type == GGML_TYPE_F16 && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32
             && ne2 == 1 && ne3 == 1 && ne12 == 1 && ne13 == 1
-            && ne01 <= 64 && ne00 >= 256 && ne11 <= 32
+            && ne01 <= 64 && ne00 >= 256 && ne11 <= 64
             && ggml_is_contiguous(src0) && ggml_is_contiguous(src1) && ggml_is_contiguous(dst)) {
         nemochonk_fast_dense_lora_a_f16(
             reinterpret_cast<const half *>(src0->data),

@@ -75,11 +75,19 @@ llama_tokens common_ngram_simple_draft(
     pattern.push_back(sampled); // add the last token to the pattern
 
     size_t match_pos = 0; // we ignore position 0, position 0 == no match
-                          // search backwards, but skip the current match (we are currently there)
-    for (size_t j = cur_len - n_draft_min - 1; j > 0; --j) {
+                          // search backwards, preferring a match with full n_draft_max following tokens
+    const llama_token * tok_data = tokens.data();
+    const llama_token * pat_data = pattern.data();
+    const llama_token   pat_last = pat_data[n_draft_min - 1];
+    const llama_token   pat_0    = pat_data[0];
+    const size_t j_start = cur_len > n_draft_min + n_draft_max ? cur_len - n_draft_min - n_draft_max : 0;
+    for (size_t j = j_start; j > 0; --j) {
+        if (tok_data[j + n_draft_min - 1] != pat_last || tok_data[j] != pat_0) {
+            continue;
+        }
         bool match = true;
-        for (size_t k = 0; k < pattern.size(); ++k) {
-            if (tokens[j + k] != pattern[k]) {
+        for (size_t k = 1; k + 1 < n_draft_min; ++k) {
+            if (tok_data[j + k] != pat_data[k]) {
                 match = false;
                 break;
             }
@@ -97,7 +105,7 @@ llama_tokens common_ngram_simple_draft(
             n_draft_max,
             cur_len - (match_pos + n_draft_min)
             );
-    if (copy_max < n_draft_min) {
+    if (copy_max == 0) {
         return draft_tokens;
     }
     LOG_DBG("%s: #tokens = %zu: found matching pattern at pos %zu, length %zu, draft length %zu\n",

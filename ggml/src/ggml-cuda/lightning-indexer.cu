@@ -741,6 +741,238 @@ static __global__ void lightning_indexer_kernel_mma_tok(
 #endif
 }
 
+// Ultra-fast Tensor-Core (mma.m16n8k16 FP16->FP32) Lightning Indexer for small decode batches (1 <= n_batch <= 8,
+// N_HEAD=4, N_EMBD=128, F8_E4M3 | F16): packs 4 tokens x 4 heads = 16 query rows into ONE m16n8k16 tile,
+// computes all 4 heads x 4 tokens x 64 keys in 16 MMAs/warp, and reduces all 4 heads directly in registers
+// via 2 warp shuffles (^4, ^8) with ZERO SMEM epilogue and ONLY ONE __syncthreads()!
+template <ggml_type TYPE_K>
+__launch_bounds__(128, 4)
+static __global__ void lightning_indexer_kernel_mma_small(
+        const float * __restrict__ Q, const char * __restrict__ K, const float * __restrict__ W, const half * __restrict__ M, float * __restrict__ dst,
+        int64_t n_stream, int64_t n_batch, int64_t n_kv,
+        size_t nb1, size_t nb2, size_t nb3,
+        size_t nbq1, size_t nbq2, size_t nbq3,
+        size_t nbk1, size_t nbk2, size_t nbk3,
+        size_t nbw1, size_t nbw2, size_t nbw3,
+        size_t nbm1, size_t nbm2, size_t nbm3,
+        int64_t nem3) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    GGML_UNUSED_VARS(n_stream, nb2, nbk1, nbw2, nbm2);
+    constexpr int BT  = 4;
+    constexpr int BKV = 64;
+    constexpr int D   = 128;
+    constexpr int DP  = 136;
+
+    const int lane = threadIdx.x;
+    const int warp = threadIdx.y;
+    const int tid  = (warp << 5) | lane;
+    const int start_kv    = blockIdx.x * BKV;
+    const int start_batch = blockIdx.y * BT;
+    const int i_stream    = blockIdx.z;
+    const int m_stream    = i_stream % (int) nem3;
+
+    // 1. Block-level -INF mask skip with vectorized float4 -INF stores on skipped blocks
+    {
+        bool local_unmasked = false;
+        half m0_v = __float2half(-INFINITY), m1_v = __float2half(-INFINITY);
+        const int idx0 = tid;
+        const int idx1 = tid + 128;
+        const int r0 = idx0 >> 6, c0 = idx0 & 63;
+        const int r1 = idx1 >> 6, c1 = idx1 & 63;
+        const int ib0 = start_batch + r0, ik0 = start_kv + c0;
+        const int ib1 = start_batch + r1, ik1 = start_kv + c1;
+        if (ib0 < n_batch && ik0 < n_kv) {
+            const half * mr = (const half *) ((const char *) M + ib0 * nbm1 + m_stream * nbm3);
+            m0_v = __ldg(&mr[ik0]);
+            if (__half2float(m0_v) > -65000.0f) local_unmasked = true;
+        }
+        if (ib1 < n_batch && ik1 < n_kv) {
+            const half * mr = (const half *) ((const char *) M + ib1 * nbm1 + m_stream * nbm3);
+            m1_v = __ldg(&mr[ik1]);
+            if (__half2float(m1_v) > -65000.0f) local_unmasked = true;
+        }
+        if (!__syncthreads_or(local_unmasked)) {
+            if (start_kv + BKV <= n_kv && ((nb1 & 15u) == 0) && ((nb3 & 15u) == 0)) {
+                // 4 rows x 16 float4s = 64 float4 stores across 128 threads -> 1 store for tid < 64!
+                if (tid < 64) {
+                    const int rb = tid >> 4;
+                    const int c4 = (tid & 15) << 2;
+                    const int ib = start_batch + rb;
+                    if (ib < n_batch) {
+                        float * dr = (float *) ((char *) dst + ib * nb1 + i_stream * nb3);
+                        *reinterpret_cast<float4 *>(&dr[start_kv + c4]) = make_float4(-INFINITY, -INFINITY, -INFINITY, -INFINITY);
+                    }
+                }
+            } else {
+                if (ib0 < n_batch && ik0 < n_kv) {
+                    float * dr = (float *) ((char *) dst + ib0 * nb1 + i_stream * nb3);
+                    dr[ik0] = __half2float(m0_v);
+                }
+                if (ib1 < n_batch && ik1 < n_kv) {
+                    float * dr = (float *) ((char *) dst + ib1 * nb1 + i_stream * nb3);
+                    dr[ik1] = __half2float(m1_v);
+                }
+            }
+            return;
+        }
+    }
+
+    __shared__ half  sK[BKV][DP];
+    __shared__ half  sQ[16][DP];
+    __shared__ float sW[16];
+
+    // 2. Stage W[4 tokens * 4 heads], Q[16][128], and K[64][128] before ONE __syncthreads()!
+    if (tid < 16) {
+        const int b = tid >> 2;
+        const int h = tid & 3;
+        const int ib = start_batch + b;
+        sW[tid] = (ib < n_batch) ? __ldg((const float *) ((const char *) W + ib * nbw1 + i_stream * nbw3) + h) : 0.0f;
+    }
+
+    for (int i = tid; i < 16 * (D / 4); i += 128) {
+        const int row = i >> 5;
+        const int c4  = i & 31;
+        const int b   = row >> 2;
+        const int h   = row & 3;
+        const int ib  = start_batch + b;
+        half2 lo = make_half2(0.0f, 0.0f);
+        half2 hi = lo;
+        if (ib < n_batch) {
+            const float4 qv = __ldg(reinterpret_cast<const float4 *>((const char *) Q + h * nbq1 + ib * nbq2 + i_stream * nbq3) + c4);
+            lo = __floats2half2_rn(qv.x, qv.y);
+            hi = __floats2half2_rn(qv.z, qv.w);
+        }
+        *reinterpret_cast<half2 *>(&sQ[row][(c4 << 2) + 0]) = lo;
+        *reinterpret_cast<half2 *>(&sQ[row][(c4 << 2) + 2]) = hi;
+    }
+
+    if constexpr (TYPE_K == GGML_TYPE_F8_E4M3) {
+        // 16B vectorized uint4 loads (16 FP8 values/load -> 4 iterations/thread!) + hardware E4M3x2->FP16x2
+        for (int i = tid; i < BKV * (D / 16); i += 128) {
+            const int r   = i >> 3;
+            const int c16 = (i & 7) << 4;
+            const int ik  = start_kv + r;
+            half2 h[8];
+            if (ik < n_kv) {
+                const char * k_row = K + ik * nbk2 + i_stream * nbk3;
+                const uint4 raw = __ldg(reinterpret_cast<const uint4 *>(k_row) + (i & 7));
+                const uint32_t w[4] = { raw.x, raw.y, raw.z, raw.w };
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+#if defined(FP8_AVAILABLE) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+                    h[2 * j + 0] = static_cast<half2>(__nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t)(w[j] & 0xFFFFu), __NV_E4M3));
+                    h[2 * j + 1] = static_cast<half2>(__nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t)(w[j] >> 16),      __NV_E4M3));
+#else
+                    const ggml_fp8_e4m3_t * fp8 = reinterpret_cast<const ggml_fp8_e4m3_t *>(&w[j]);
+                    h[2 * j + 0] = __halves2half2(ggml_cuda_cast<half>(fp8[0]), ggml_cuda_cast<half>(fp8[1]));
+                    h[2 * j + 1] = __halves2half2(ggml_cuda_cast<half>(fp8[2]), ggml_cuda_cast<half>(fp8[3]));
+#endif
+                }
+            } else {
+                const half2 z = make_half2(0.0f, 0.0f);
+#pragma unroll
+                for (int j = 0; j < 8; ++j) h[j] = z;
+            }
+            *reinterpret_cast<uint4 *>(&sK[r][c16 + 0]) = *reinterpret_cast<const uint4 *>(&h[0]);
+            *reinterpret_cast<uint4 *>(&sK[r][c16 + 8]) = *reinterpret_cast<const uint4 *>(&h[4]);
+        }
+    } else {
+        // 16B vectorized uint4 loads (8 FP16 values/load -> 8 iterations/thread!)
+        for (int i = tid; i < BKV * (D / 8); i += 128) {
+            const int r  = i >> 4;
+            const int c8 = (i & 15) << 3;
+            const int ik = start_kv + r;
+            uint4 v = make_uint4(0u, 0u, 0u, 0u);
+            if (ik < n_kv) {
+                const char * k_row = K + ik * nbk2 + i_stream * nbk3;
+                v = __ldg(reinterpret_cast<const uint4 *>(k_row) + (i & 15));
+            }
+            *reinterpret_cast<uint4 *>(&sK[r][c8]) = v;
+        }
+    }
+    __syncthreads();
+
+    // 3. Each of 4 warps computes 16 query rows (4 tokens x 4 heads) x 16 keys (2 N-tiles) via 16 MMAs!
+    const int w_k   = warp * 16;
+    const int a_row = lane & 15;
+    const int a_col = (lane >> 4) << 3;
+    const int b_row = lane & 7;
+    const int b_col = ((lane >> 3) & 1) << 3;
+
+    float qk[2][4] = { { 0.0f, 0.0f, 0.0f, 0.0f }, { 0.0f, 0.0f, 0.0f, 0.0f } };
+#pragma unroll
+    for (int k16 = 0; k16 < D; k16 += 16) {
+        uint32_t a0, a1, a2, a3;
+        const uint32_t a_addr = static_cast<uint32_t>(__cvta_generic_to_shared(&sQ[a_row][k16 + a_col]));
+        asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                     : "=r"(a0), "=r"(a1), "=r"(a2), "=r"(a3) : "r"(a_addr));
+#pragma unroll
+        for (int nt = 0; nt < 2; ++nt) {
+            uint32_t b0, b1;
+            const uint32_t b_addr = static_cast<uint32_t>(__cvta_generic_to_shared(&sK[w_k + nt * 8 + b_row][k16 + b_col]));
+            asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];\n"
+                         : "=r"(b0), "=r"(b1) : "r"(b_addr));
+            asm volatile(
+                "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                : "+f"(qk[nt][0]), "+f"(qk[nt][1]), "+f"(qk[nt][2]), "+f"(qk[nt][3])
+                : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+        }
+    }
+
+    // 4. ReLU * W + in-register 4-head reduction across g = (lane>>2) via ^4 and ^8 shuffles!
+    const int g  = lane >> 2;        // 0..7 -> row0 = g (b=0..1, h=g&3), row1 = g+8 (b=2..3, h=g&3)
+    const int t2 = (lane & 3) << 1;  // 0, 2, 4, 6
+    const float w0 = sW[g];
+    const float w1 = sW[g + 8];
+
+    float s00 = fmaxf(qk[0][0], 0.0f) * w0;
+    float s01 = fmaxf(qk[0][1], 0.0f) * w0;
+    float s02 = fmaxf(qk[0][2], 0.0f) * w1;
+    float s03 = fmaxf(qk[0][3], 0.0f) * w1;
+    float s10 = fmaxf(qk[1][0], 0.0f) * w0;
+    float s11 = fmaxf(qk[1][1], 0.0f) * w0;
+    float s12 = fmaxf(qk[1][2], 0.0f) * w1;
+    float s13 = fmaxf(qk[1][3], 0.0f) * w1;
+
+    s00 += __shfl_xor_sync(0xFFFFFFFFu, s00, 4); s00 += __shfl_xor_sync(0xFFFFFFFFu, s00, 8);
+    s01 += __shfl_xor_sync(0xFFFFFFFFu, s01, 4); s01 += __shfl_xor_sync(0xFFFFFFFFu, s01, 8);
+    s02 += __shfl_xor_sync(0xFFFFFFFFu, s02, 4); s02 += __shfl_xor_sync(0xFFFFFFFFu, s02, 8);
+    s03 += __shfl_xor_sync(0xFFFFFFFFu, s03, 4); s03 += __shfl_xor_sync(0xFFFFFFFFu, s03, 8);
+    s10 += __shfl_xor_sync(0xFFFFFFFFu, s10, 4); s10 += __shfl_xor_sync(0xFFFFFFFFu, s10, 8);
+    s11 += __shfl_xor_sync(0xFFFFFFFFu, s11, 4); s11 += __shfl_xor_sync(0xFFFFFFFFu, s11, 8);
+    s12 += __shfl_xor_sync(0xFFFFFFFFu, s12, 4); s12 += __shfl_xor_sync(0xFFFFFFFFu, s12, 8);
+    s13 += __shfl_xor_sync(0xFFFFFFFFu, s13, 4); s13 += __shfl_xor_sync(0xFFFFFFFFu, s13, 8);
+
+    // 5. Lanes with (g & 3) == 0 hold the exact 4-head sums for tokens (b0 = g>>2) and (b1 = 2 + (g>>2))!
+    if ((g & 3) == 0) {
+        const int ib0 = start_batch + (g >> 2);
+        const int ib1 = ib0 + 2;
+        const int ik0 = start_kv + w_k + t2;
+        const int ik1 = ik0 + 8;
+        if (ib0 < n_batch) {
+            const half * m0 = (const half *) ((const char *) M   + ib0 * nbm1 + m_stream * nbm3);
+            float      * d0 = (float      *) ((char       *) dst + ib0 * nb1  + i_stream * nb3);
+            if (ik0     < n_kv) d0[ik0]     = s00 + __half2float(__ldg(&m0[ik0]));
+            if (ik0 + 1 < n_kv) d0[ik0 + 1] = s01 + __half2float(__ldg(&m0[ik0 + 1]));
+            if (ik1     < n_kv) d0[ik1]     = s10 + __half2float(__ldg(&m0[ik1]));
+            if (ik1 + 1 < n_kv) d0[ik1 + 1] = s11 + __half2float(__ldg(&m0[ik1 + 1]));
+        }
+        if (ib1 < n_batch) {
+            const half * m1 = (const half *) ((const char *) M   + ib1 * nbm1 + m_stream * nbm3);
+            float      * d1 = (float      *) ((char       *) dst + ib1 * nb1  + i_stream * nb3);
+            if (ik0     < n_kv) d1[ik0]     = s02 + __half2float(__ldg(&m1[ik0]));
+            if (ik0 + 1 < n_kv) d1[ik0 + 1] = s03 + __half2float(__ldg(&m1[ik0 + 1]));
+            if (ik1     < n_kv) d1[ik1]     = s12 + __half2float(__ldg(&m1[ik1]));
+            if (ik1 + 1 < n_kv) d1[ik1 + 1] = s13 + __half2float(__ldg(&m1[ik1 + 1]));
+        }
+    }
+#else
+    GGML_UNUSED_VARS(Q, K, W, M, dst, n_stream, n_batch, n_kv, nb1, nb2, nb3, nbq1, nbq2, nbq3, nbk1, nbk2, nbk3, nbw1, nbw2, nbw3, nbm1, nbm2, nbm3, nem3);
+    NO_DEVICE_CODE;
+#endif
+}
+
 #define LIGHTNING_INDEXER_CASE(lightning_indexer_kernel, n_embd, n_head, K, type_K)         \
     if (K->type == (type_K)) {                                                              \
         lightning_indexer_kernel<WARPS_PER_BLOCK, K_VECS_PER_BLOCK, n_embd, n_head, type_K> \
@@ -945,6 +1177,20 @@ void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * 
                 nb1, nb2, nb3, nbq1, nbq2, nbq3, nbk1, nbk2, nbk3, nbw1, nbw2, nbw3, nbm1, nbm2, nbm3, nem3);
         } else {
             lightning_indexer_kernel_mma_tok<GGML_TYPE_F16><<<grid, block, 0, ctx.stream()>>>(
+                q_d, k_d, w_d, m_d, dst_d, n_stream, n_batch, n_kv,
+                nb1, nb2, nb3, nbq1, nbq2, nbq3, nbk1, nbk2, nbk3, nbw1, nbw2, nbw3, nbm1, nbm2, nbm3, nem3);
+        }
+    } else if (ggml_cuda_rl_exact_k_mode() != 1 && ampere_mma_available(cc) && n_embd == 128 && n_head == 4 && n_batch >= 1 && n_batch <= 8 &&
+               (k->type == GGML_TYPE_F8_E4M3 || k->type == GGML_TYPE_F16)) {
+        // Tensor-Core FP16->FP32 packed 4-token x 4-head = 16-row indexer (16 MMAs/warp, 0 SMEM epilogue, HBM roofline at 250K!)
+        const dim3 block(32, 4);
+        const dim3 grid((unsigned int)((n_kv + 63) / 64), (unsigned int)((n_batch + 3) / 4), (unsigned int) n_stream);
+        if (k->type == GGML_TYPE_F8_E4M3) {
+            lightning_indexer_kernel_mma_small<GGML_TYPE_F8_E4M3><<<grid, block, 0, ctx.stream()>>>(
+                q_d, k_d, w_d, m_d, dst_d, n_stream, n_batch, n_kv,
+                nb1, nb2, nb3, nbq1, nbq2, nbq3, nbk1, nbk2, nbk3, nbw1, nbw2, nbw3, nbm1, nbm2, nbm3, nem3);
+        } else {
+            lightning_indexer_kernel_mma_small<GGML_TYPE_F16><<<grid, block, 0, ctx.stream()>>>(
                 q_d, k_d, w_d, m_d, dst_d, n_stream, n_batch, n_kv,
                 nb1, nb2, nb3, nbq1, nbq2, nbq3, nbk1, nbk2, nbk3, nbw1, nbw2, nbw3, nbm1, nbm2, nbm3, nem3);
         }

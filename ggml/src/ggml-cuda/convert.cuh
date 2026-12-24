@@ -37,6 +37,12 @@ typedef void (*to_fp16_rows_cuda_t)(const void * x, half * y,
 
 to_fp16_rows_cuda_t ggml_get_to_fp16_rows_cuda(ggml_type type);
 
+// Batched multi-stream sparse F8_E4M3 -> F16 row conversion supporting strided streams (nb[3] > ne[1]*nb[1], e.g. non-unified -np N KV cache)
+void convert_f8_e4m3_f16_rows_strided_cuda(
+    const void * vx, half * y, int64_t ne00, int64_t ne01, int64_t n_streams,
+    size_t src_stream_bytes, int64_t dst_stream_elems,
+    const int32_t * rows, int64_t n_rows_per_stream, cudaStream_t stream);
+
 template<typename dst_t, typename src_t>
  __host__ __device__ inline dst_t ggml_cuda_cast(src_t x) {
     if constexpr (std::is_same_v<dst_t, src_t>) {

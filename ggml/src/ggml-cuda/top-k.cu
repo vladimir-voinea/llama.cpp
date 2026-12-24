@@ -110,6 +110,7 @@ static __global__ void top_k_radix_histogram(
         const float * __restrict__ src,
         const top_k_radix_state * __restrict__ states,
         int * __restrict__ block_histograms,
+        uint8_t * __restrict__ block_all_ninf,
         int ncols,
         int block_cols,
         int blocks_per_row,
@@ -122,10 +123,6 @@ static __global__ void top_k_radix_histogram(
     const float * row_src = src + (size_t) row * ncols;
     const int64_t col_begin = (int64_t) row_block * block_cols;
     const int64_t col_end   = min(col_begin + block_cols, (int64_t) ncols);
-    __shared__ int histogram[NBINS];
-
-    histogram[tid] = 0;
-    __syncthreads();
 
     const top_k_radix_state state = states[row];
     const uint32_t prefix = state.prefix;
@@ -133,6 +130,20 @@ static __global__ void top_k_radix_histogram(
     // Fast register-accumulated -INF (ordered key 0x007FFFFF) counting avoids 256-thread SMEM atomicAdd
     // serialization on histogram[0] when 50%-87.5% of causal/multi-session scores are masked to -INF!
     const bool track_ninf = ((0x007FFFFFu & pmask) == prefix);
+    const size_t histogram_offset = ((size_t) row * blocks_per_row + row_block) * NBINS;
+
+    // Passes 1..3: skip blocks proven 100% -INF in Pass 0 when -INF cannot match the selected prefix!
+    if (shift < 24 && !track_ninf && block_all_ninf[blockIdx.x]) {
+        block_histograms[histogram_offset + tid] = 0;
+        return;
+    }
+
+    __shared__ int histogram[NBINS];
+    __shared__ int s_ninf_total;
+    histogram[tid] = 0;
+    if (tid == 0) s_ninf_total = 0;
+    __syncthreads();
+
     const uint32_t ninf_bin = (0x007FFFFFu >> shift) & (NBINS - 1);
     int ninf_cnt = 0;
 
@@ -169,12 +180,16 @@ static __global__ void top_k_radix_histogram(
         ninf_cnt = warp_reduce_sum<warp_size>(ninf_cnt);
         if ((tid % warp_size) == 0 && ninf_cnt > 0) {
             atomicAdd(&histogram[ninf_bin], ninf_cnt);
+            if (shift == 24) {
+                atomicAdd(&s_ninf_total, ninf_cnt);
+            }
         }
     }
     __syncthreads();
 
-    const size_t histogram_offset =
-        ((size_t) row * blocks_per_row + row_block) * NBINS;
+    if (shift == 24 && tid == 0) {
+        block_all_ninf[blockIdx.x] = (s_ninf_total == (int) (col_end - col_begin)) ? 1u : 0u;
+    }
     block_histograms[histogram_offset + tid] = histogram[tid];
 }
 
@@ -215,6 +230,7 @@ static __global__ void top_k_radix_gather(
         const float * __restrict__ src,
         int * __restrict__ dst,
         const int * __restrict__ block_histograms,
+        const uint8_t * __restrict__ block_all_ninf,
         top_k_radix_state * __restrict__ states,
         int ncols,
         int block_cols,
@@ -234,6 +250,11 @@ static __global__ void top_k_radix_gather(
     top_k_radix_state * state = &states[row];
     const uint32_t threshold = state->prefix;
     const int rank = state->rank;
+
+    // Skip blocks proven 100% -INF in Pass 0 whenever threshold > -INF (0x007FFFFF)!
+    if (threshold > 0x007FFFFFu && block_all_ninf[blockIdx.x]) {
+        return;
+    }
 
     // each warp reads a contiguous part of the contiguous range of the block
     const int     warp_cols  = block_cols / nwarps;
@@ -514,8 +535,10 @@ static void top_k_radix_cuda(
 
     ggml_cuda_pool_alloc<top_k_radix_state> states_alloc(pool, chunk_nrows);
     ggml_cuda_pool_alloc<int> histograms_alloc(pool, (size_t) chunk_nrows * blocks_per_row * NBINS);
+    ggml_cuda_pool_alloc<uint8_t> all_ninf_alloc(pool, (size_t) chunk_nrows * blocks_per_row);
     top_k_radix_state * states = states_alloc.get();
     int * histograms = histograms_alloc.get();
+    uint8_t * block_all_ninf = all_ninf_alloc.get();
 
     for (int64_t i = 0; i < nrows; i += chunk_nrows) {
         const int iter_nrows = std::min(chunk_nrows, nrows - i);
@@ -526,14 +549,14 @@ static void top_k_radix_cuda(
         for (int shift = 32 - RADIX_BITS; shift >= 0; shift -= RADIX_BITS) {
             top_k_radix_histogram<BLOCK_SIZE, RADIX_BITS>
                 <<<row_grid, BLOCK_SIZE, 0, stream>>>(
-                    src, states, histograms, ncols, block_cols, blocks_per_row, shift);
+                    src, states, histograms, block_all_ninf, ncols, block_cols, blocks_per_row, shift);
             top_k_radix_select<BLOCK_SIZE, RADIX_BITS>
                 <<<iter_nrows, BLOCK_SIZE, 0, stream>>>(histograms, states, blocks_per_row, shift);
         }
 
         top_k_radix_gather<BLOCK_SIZE, RADIX_BITS>
             <<<row_grid, BLOCK_SIZE, 0, stream>>>(
-                src, dst, histograms, states, ncols, block_cols, k, blocks_per_row);
+                src, dst, histograms, block_all_ninf, states, ncols, block_cols, k, blocks_per_row);
 
         src += (size_t) ncols * iter_nrows;
         dst += (size_t) k     * iter_nrows;

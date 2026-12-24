@@ -6,12 +6,17 @@
 #include "llama-context.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cassert>
 #include <cmath>
+#include <condition_variable>
 #include <cstring>
+#include <functional>
 #include <limits>
 #include <map>
+#include <mutex>
 #include <stdexcept>
+#include <thread>
 #include <unordered_map>
 
 #if defined(__linux__) || defined(__APPLE__)
@@ -1848,6 +1853,94 @@ struct args_set_input_attn_mask {
     bool block_uniform;
 };
 
+// Lightweight persistent worker pool for parallel per-stream KQ mask fill at long contexts (B=8, n_kv=256K+).
+struct kv_mask_pool {
+    int n_workers = 0;
+    std::vector<std::thread> workers;
+    std::mutex mu;
+    std::condition_variable cv_work;
+    std::condition_variable cv_done;
+    std::function<void(int)> fn;
+    int total = 0;
+    std::atomic<int> next_idx{0};
+    int done_workers = 0;
+    uint64_t gen = 0;
+    bool stop = false;
+
+    kv_mask_pool() {
+        const unsigned hw = std::thread::hardware_concurrency();
+        n_workers = (int) std::min<unsigned>(8u, hw > 1u ? hw - 1u : 0u);
+        workers.reserve(n_workers);
+        for (int w = 0; w < n_workers; ++w) {
+            workers.emplace_back([this]() {
+                uint64_t my_gen = 0;
+                for (;;) {
+                    std::unique_lock<std::mutex> lk(mu);
+                    cv_work.wait(lk, [&]() { return stop || gen != my_gen; });
+                    if (stop) return;
+                    my_gen = gen;
+                    auto task = fn;
+                    const int n = total;
+                    lk.unlock();
+
+                    for (;;) {
+                        const int i = next_idx.fetch_add(1, std::memory_order_relaxed);
+                        if (i >= n) break;
+                        task(i);
+                    }
+
+                    lk.lock();
+                    if (++done_workers == n_workers) {
+                        cv_done.notify_one();
+                    }
+                }
+            });
+        }
+    }
+
+    ~kv_mask_pool() {
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            stop = true;
+            ++gen;
+        }
+        cv_work.notify_all();
+        for (auto & t : workers) {
+            if (t.joinable()) t.join();
+        }
+    }
+
+    template <typename Fn>
+    void run(int n, Fn && body) {
+        if (n <= 1 || n_workers <= 0) {
+            for (int i = 0; i < n; ++i) body(i);
+            return;
+        }
+        std::unique_lock<std::mutex> lk(mu);
+        fn = [&](int i) { body(i); };
+        total = n;
+        next_idx.store(0, std::memory_order_relaxed);
+        done_workers = 0;
+        ++gen;
+        lk.unlock();
+        cv_work.notify_all();
+
+        for (;;) {
+            const int i = next_idx.fetch_add(1, std::memory_order_relaxed);
+            if (i >= n) break;
+            body(i);
+        }
+
+        lk.lock();
+        cv_done.wait(lk, [&]() { return done_workers == n_workers; });
+    }
+};
+
+static kv_mask_pool & get_kv_mask_pool() {
+    static kv_mask_pool pool;
+    return pool;
+}
+
 template<typename T, bool causal, bool swa, bool is_2d, bool alibi>
 static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * data) {
   //const auto & hparams = args.hparams;
@@ -1883,7 +1976,8 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
         seq_first[seq_id]   = std::min(seq_first[seq_id],   i);
     }
 
-    for (uint32_t s = 0; s < n_stream; ++s) {
+    auto fill_stream = [&](int s_i) {
+        const uint32_t s = (uint32_t) s_i;
         // bookkeeping of the KQ mask cells that could change for other tokens of the same sequence
         std::unordered_map<llama_seq_id, uint32_t>              seq_srct;
         std::unordered_map<llama_seq_id, std::vector<uint32_t>> seq_idxs;
@@ -1936,7 +2030,18 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
                 }
             }
 
-            for (uint32_t jj = 0; jj < n_kv; ++jj) {
+            // When rows == nullptr and building the first mask row for this sequence,
+            // every cell >= cells.used_max_p1() is guaranteed empty -> bulk-fill with mask_drop!
+            uint32_t jj_end = (uint32_t) n_kv;
+            if (!prev && !rows) {
+                const uint32_t used_hi = std::min<uint32_t>((uint32_t) n_kv, cells.used_max_p1());
+                if (used_hi < (uint32_t) n_kv) {
+                    std::fill(data + idst + used_hi, data + idst + n_kv, mask_drop);
+                }
+                jj_end = used_hi;
+            }
+
+            for (uint32_t jj = 0; jj < jj_end; ++jj) {
                 // column of the mask
                 uint32_t c = jj;
 
@@ -2011,6 +2116,14 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
 skip:
                 data[idst + c] = mask_drop;
             }
+        }
+    };
+
+    if (n_stream >= 2 && n_kv >= 4096) {
+        get_kv_mask_pool().run((int) n_stream, fill_stream);
+    } else {
+        for (int s = 0; s < (int) n_stream; ++s) {
+            fill_stream(s);
         }
     }
 }

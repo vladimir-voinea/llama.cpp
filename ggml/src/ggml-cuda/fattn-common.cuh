@@ -832,22 +832,25 @@ void launch_fattn(
 
         GGML_ASSERT(f16_extra.K != 0);
         half * K_f16 = (half *) f16_extra.K;
-        if (ggml_is_contiguously_allocated(K)) {
-            const bool multi_stream_sparse = use_sparse && K->ne[3] > 1 && mask != nullptr && mask->ne[3] == K->ne[3];
-            const to_fp16_rows_cuda_t to_fp16_rows = rows && (kv_rows || K->ne[3] == 1 || multi_stream_sparse) && nb12*bs == K->ne[0]*ts && nb11 == K->ne[2]*nb12 ?
+        const bool multi_stream_sparse_f8 =
+            (K->type == GGML_TYPE_F8_E4M3) && use_sparse && rows && K->ne[3] > 1 &&
+            mask != nullptr && mask->ne[3] == K->ne[3] &&
+            nb12*bs == K->ne[0]*ts && nb11 == K->ne[2]*nb12 && fp16_available(cc);
+        if (multi_stream_sparse_f8) {
+            // Single batched multi-stream sparse FP8->FP16 kernel (works even when n_kv < kv_size makes nb[3] strided!)
+            const int64_t n_rows_per_stream = n_rows / K->ne[3];
+            const int64_t row_elems = K->ne[0] * K->ne[2];
+            convert_f8_e4m3_f16_rows_strided_cuda(
+                K_data, K_f16, row_elems, K->ne[1], K->ne[3],
+                nb13, K->ne[1] * row_elems, rows, n_rows_per_stream, main_stream);
+            nb12 = K->ne[0] * sizeof(half);
+            nb11 = K->ne[2] * nb12;
+            nb13 = K->ne[1] * nb11;
+        } else if (ggml_is_contiguously_allocated(K)) {
+            const to_fp16_rows_cuda_t to_fp16_rows = rows && (kv_rows || K->ne[3] == 1) && nb12*bs == K->ne[0]*ts && nb11 == K->ne[2]*nb12 ?
                 ggml_get_to_fp16_rows_cuda(K->type) : nullptr;
-            if (to_fp16_rows && !multi_stream_sparse) {
+            if (to_fp16_rows) {
                 to_fp16_rows(K_data, K_f16, K->ne[0]*K->ne[2], K->ne[1], rows, n_rows, main_stream);
-            } else if (to_fp16_rows && multi_stream_sparse) {
-                const int64_t n_rows_per_stream = n_rows / K->ne[3];
-                const int64_t row_elems = K->ne[0] * K->ne[2];
-                for (int64_t s = 0; s < K->ne[3]; ++s) {
-                    to_fp16_rows(
-                        K_data + s * nb13,
-                        K_f16 + s * K->ne[1] * row_elems,
-                        row_elems, K->ne[1],
-                        rows + s * n_rows_per_stream, n_rows_per_stream, main_stream);
-                }
             } else {
                 to_fp16_cuda_t to_fp16 = ggml_get_to_fp16_cuda(K->type);
                 to_fp16(K_data, K_f16, ggml_nelements(K), main_stream);
@@ -883,27 +886,28 @@ void launch_fattn(
 
             GGML_ASSERT(f16_extra.V != 0);
             half * V_f16 = (half *) f16_extra.V;
-            if (ggml_is_contiguously_allocated(V)) {
-                const bool multi_stream_sparse = use_sparse && V->ne[3] > 1 && mask != nullptr && mask->ne[3] == V->ne[3];
-                const to_fp16_rows_cuda_t to_fp16_rows = rows && (kv_rows || V->ne[3] == 1 || multi_stream_sparse) && nb22*bs == V->ne[0]*ts && nb21 == V->ne[2]*nb22 ?
+            const bool multi_stream_sparse_f8 =
+                (V->type == GGML_TYPE_F8_E4M3) && use_sparse && rows && V->ne[3] > 1 &&
+                mask != nullptr && mask->ne[3] == V->ne[3] &&
+                nb22*bs == V->ne[0]*ts && nb21 == V->ne[2]*nb22 && fp16_available(cc);
+            if (multi_stream_sparse_f8) {
+                const int64_t n_rows_per_stream = n_rows / V->ne[3];
+                const int64_t row_elems = V->ne[0] * V->ne[2];
+                convert_f8_e4m3_f16_rows_strided_cuda(
+                    V_data, V_f16, row_elems, V->ne[1], V->ne[3],
+                    nb23, V->ne[1] * row_elems, rows, n_rows_per_stream, main_stream);
+                nb22 = V->ne[0] * sizeof(half);
+                nb21 = V->ne[2] * nb22;
+                nb23 = V->ne[1] * nb21;
+            } else if (ggml_is_contiguously_allocated(V)) {
+                const to_fp16_rows_cuda_t to_fp16_rows = rows && (kv_rows || V->ne[3] == 1) && nb22*bs == V->ne[0]*ts && nb21 == V->ne[2]*nb22 ?
                     ggml_get_to_fp16_rows_cuda(V->type) : nullptr;
-                if (to_fp16_rows && !multi_stream_sparse) {
+                if (to_fp16_rows) {
                     to_fp16_rows(V_data, V_f16, V->ne[0]*V->ne[2], V->ne[1], rows, n_rows, main_stream);
-                } else if (to_fp16_rows && multi_stream_sparse) {
-                    const int64_t n_rows_per_stream = n_rows / V->ne[3];
-                    const int64_t row_elems = V->ne[0] * V->ne[2];
-                    for (int64_t s = 0; s < V->ne[3]; ++s) {
-                        to_fp16_rows(
-                            V_data + s * nb23,
-                            V_f16 + s * V->ne[1] * row_elems,
-                            row_elems, V->ne[1],
-                            rows + s * n_rows_per_stream, n_rows_per_stream, main_stream);
-                    }
                 } else {
                     to_fp16_cuda_t to_fp16 = ggml_get_to_fp16_cuda(V->type);
                     to_fp16(V_data, V_f16, ggml_nelements(V), main_stream);
                 }
-                V_data = (char *) V_f16;
 
                 nb21 = nb21*bs*sizeof(half)/ts;
                 nb22 = nb22*bs*sizeof(half)/ts;

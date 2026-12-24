@@ -1724,11 +1724,20 @@ bool ggml_cuda_should_use_mmq_few(const ggml_tensor * src0, const ggml_tensor * 
     }
     const bool fp4       = !ids && mmq_few_use_fp4(src0->type, prec_requested, cc);
     const int  min_ncols = ggml_cuda_mmq_few_min_ncols(src0->type, cc, src0->ne[0], ids != nullptr, fp4);
-    // MXFP4: on Blackwell with 4-bit MMQ src1, native W4A4 MMQ is faster than 3 column groups (17-24 columns) of W4A8 few-row MMQ
-    const int  max_ncols = (!ids && src0->type == GGML_TYPE_MXFP4 && blackwell_mma_available(cc) &&
+    // MXFP4: on Blackwell with 4-bit MMQ src1, native W4A4 MMQ is faster than 3 column groups (17-24 columns) of W4A8 few-row MMQ.
+    // For high-expert-count MUL_MAT_ID (e.g. 512 experts, <=2 avg tokens/expert) on GB10, ncg is always 1 and
+    // quantize_mmq_few_id_q8_1_hash supports arbitrary n_tokens up to MMQ_FEW_ID_HASH_MAX_ENTRIES / n_expert_used,
+    // so few-row MMQ remains much faster than full MMQ up to 96 tokens (covering B=8 speculative decode at M=32..64).
+    const int  max_ncols = ids
+        ? ((cc == GGML_CUDA_CC_GB10 && src0->type == GGML_TYPE_MXFP4 &&
+            src0->ne[2] >= 64 &&
+            quantize_mmq_few_id_use_hash(src0->ne[2], ids->ne[0], ids->ne[1]) &&
+            (int64_t) ids->ne[0] * ids->ne[1] <= 2 * src0->ne[2])
+            ? 96 : MMQ_FEW_MAX_NCG*MMQ_FEW_NCOLS)
+        : ((src0->type == GGML_TYPE_MXFP4 && blackwell_mma_available(cc) &&
             ggml_cuda_mmq_prec_src1_supported(prec_requested) &&
             ggml_cuda_mmq_get_prec_src1(GGML_TYPE_MXFP4, prec_requested, cc) == GGML_PREC_Q4)
-        ? 2*MMQ_FEW_NCOLS : MMQ_FEW_MAX_NCG*MMQ_FEW_NCOLS;
+            ? 2*MMQ_FEW_NCOLS : MMQ_FEW_MAX_NCG*MMQ_FEW_NCOLS);
     if (min_ncols == 0 || ncols < min_ncols || ncols > max_ncols) {
         return false;
     }

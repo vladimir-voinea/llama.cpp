@@ -273,9 +273,39 @@ struct common_sampler {
         } else {
             const auto * logits = llama_get_logits_ith(ctx, idx);
             GGML_ASSERT(logits != nullptr);
-            cur.resize(n_vocab);
-            for (llama_token token_id = 0; token_id < n_vocab; token_id++) {
-                cur[token_id] = llama_token_data{token_id, logits[token_id], 0.0f};
+            int32_t n_suppress = 0;
+            (void) llama_vocab_get_suppress_tokens(vocab, &n_suppress);
+            const bool can_min_p_prefilter =
+                !grmr && !rbudget && n_suppress == 0 &&
+                params.mirostat == 0 && params.n_probs == 0 &&
+                params.logit_bias.empty() &&
+                params.penalty_repeat == 1.0f && params.penalty_freq == 0.0f && params.penalty_present == 0.0f &&
+                params.dry_multiplier == 0.0f && params.xtc_probability == 0.0f &&
+                params.top_n_sigma < 0.0f && params.typ_p >= 1.0f &&
+                params.top_k <= 0 && params.top_p >= 1.0f &&
+                params.min_p > 0.0f && params.min_p < 1.0f;
+            bool prefiltered = false;
+            if (can_min_p_prefilter && n_vocab > 256) {
+                float max_logit = -INFINITY;
+                for (int i = 0; i < n_vocab; ++i) {
+                    if (logits[i] > max_logit) max_logit = logits[i];
+                }
+                const float min_logit = max_logit + std::log(params.min_p);
+                cur.clear();
+                for (llama_token token_id = 0; token_id < n_vocab; ++token_id) {
+                    if (logits[token_id] >= min_logit) {
+                        cur.push_back(llama_token_data{token_id, logits[token_id], 0.0f});
+                    }
+                }
+                if (cur.size() >= std::max<size_t>(1, params.min_keep)) {
+                    prefiltered = true;
+                }
+            }
+            if (!prefiltered) {
+                cur.resize(n_vocab);
+                for (llama_token token_id = 0; token_id < n_vocab; token_id++) {
+                    cur[token_id] = llama_token_data{token_id, logits[token_id], 0.0f};
+                }
             }
         }
 

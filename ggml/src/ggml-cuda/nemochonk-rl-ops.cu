@@ -1221,8 +1221,14 @@ void nemochonk_fast_dense_lora_b_scale_add(
         } else if (N <= 24) {
             k_nemochonk_fast_dense_lora_b32_scale_add<24><<<grid, block, 0, stream>>>(
                 W_f16, A_f32, res_f32, dst_f32, scale, M, N, stride_w, stride_a, stride_res, stride_dst);
-        } else {
+        } else if (N <= 32) {
             k_nemochonk_fast_dense_lora_b32_scale_add<32><<<grid, block, 0, stream>>>(
+                W_f16, A_f32, res_f32, dst_f32, scale, M, N, stride_w, stride_a, stride_res, stride_dst);
+        } else if (N <= 48) {
+            k_nemochonk_fast_dense_lora_b32_scale_add<48><<<grid, block, 0, stream>>>(
+                W_f16, A_f32, res_f32, dst_f32, scale, M, N, stride_w, stride_a, stride_res, stride_dst);
+        } else {
+            k_nemochonk_fast_dense_lora_b32_scale_add<64><<<grid, block, 0, stream>>>(
                 W_f16, A_f32, res_f32, dst_f32, scale, M, N, stride_w, stride_a, stride_res, stride_dst);
         }
         return;
@@ -1235,8 +1241,14 @@ void nemochonk_fast_dense_lora_b_scale_add(
     } else if (N <= 24) {
         k_nemochonk_fast_dense_lora_b_generic_scale_add<24><<<grid, block, 0, stream>>>(
             W_f16, A_f32, res_f32, dst_f32, scale, K, M, N, stride_w, stride_a, stride_res, stride_dst);
-    } else {
+    } else if (N <= 32) {
         k_nemochonk_fast_dense_lora_b_generic_scale_add<32><<<grid, block, 0, stream>>>(
+            W_f16, A_f32, res_f32, dst_f32, scale, K, M, N, stride_w, stride_a, stride_res, stride_dst);
+    } else if (N <= 48) {
+        k_nemochonk_fast_dense_lora_b_generic_scale_add<48><<<grid, block, 0, stream>>>(
+            W_f16, A_f32, res_f32, dst_f32, scale, K, M, N, stride_w, stride_a, stride_res, stride_dst);
+    } else {
+        k_nemochonk_fast_dense_lora_b_generic_scale_add<64><<<grid, block, 0, stream>>>(
             W_f16, A_f32, res_f32, dst_f32, scale, K, M, N, stride_w, stride_a, stride_res, stride_dst);
     }
 }
