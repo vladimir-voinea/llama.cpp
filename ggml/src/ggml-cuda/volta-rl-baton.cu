@@ -111,12 +111,13 @@ __global__ void volta_bt_rmsnorm_fwd_kernel(
     }
 }
 
-// Per-head QK-RMSNorm + optional RoPE-NORM forward (Hd=128, 1 warp per (t, h)) -> writes half out[T, H, 128]
+// Per-head QK-RMSNorm + optional RoPE-NORM forward (Hd=128, 1 warp per (t, h)) -> writes half and optional FP32 out[T, H, 128]
 __global__ void volta_bt_qk_rmsnorm_rope_fwd_hd128_kernel(
     const float * __restrict__ x_in,
     const float * __restrict__ w,
     const int32_t * __restrict__ pos,
     half * __restrict__ y_f16,
+    float * __restrict__ y_f32,
     int T, int H, float eps, float rope_theta, bool apply_rope)
 {
     const int row = (blockIdx.x * (blockDim.x >> 5)) + (threadIdx.x >> 5);
@@ -154,10 +155,18 @@ __global__ void volta_bt_qk_rmsnorm_rope_fwd_hd128_kernel(
         y0 = ny0; y1 = ny1; y2 = ny2; y3 = ny3;
     }
 
-    y_f16[base + i0 + 0] = __float2half_rn(y0);
-    y_f16[base + i0 + 1] = __float2half_rn(y1);
-    y_f16[base + i1 + 0] = __float2half_rn(y2);
-    y_f16[base + i1 + 1] = __float2half_rn(y3);
+    if (y_f16) {
+        y_f16[base + i0 + 0] = __float2half_rn(y0);
+        y_f16[base + i0 + 1] = __float2half_rn(y1);
+        y_f16[base + i1 + 0] = __float2half_rn(y2);
+        y_f16[base + i1 + 1] = __float2half_rn(y3);
+    }
+    if (y_f32) {
+        y_f32[base + i0 + 0] = y0;
+        y_f32[base + i0 + 1] = y1;
+        y_f32[base + i1 + 0] = y2;
+        y_f32[base + i1 + 1] = y3;
+    }
 }
 
 // Output gate forward: y = sigmoid(g) * a (writes both FP32 and FP16)
@@ -714,19 +723,31 @@ struct VoltaBatonTrainer {
         return true;
     }
 
+    int kv_global_q4_1 = 0;
+    int prefix_global_q4_1 = 0;
+
+    size_t kv_tok_bytes(bool is_swa, bool global_q4) const {
+        if (!is_swa && global_q4) {
+            return (size_t)H_kv * (size_t)(Hd / 32) * sizeof(volta_block_q4_1);
+        }
+        return (size_t)H_kv * (size_t)Hd * sizeof(half);
+    }
+
     bool ensure_kv_cap(const volta_baton_model_desc & m, int need_len, std::string & err) {
         int want_g = std::max(need_len, 1024);
         want_g = ((want_g + 511) / 512) * 512;
         int want_s = std::min(want_g, 2 * m.n_swa + max_leg);
         want_s = std::max(want_s, std::min(want_g, 1024));
         want_s = ((want_s + 511) / 512) * 512;
-        if (want_g <= kv_cap_global && want_s <= kv_cap_swa) return true;
+        const int want_q4 = m.global_kv_q4_1 ? 1 : 0;
+        if (want_g <= kv_cap_global && want_s <= kv_cap_swa && kv_global_q4_1 == want_q4) return true;
         release_kv();
         d_k_cache.resize(n_layer, nullptr);
         d_v_cache.resize(n_layer, nullptr);
         for (int il = 0; il < n_layer; ++il) {
-            const int cap = m.layers[il].is_swa ? want_s : want_g;
-            const size_t bytes = (size_t)cap * (size_t)H_kv * (size_t)Hd * sizeof(half);
+            const bool swa = m.layers[il].is_swa != 0;
+            const int cap = swa ? want_s : want_g;
+            const size_t bytes = (size_t)cap * kv_tok_bytes(swa, want_q4 != 0);
             if (cudaMalloc(&d_k_cache[il], bytes) != cudaSuccess ||
                 cudaMalloc(&d_v_cache[il], bytes) != cudaSuccess) {
                 release_kv();
@@ -734,21 +755,24 @@ struct VoltaBatonTrainer {
                 return false;
             }
         }
-        kv_cap_global = want_g;
-        kv_cap_swa    = want_s;
+        kv_cap_global  = want_g;
+        kv_cap_swa     = want_s;
+        kv_global_q4_1 = want_q4;
         return true;
     }
 
     bool ensure_prefix_cap(const volta_baton_model_desc & m, int need_len, std::string & err) {
         int want_g = ((need_len + 511) / 512) * 512;
         int want_s = std::min(want_g, m.n_swa);
-        if (want_g <= prefix_cap_global && want_s <= prefix_cap_swa) return true;
+        const int want_q4 = m.global_kv_q4_1 ? 1 : 0;
+        if (want_g <= prefix_cap_global && want_s <= prefix_cap_swa && prefix_global_q4_1 == want_q4) return true;
         release_prefix();
         d_k_prefix.resize(n_layer, nullptr);
         d_v_prefix.resize(n_layer, nullptr);
         for (int il = 0; il < n_layer; ++il) {
-            const int cap = m.layers[il].is_swa ? want_s : want_g;
-            const size_t bytes = (size_t)cap * (size_t)H_kv * (size_t)Hd * sizeof(half);
+            const bool swa = m.layers[il].is_swa != 0;
+            const int cap = swa ? want_s : want_g;
+            const size_t bytes = (size_t)cap * kv_tok_bytes(swa, want_q4 != 0);
             if (cudaMalloc(&d_k_prefix[il], bytes) != cudaSuccess ||
                 cudaMalloc(&d_v_prefix[il], bytes) != cudaSuccess) {
                 release_prefix();
@@ -756,8 +780,9 @@ struct VoltaBatonTrainer {
                 return false;
             }
         }
-        prefix_cap_global = want_g;
-        prefix_cap_swa    = want_s;
+        prefix_cap_global  = want_g;
+        prefix_cap_swa     = want_s;
+        prefix_global_q4_1 = want_q4;
         return true;
     }
 
@@ -790,30 +815,50 @@ struct VoltaBatonTrainer {
         run_proj(VB_PROJ_V,    s_x_norm_h, s_v_pre,    KV_dim, D);
         run_proj(VB_PROJ_GATE, s_x_norm_h, s_gate_pre, Q_dim,  D);
 
-        // 3. Per-head QK-RMSNorm + RoPE-NORM (39 SWA) / NoPE (13 Global) -> FP16
+        // 3. Per-head QK-RMSNorm + RoPE-NORM (39 SWA) / NoPE (13 Global) -> FP16 (+ FP32 K for Q4_1 Global KV!)
+        const bool use_q4_kv = (!L.is_swa && m.global_kv_q4_1 != 0);
         {
             const int blk_q = (T * H + 7) / 8;
             volta_bt_qk_rmsnorm_rope_fwd_hd128_kernel<<<blk_q, 256, 0, stream>>>(
-                s_q_pre, L.attn_q_norm, d_pos, s_q_h, T, H, m.rms_eps, m.rope_theta, L.apply_rope != 0);
+                s_q_pre, L.attn_q_norm, d_pos, s_q_h, nullptr, T, H, m.rms_eps, m.rope_theta, L.apply_rope != 0);
             const int blk_k = (T * H_kv + 7) / 8;
+            // Reuse s_d_k as temporary FP32 K_norm buffer during forward when writing Q4_1 Global KV!
             volta_bt_qk_rmsnorm_rope_fwd_hd128_kernel<<<blk_k, 256, 0, stream>>>(
-                s_k_pre, L.attn_k_norm, d_pos, s_k_h, T, H_kv, m.rms_eps, m.rope_theta, L.apply_rope != 0);
-            const int64_t nkv = (int64_t)T * KV_dim;
-            volta_bt_f32_to_f16_kernel<<<(int)((nkv + 255) / 256), 256, 0, stream>>>(s_v_pre, s_v_h, nkv);
+                s_k_pre, L.attn_k_norm, d_pos, s_k_h, (use_q4_kv && write_kv) ? s_d_k : nullptr,
+                T, H_kv, m.rms_eps, m.rope_theta, L.apply_rope != 0);
+            if (!use_q4_kv) {
+                const int64_t nkv = (int64_t)T * KV_dim;
+                volta_bt_f32_to_f16_kernel<<<(int)((nkv + 255) / 256), 256, 0, stream>>>(s_v_pre, s_v_h, nkv);
+            }
         }
 
         // Write K_leg, V_leg into Baton KV cache at [kv_s, kv_s + T)
-        if (write_kv) {
-            const size_t kv_bytes = (size_t)T * KV_dim * sizeof(half);
-            const size_t kv_off   = (size_t)kv_s * KV_dim;
-            cudaMemcpyAsync(d_k_cache[il] + kv_off, s_k_h, kv_bytes, cudaMemcpyDeviceToDevice, stream);
-            cudaMemcpyAsync(d_v_cache[il] + kv_off, s_v_h, kv_bytes, cudaMemcpyDeviceToDevice, stream);
+        if (use_q4_kv) {
+            auto * k_q4 = reinterpret_cast<volta_block_q4_1 *>(d_k_cache[il]);
+            auto * v_q4 = reinterpret_cast<volta_block_q4_1 *>(d_v_cache[il]);
+            const int64_t blks_per_tok = (int64_t)H_kv * (Hd / 32);
+            if (write_kv) {
+                const int64_t blk_off = (int64_t)kv_s * blks_per_tok;
+                const int64_t n_blks  = (int64_t)T    * blks_per_tok;
+                volta_quantize_f32_to_q4_1(s_d_k,   k_q4 + blk_off, n_blks, stream);
+                volta_quantize_f32_to_q4_1(s_v_pre, v_q4 + blk_off, n_blks, stream);
+            }
+            // 4. FlashAttention forward over on-the-fly Q4_1 Global KV (saving exact LSE for STE backward)
+            volta_fattn_q4_1_fwd_lse(
+                s_q_h, k_q4, v_q4,
+                s_attn_o, s_lse, T, kv_s + T, kv_s, H, H_kv, 0, kq_scale, stream);
+        } else {
+            if (write_kv) {
+                const size_t kv_bytes = (size_t)T * KV_dim * sizeof(half);
+                const size_t kv_off   = (size_t)kv_s * KV_dim;
+                cudaMemcpyAsync(d_k_cache[il] + kv_off, s_k_h, kv_bytes, cudaMemcpyDeviceToDevice, stream);
+                cudaMemcpyAsync(d_v_cache[il] + kv_off, s_v_h, kv_bytes, cudaMemcpyDeviceToDevice, stream);
+            }
+            // 4. FlashAttention forward over F16 SWA/Global KV (saving LSE for backward)
+            volta_fattn_f16_fwd_lse(
+                s_q_h, d_k_cache[il], d_v_cache[il],
+                s_attn_o, s_lse, T, kv_s + T, kv_s, H, H_kv, window, kq_scale, stream);
         }
-
-        // 4. FlashAttention forward (saving LSE for backward)
-        volta_fattn_f16_fwd_lse(
-            s_q_h, d_k_cache[il], d_v_cache[il],
-            s_attn_o, s_lse, T, kv_s + T, kv_s, H, H_kv, window, kq_scale, stream);
         (void)save_lse;
 
         // 5. Output gate: sigmoid(gate_pre) * attn_o -> s_attn_gated_h
@@ -950,15 +995,35 @@ struct VoltaBatonTrainer {
         volta_gate_mul_bwd_f32(s_attn_o, s_gate_pre, s_d_attn_o, s_d_attn_o, s_d_gate_pre, (int64_t)T * Q_dim, stream);
 
         // 8. FlashAttention backward: dQ over full prefix [0, kv_s+T); dK_leg, dV_leg over [s_pos, s_pos+T)
+        //    On Global Q4_1 layers: exact on-the-fly Q4_1 dQ + exact STE dK_leg/dV_leg w.r.t. (K_leg_hat, V_leg_hat)!
         volta_fattn_bwd_prep_d(s_attn_o, s_d_attn_o, s_D_vec, T, H, stream);
-        volta_fattn_f16_bwd_dq(
-            s_q_h, d_k_cache[il], d_v_cache[il],
-            s_d_attn_o, s_lse, s_D_vec, s_d_q,
-            T, kv_s + T, kv_s, H, H_kv, window, kq_scale, stream);
-        volta_fattn_bwd_dkv_leg(
-            s_q_h, s_k_h, s_v_h,
-            s_d_attn_o, s_lse, s_D_vec, s_d_k, s_d_v,
-            T, s_pos, H, H_kv, window, kq_scale, stream);
+        if (!L.is_swa && m.global_kv_q4_1 != 0) {
+            auto * k_q4 = reinterpret_cast<const volta_block_q4_1 *>(d_k_cache[il]);
+            auto * v_q4 = reinterpret_cast<const volta_block_q4_1 *>(d_v_cache[il]);
+            volta_fattn_q4_1_bwd_dq(
+                s_q_h, k_q4, v_q4,
+                s_d_attn_o, s_lse, s_D_vec, s_d_q,
+                T, kv_s + T, kv_s, H, H_kv, 0, kq_scale, stream);
+            // Dequantize ONLY current leg's T tokens (256 KiB @ T=512) into s_k_h, s_v_h for exact STE dK/dV!
+            const int64_t blks_per_tok = (int64_t)H_kv * (Hd / 32);
+            const int64_t blk_off = (int64_t)kv_s * blks_per_tok;
+            const int64_t n_blks  = (int64_t)T    * blks_per_tok;
+            volta_dequantize_q4_1_to_f16(k_q4 + blk_off, s_k_h, n_blks, stream);
+            volta_dequantize_q4_1_to_f16(v_q4 + blk_off, s_v_h, n_blks, stream);
+            volta_fattn_bwd_dkv_leg(
+                s_q_h, s_k_h, s_v_h,
+                s_d_attn_o, s_lse, s_D_vec, s_d_k, s_d_v,
+                T, s_pos, H, H_kv, 0, kq_scale, stream);
+        } else {
+            volta_fattn_f16_bwd_dq(
+                s_q_h, d_k_cache[il], d_v_cache[il],
+                s_d_attn_o, s_lse, s_D_vec, s_d_q,
+                T, kv_s + T, kv_s, H, H_kv, window, kq_scale, stream);
+            volta_fattn_bwd_dkv_leg(
+                s_q_h, s_k_h, s_v_h,
+                s_d_attn_o, s_lse, s_D_vec, s_d_k, s_d_v,
+                T, s_pos, H, H_kv, window, kq_scale, stream);
+        }
 
         // 9. QK-RMSNorm + RoPE-NORM / NoPE backward -> s_d_q_pre, s_d_k_pre
         volta_qk_rmsnorm_rope_bwd_f32(
@@ -1114,11 +1179,11 @@ struct VoltaBatonTrainer {
             if (cached_prefix_len > m.n_swa && usable != cached_prefix_len) {
                 usable = 0;
             }
-            if (usable > 0) {
+            if (usable > 0 && prefix_global_q4_1 == (m.global_kv_q4_1 ? 1 : 0)) {
                 const int swa_p0  = std::max(0, usable - m.n_swa);
                 const int swa_len = usable - swa_p0;
-                const size_t g_bytes = (size_t)usable  * H_kv * Hd * sizeof(half);
-                const size_t s_bytes = (size_t)swa_len * H_kv * Hd * sizeof(half);
+                const size_t g_bytes = (size_t)usable  * kv_tok_bytes(false, m.global_kv_q4_1 != 0);
+                const size_t s_bytes = (size_t)swa_len * kv_tok_bytes(true,  false);
                 for (int il = 0; il < n_layer; ++il) {
                     const size_t nb = m.layers[il].is_swa ? s_bytes : g_bytes;
                     cudaMemcpyAsync(d_k_cache[il], d_k_prefix[il], nb, cudaMemcpyDeviceToDevice, stream);
@@ -1177,8 +1242,8 @@ struct VoltaBatonTrainer {
                         const int swa_p0   = std::max(0, pure_prompt_end - m.n_swa);
                         const int swa_len  = pure_prompt_end - swa_p0;
                         const size_t swa_src_el = (size_t)(swa_p0 - swa_base) * H_kv * Hd;
-                        const size_t g_bytes = (size_t)pure_prompt_end * H_kv * Hd * sizeof(half);
-                        const size_t s_bytes = (size_t)swa_len         * H_kv * Hd * sizeof(half);
+                        const size_t g_bytes = (size_t)pure_prompt_end * kv_tok_bytes(false, m.global_kv_q4_1 != 0);
+                        const size_t s_bytes = (size_t)swa_len         * kv_tok_bytes(true,  false);
                         for (int il = 0; il < n_layer; ++il) {
                             if (m.layers[il].is_swa) {
                                 cudaMemcpyAsync(d_k_prefix[il], d_k_cache[il] + swa_src_el, s_bytes, cudaMemcpyDeviceToDevice, stream);

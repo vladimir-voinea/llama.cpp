@@ -53,18 +53,23 @@ static __device__ void quantize_f32_q4_1_block(const float * __restrict__ x, blo
         if (v > vmax) vmax = v;
     }
 
-    const float d  = (vmax - vmin) / ((1 << 4) - 1);
-    const float id = d ? 1.0f/d : 0.0f;
+    vmin = fminf(fmaxf(vmin, -65504.0f), 65504.0f);
+    vmax = fminf(fmaxf(vmax, -65504.0f), 65504.0f);
+    const float d_raw = fminf(fmaxf((vmax - vmin) * (1.0f / 15.0f), 0.0f), 65504.0f);
+    const half  d_h   = __float2half_rn(d_raw);
+    const half  m_h   = __float2half_rn(vmin);
+    const float d_eff = __half2float(d_h);
+    const float m_eff = __half2float(m_h);
+    const float id    = (d_eff > 0.0f) ? __fdiv_rn(1.0f, d_eff) : 0.0f;
 
-    y->dm.x = d;
-    y->dm.y = vmin;
+    y->dm = __halves2half2(d_h, m_h);
 
     for (int j = 0; j < QK4_1/2; ++j) {
-        const float x0 = (x[0       + j] - vmin)*id;
-        const float x1 = (x[QK4_1/2 + j] - vmin)*id;
+        const float x0 = fminf(fmaxf((x[0       + j] - m_eff)*id, 0.0f), 15.0f);
+        const float x1 = fminf(fmaxf((x[QK4_1/2 + j] - m_eff)*id, 0.0f), 15.0f);
 
-        const uint8_t xi0 = min(15, (int8_t)(x0 + 0.5f));
-        const uint8_t xi1 = min(15, (int8_t)(x1 + 0.5f));
+        const uint8_t xi0 = (uint8_t)min(15, max(0, (int)floorf(x0 + 0.5f)));
+        const uint8_t xi1 = (uint8_t)min(15, max(0, (int)floorf(x1 + 0.5f)));
 
         y->qs[j]  = xi0;
         y->qs[j] |= xi1 << 4;

@@ -27,6 +27,22 @@ struct volta_block_q4_1 {
 };
 static_assert(sizeof(volta_block_q4_1) == 20, "volta_block_q4_1 size mismatch");
 
+// Quantize contiguous FP32 [n_blocks * 32] -> GGML block_q4_1 [n_blocks]
+// Exact match to GGML cpy-utils.cuh::quantize_f32_q4_1_block & ink_rl kv4_global_triton.py!
+void volta_quantize_f32_to_q4_1(
+    const float * src,
+    volta_block_q4_1 * dst,
+    int64_t n_blocks,
+    cudaStream_t stream);
+
+// Dequantize contiguous block_q4_1 [n_blocks] -> FP16 [n_blocks * 32]
+// Used in STE backward to materialize only the active Baton leg's (K_leg_hat, V_leg_hat) in scratch.
+void volta_dequantize_q4_1_to_f16(
+    const volta_block_q4_1 * src,
+    half * dst,
+    int64_t n_blocks,
+    cudaStream_t stream);
+
 // Forward with F16 KV saving exact per-row LSE[H, T] (FP32) and O[T, H, 128] (FP32)
 void volta_fattn_f16_fwd_lse(
     const half * Q,           // [T, H, 128]

@@ -74,6 +74,7 @@ struct volta_baton_model_desc {
 
     uint64_t lora_version;
     const volta_baton_layer_desc * layers; // array of length n_layer
+    int global_kv_q4_1;                    // 1 -> Meta-native Split Q4_1 Global + F16 SWA KV (STE backward!)
 };
 
 struct volta_baton_mm_span {
