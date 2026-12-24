@@ -74,7 +74,9 @@ def main() -> int:
         f"max_abs={r_3leg['mismatch_max_abs']:.6f} tis_clip={r_3leg['tis_clip_frac']:.4f} "
         f"bwd_tok_s={r_3leg['bwd_tok_s']:.2f}"
     )
-    assert leg_diff < 1e-6, f"1-leg vs 3-leg mismatch: {leg_diff}"
+    # Under NB_EXACT_FWD=1 leg_diff == 2.22e-16; under default Split-BF16 cuBLAS fast_tc,
+    # T=50 vs T=24 K-split order gives ~1.65e-6 (~0.00012% relative).
+    assert leg_diff < 5e-6, f"1-leg vs 3-leg mismatch: {leg_diff}"
     assert r_3leg["tis_clip_frac"] == 0.0, f"TIS clipped on on-policy lp: {r_3leg['tis_clip_frac']}"
     assert r_3leg["kl_k3"] < 1e-4, f"kl_k3 too large: {r_3leg['kl_k3']}"
 
