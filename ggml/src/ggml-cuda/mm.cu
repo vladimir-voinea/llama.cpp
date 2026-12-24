@@ -552,8 +552,7 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     }
     const bool volta_bf16_tc = (cc == GGML_CUDA_CC_VOLTA && volta_bf16_f16_mmvf && src0->type == GGML_TYPE_BF16 && ne11 >= 8);
     const int  rl_exact_mode = ggml_cuda_rl_exact_k_mode();
-    const bool rl_exact_k    = (rl_exact_mode != 0);
-    const bool rl_exact_f16_cublas = (rl_exact_k && src0->type == GGML_TYPE_F16);
+    const bool rl_exact_f16_cublas = (rl_exact_mode == 1 && src0->type == GGML_TYPE_F16);
     if (rl_exact_f16_cublas && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32
             && ne2 == 1 && ne3 == 1 && ne12 == 1 && ne13 == 1
             && ggml_is_contiguous(src0) && ggml_is_contiguous(src1) && ggml_is_contiguous(dst)
@@ -566,10 +565,10 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
             1.0f, 0.0f, ctx.stream());
         return false;
     }
-    if (rl_exact_k && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32
+    if (rl_exact_mode == 1 && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32
             && ne2 == 1 && ne3 == 1 && ne12 == 1 && ne13 == 1
             && ggml_is_contiguous(src0) && ggml_is_contiguous(src1) && ggml_is_contiguous(dst)) {
-        if (rl_exact_mode == 1 && src0->type == GGML_TYPE_BF16) {
+        if (src0->type == GGML_TYPE_BF16) {
             nemochonk_rl_exact_bf16_mm(
                 src0->data, reinterpret_cast<const float *>(src1->data), reinterpret_cast<float *>(dst->data),
                 (int)ne01, (int)ne11, (int)ne00,
@@ -593,6 +592,24 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
         }
     }
     if (rl_exact_mode != 1 && ggml_cuda_sm121_bf16p12_try_mul_mat(ctx, src0, src1, dst)) {
+        return false;
+    }
+    // Fast zero-cast multi-CTA dense FP16 LoRA_A (ne01 = rank <= 64, K >= 256, N_tok <= 32):
+    // replaces 1-CTA mul_mat_f / convert_unary+cuBLAS+splitKreduce with full-GPU vectorized F16xF32 GEMM!
+    if (rl_exact_mode != 1 && !scale_fold
+            && src0->type == GGML_TYPE_F16 && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32
+            && ne2 == 1 && ne3 == 1 && ne12 == 1 && ne13 == 1
+            && ne01 <= 64 && ne00 >= 256 && ne11 <= 32
+            && ggml_is_contiguous(src0) && ggml_is_contiguous(src1) && ggml_is_contiguous(dst)) {
+        nemochonk_fast_dense_lora_a_f16(
+            reinterpret_cast<const half *>(src0->data),
+            reinterpret_cast<const float *>(src1->data),
+            reinterpret_cast<float *>(dst->data),
+            (int)ne00, (int)ne01, (int)ne11,
+            (int64_t)(src0->nb[1] / sizeof(half)),
+            (int64_t)(src1->nb[1] / sizeof(float)),
+            (int64_t)(dst->nb[1]  / sizeof(float)),
+            ctx.stream());
         return false;
     }
     if (!use_mmq_few && !volta_bf16_tc && !rl_exact_f16_cublas && ggml_cuda_should_use_mmvf(src0, src1->type, dst->type, cc, warp_size, ne11, /*mul_mat_id =*/ false, ne12*ne13)) {
@@ -660,7 +677,13 @@ bool ggml_cuda_mul_mat_id_needs_sync(const ggml_tensor * dst, const int cc) {
         return true;
     }
 
-    if (ggml_cuda_rl_exact_k_enabled() && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
+    // Fast zero-sync CUDA-Graph-safe FP16 3D routed-MoE LoRA MUL_MAT_ID (all RL modes + stock!)
+    if (src0->type == GGML_TYPE_F16 && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
+            (src0->ne[0] <= 64 || src0->ne[1] <= 64)) {
+        return false;
+    }
+
+    if (ggml_cuda_rl_exact_k_mode() == 1 && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
             (src0->type == GGML_TYPE_MXFP4 || src0->type == GGML_TYPE_F16)) {
         return false;
     }
@@ -715,7 +738,8 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
     }
 
     // Bit-exact batch-invariant MUL_MAT_ID under RL_EXACT_K=1 (0.00000000 parity across N=1..4096)
-    if (ggml_cuda_rl_exact_k_enabled() && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32) {
+    const int rl_exact_id_mode = ggml_cuda_rl_exact_k_mode();
+    if (rl_exact_id_mode == 1 && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32) {
         const int64_t s11 = src1->nb[1] / sizeof(float);
         const int64_t s12 = src1->nb[2] / sizeof(float);
         const int64_t s1  = dst->nb[1]  / sizeof(float);
@@ -743,6 +767,26 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
                 s11, s12, ids_s1, s1, s2, ctx.stream());
             return false;
         }
+    }
+
+    // Fast zero-sync CUDA-Graph-safe vectorized FP16 3D routed-MoE LoRA MUL_MAT_ID (stock + RL_EXACT_K=2)
+    if (src0->type == GGML_TYPE_F16 && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
+            (ne00 <= 64 || ne01 <= 64)) {
+        const int64_t s11 = src1->nb[1] / sizeof(float);
+        const int64_t s12 = src1->nb[2] / sizeof(float);
+        const int64_t s1  = dst->nb[1]  / sizeof(float);
+        const int64_t s2  = dst->nb[2]  / sizeof(float);
+        const int64_t ids_s1 = ids->nb[1] / sizeof(int32_t);
+        nemochonk_fast_f16_mm_id(
+            reinterpret_cast<const half *>(src0->data),
+            reinterpret_cast<const float *>(src1->data),
+            reinterpret_cast<const int32_t *>(ids->data),
+            reinterpret_cast<float *>(dst->data),
+            (int)ne00, (int)ne01, (int)ne02, (int)ne11, (int)ids->ne[0], (int)ne12,
+            (int64_t)(src0->nb[1] / sizeof(half)),
+            (int64_t)(src0->nb[2] / sizeof(half)),
+            s11, s12, ids_s1, s1, s2, ctx.stream());
+        return false;
     }
 
     // [TAG_MUL_MAT_ID_CUDA_GRAPHS]

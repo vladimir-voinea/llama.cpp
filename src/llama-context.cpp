@@ -1485,6 +1485,28 @@ bool llama_context::eval_rl_target_logprobs(
     output_reorder();
     const int32_t n_vocab = model.vocab.n_tokens();
 
+    // Fast host path: when logits are already materialized on host, logits[j, tok] - rl_lse[j]
+    // is bit-identical to the GPU gather kernel with zero kernel launches or stream syncs!
+    if (logits.data != nullptr) {
+        bool ok_host = true;
+        for (int32_t q = 0; q < n_queries; ++q) {
+            const int64_t j = output_resolve_row(batch_idxs[q]);
+            if (j < 0 || (size_t) j >= rl_lse.size()) {
+                ok_host = false;
+                break;
+            }
+            const int32_t tok = (int32_t) tgt_toks[q];
+            if (tok >= 0 && tok < n_vocab) {
+                lp_out[q] = logits.data[j * n_vocab + tok] - rl_lse[(size_t) j];
+            } else {
+                lp_out[q] = 0.0f;
+            }
+        }
+        if (ok_host) {
+            return true;
+        }
+    }
+
     std::vector<int32_t> dev_rows;
     std::vector<int32_t> dev_toks;
     std::vector<float>   dev_lses;

@@ -6187,6 +6187,40 @@ private:
                 slot.task->params.sampling.preserved_tokens.find(token) != slot.task->params.sampling.preserved_tokens.end();
         };
 
+        // Pre-sample non-speculative generating slots in parallel across CPU cores!
+        // Each slot owns an independent common_sampler and reads read-only logits after 1 sync.
+        struct nonspec_sample_job {
+            server_slot * slot;
+            int tok_idx;
+            llama_token id = LLAMA_TOKEN_NULL;
+        };
+        std::vector<nonspec_sample_job> nonspec_jobs;
+        for (auto & slot : slots) {
+            if (!is_inside_view(slot.i_batch)) continue;
+            const bool will_sample =
+                (slot.state == SLOT_STATE_GENERATING) ||
+                (slot.state == SLOT_STATE_DONE_PROMPT &&
+                 slot.task->type != SERVER_TASK_TYPE_EMBEDDING &&
+                 slot.task->type != SERVER_TASK_TYPE_RERANK &&
+                 slot.task->type != SERVER_TASK_TYPE_DECISION);
+            if (!will_sample) continue;
+            if (slot.can_speculate() && !slot.spec_draft.empty()) continue;
+            nonspec_jobs.push_back({ &slot, slot.i_batch - off, LLAMA_TOKEN_NULL });
+        }
+        std::unordered_map<int, llama_token> nonspec_presampled;
+        if (nonspec_jobs.size() > 1) {
+            scoped_timer timer(t_sampl, n_sampl);
+            llama_synchronize(ctx_tgt);
+            (void) llama_get_logits_ith(ctx_tgt, nonspec_jobs[0].tok_idx);
+            common_parallel_for((int) nonspec_jobs.size(), [&](int k) {
+                auto & jb = nonspec_jobs[k];
+                jb.id = common_sampler_sample(jb.slot->smpl.get(), jb.slot->ctx_tgt, jb.tok_idx);
+            });
+            for (const auto & jb : nonspec_jobs) {
+                nonspec_presampled[jb.slot->id] = jb.id;
+            }
+        }
+
         iterate(slots, [&](server_slot & slot) {
             // optionally send prompt processing progress
             if (slot.state == SLOT_STATE_PROCESSING_PROMPT || slot.state == SLOT_STATE_DONE_PROMPT) {
@@ -6243,7 +6277,10 @@ private:
             const int tok_idx = slot.i_batch - off;
 
             llama_token id;
-            {
+            auto it_pre = nonspec_presampled.find(slot.id);
+            if (it_pre != nonspec_presampled.end()) {
+                id = it_pre->second;
+            } else {
                 scoped_timer timer(t_sampl, n_sampl);
                 id = common_sampler_sample(slot.smpl.get(), slot.ctx_tgt, tok_idx);
             }
@@ -6302,12 +6339,57 @@ private:
             slot.print_timings_tg();
         });
 
+        // speculative decoding - pre-verify all active slots in parallel across CPU cores!
+        struct spec_verify_job {
+            server_slot * slot;
+            std::vector<int32_t> spec_i_batch;
+            common_sampler_ptr smpl_save;
+            std::vector<llama_token> accepted;
+            std::vector<float> spec_out_probs;
+        };
+        std::vector<spec_verify_job> spec_jobs;
+        std::unordered_map<int, size_t> spec_job_idx;
+        if (spec) {
+            for (auto & slot : slots) {
+                if (slot.state != SLOT_STATE_GENERATING || !slot.can_speculate() ||
+                        slot.spec_draft.empty() || slot.spec_i_batch.empty()) {
+                    continue;
+                }
+                spec_job_idx[slot.id] = spec_jobs.size();
+                spec_jobs.push_back({ &slot, std::move(slot.spec_i_batch), nullptr, {}, {} });
+            }
+            if (spec_jobs.size() > 1) {
+                llama_synchronize(ctx_tgt);
+                (void) llama_get_logits_ith(ctx_tgt, spec_jobs[0].spec_i_batch[0]);
+                const auto & synth_probs = common_speculative_get_synth_probs(spec.get());
+                common_parallel_for((int) spec_jobs.size(), [&](int k) {
+                    auto & jb = spec_jobs[k];
+                    auto & slot = *jb.slot;
+                    jb.smpl_save.reset(common_sampler_clone(slot.smpl.get()));
+                    const bool use_rejection = slot.use_spec_rejection() && !slot.spec_draft_q.empty();
+                    std::vector<float> * p_out_probs = slot.task->params.rl_logprobs ? &jb.spec_out_probs : nullptr;
+                    if (!synth_probs.empty()) {
+                        jb.accepted = server_sample_and_accept_synth(
+                                slot.smpl.get(), slot.ctx_tgt, jb.spec_i_batch, slot.spec_draft,
+                                synth_probs, slot.spec_synth_rng, slot.spec_is_replay);
+                    } else if (slot.spec_is_replay) {
+                        jb.accepted = server_accept_replay(slot.smpl.get(), slot.ctx_tgt, jb.spec_i_batch, slot.spec_draft);
+                    } else if (use_rejection) {
+                        jb.accepted = common_sampler_sample_and_accept_n_rejection(slot.smpl.get(), slot.ctx_tgt, jb.spec_i_batch, slot.spec_draft, slot.spec_draft_q, false, p_out_probs);
+                    } else {
+                        jb.accepted = common_sampler_sample_and_accept_n(slot.smpl.get(), slot.ctx_tgt, jb.spec_i_batch, slot.spec_draft, false, p_out_probs);
+                    }
+                });
+            }
+        }
+
         // speculative decoding - main model sample and accept
         iterate(slots, [&](server_slot & slot) {
-            if (slot.state != SLOT_STATE_GENERATING || !slot.can_speculate() ||
-                    slot.spec_draft.empty() || slot.spec_i_batch.empty()) {
+            auto it_sj = spec_job_idx.find(slot.id);
+            if (it_sj == spec_job_idx.end()) {
                 return;
             }
+            auto & sj = spec_jobs[it_sj->second];
 
             // save the original draft size
             const size_t n_draft = slot.spec_draft.size();
@@ -6315,33 +6397,40 @@ private:
             GGML_ASSERT(n_draft > 0);
 
             // batch indices of the draft tokens, used to get the token probabilities below
-            auto spec_i_batch = std::move(slot.spec_i_batch);
+            auto spec_i_batch = std::move(sj.spec_i_batch);
 
             // verify and try to accept the draft
             std::vector<float> spec_out_probs;
             {
-                common_sampler_ptr smpl_save(common_sampler_clone(slot.smpl.get()));
-
-                GGML_ASSERT(spec_i_batch.size() == n_draft + 1);
-                GGML_ASSERT(slot.spec_draft_q.empty() || (slot.spec_draft_q.size() == slot.spec_draft.size()));
-                const auto & synth_probs = common_speculative_get_synth_probs(spec.get());
-
-                // drafters that fill no distribution fall back here
-                const bool use_rejection = slot.use_spec_rejection() && !slot.spec_draft_q.empty();
-
+                common_sampler_ptr smpl_save;
                 std::vector<llama_token> accepted;
-                std::vector<float> * p_out_probs = slot.task->params.rl_logprobs ? &spec_out_probs : nullptr;
-                if (!synth_probs.empty()) {
-                    // synthetic acceptance replaces verification entirely, so it comes first
-                    accepted = server_sample_and_accept_synth(
-                            slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft,
-                            synth_probs, slot.spec_synth_rng, slot.spec_is_replay);
-                } else if (slot.spec_is_replay) {
-                    accepted = server_accept_replay(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft);
-                } else if (use_rejection) {
-                    accepted = common_sampler_sample_and_accept_n_rejection(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft, slot.spec_draft_q, false, p_out_probs);
+                if (!sj.accepted.empty()) {
+                    smpl_save      = std::move(sj.smpl_save);
+                    accepted       = std::move(sj.accepted);
+                    spec_out_probs = std::move(sj.spec_out_probs);
                 } else {
-                    accepted = common_sampler_sample_and_accept_n(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft, false, p_out_probs);
+                    smpl_save.reset(common_sampler_clone(slot.smpl.get()));
+
+                    GGML_ASSERT(spec_i_batch.size() == n_draft + 1);
+                    GGML_ASSERT(slot.spec_draft_q.empty() || (slot.spec_draft_q.size() == slot.spec_draft.size()));
+                    const auto & synth_probs = common_speculative_get_synth_probs(spec.get());
+
+                    // drafters that fill no distribution fall back here
+                    const bool use_rejection = slot.use_spec_rejection() && !slot.spec_draft_q.empty();
+
+                    std::vector<float> * p_out_probs = slot.task->params.rl_logprobs ? &spec_out_probs : nullptr;
+                    if (!synth_probs.empty()) {
+                        // synthetic acceptance replaces verification entirely, so it comes first
+                        accepted = server_sample_and_accept_synth(
+                                slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft,
+                                synth_probs, slot.spec_synth_rng, slot.spec_is_replay);
+                    } else if (slot.spec_is_replay) {
+                        accepted = server_accept_replay(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft);
+                    } else if (use_rejection) {
+                        accepted = common_sampler_sample_and_accept_n_rejection(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft, slot.spec_draft_q, false, p_out_probs);
+                    } else {
+                        accepted = common_sampler_sample_and_accept_n(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft, false, p_out_probs);
+                    }
                 }
 
                 GGML_ASSERT(accepted.size() >= 1);

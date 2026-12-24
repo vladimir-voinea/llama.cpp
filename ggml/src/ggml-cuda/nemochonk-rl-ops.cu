@@ -419,6 +419,390 @@ static __global__ void k_nemochonk_exact_f16_mm_id(
     }
 }
 
+// Fast zero-sync vectorized FP16 3D routed-MoE LoRA MUL_MAT_ID:
+//  (a) Small-K (K <= 64, e.g. lora_b [r_exp, M, E]): 1 thread per output row, shared-memory X load, zero idle threads!
+//      Optionally fuses SCALE(scale) + ADD(res) directly into the writeback.
+template <bool FUSED_ADD>
+static __global__ void __launch_bounds__(256) k_nemochonk_fast_f16_mm_id_smallk(
+        const half    * __restrict__ W,
+        const float   * __restrict__ X,
+        const int32_t * __restrict__ ids,
+        const float   * __restrict__ res,
+        float         * __restrict__ Y,
+        float scale,
+        int K, int M, int n_experts, int n_in_slots, int n_used, int n_tokens,
+        int64_t s01, int64_t s02,
+        int64_t s11, int64_t s12,
+        int64_t ids_s1,
+        int64_t res_s1, int64_t res_s2,
+        int64_t s1, int64_t s2) {
+    const int row   = blockIdx.x * 256 + threadIdx.x;
+    const int e_idx = blockIdx.y;
+    const int t     = blockIdx.z;
+    if (e_idx >= n_used || t >= n_tokens) return;
+
+    const int exp_id = ids[int64_t(t) * ids_s1 + e_idx];
+    if (exp_id < 0 || exp_id >= n_experts) {
+        if (row < M) {
+            const float base_v = FUSED_ADD ? __ldg(&res[int64_t(t) * res_s2 + int64_t(e_idx) * res_s1 + row]) : 0.0f;
+            Y[int64_t(t) * s2 + int64_t(e_idx) * s1 + row] = base_v;
+        }
+        return;
+    }
+
+    __shared__ float sx[64];
+    if (threadIdx.x < K) {
+        const int in_slot = (n_in_slots == 1) ? 0 : e_idx;
+        const float xv = __ldg(&X[int64_t(t) * s12 + int64_t(in_slot) * s11 + threadIdx.x]);
+        const float xr = __half2float(__float2half_rn(xv));
+        sx[threadIdx.x] = FUSED_ADD ? (scale * xr) : xr;
+    }
+    __syncthreads();
+
+    if (row >= M) return;
+
+    const half * w_row = W + int64_t(exp_id) * s02 + int64_t(row) * s01;
+    float acc = 0.0f;
+    if (K == 4 && ((((uintptr_t) w_row) & 7u) == 0)) {
+        const uint2 raw = __ldg(reinterpret_cast<const uint2 *>(w_row));
+        const half2 h01 = *reinterpret_cast<const half2 *>(&raw.x);
+        const half2 h23 = *reinterpret_cast<const half2 *>(&raw.y);
+        const float2 f01 = __half22float2(h01);
+        const float2 f23 = __half22float2(h23);
+        acc = fmaf(f01.x, sx[0], fmaf(f01.y, sx[1], fmaf(f23.x, sx[2], f23.y * sx[3])));
+    } else if (K == 8 && ((((uintptr_t) w_row) & 15u) == 0)) {
+        const uint4 raw = __ldg(reinterpret_cast<const uint4 *>(w_row));
+        const float2 f01 = __half22float2(*reinterpret_cast<const half2 *>(&raw.x));
+        const float2 f23 = __half22float2(*reinterpret_cast<const half2 *>(&raw.y));
+        const float2 f45 = __half22float2(*reinterpret_cast<const half2 *>(&raw.z));
+        const float2 f67 = __half22float2(*reinterpret_cast<const half2 *>(&raw.w));
+        acc = fmaf(f01.x, sx[0], acc); acc = fmaf(f01.y, sx[1], acc);
+        acc = fmaf(f23.x, sx[2], acc); acc = fmaf(f23.y, sx[3], acc);
+        acc = fmaf(f45.x, sx[4], acc); acc = fmaf(f45.y, sx[5], acc);
+        acc = fmaf(f67.x, sx[6], acc); acc = fmaf(f67.y, sx[7], acc);
+    } else {
+        for (int k = 0; k < K; ++k) {
+            acc = fmaf(__half2float(__ldg(&w_row[k])), sx[k], acc);
+        }
+    }
+    if constexpr (FUSED_ADD) {
+        acc += __ldg(&res[int64_t(t) * res_s2 + int64_t(e_idx) * res_s1 + row]);
+    }
+    Y[int64_t(t) * s2 + int64_t(e_idx) * s1 + row] = acc;
+}
+
+// Fast zero-cast multi-CTA dense FP16 LoRA_A: Y[M<=64, N<=32] = W_f16[K, M] @ X_f32[K, N]
+// Launches M * ceil(N / M_TILE) CTAs of 8 warps (256 threads) so all SMs stay saturated instead of grid=(1,1)!
+template <int M_TILE, bool VEC8>
+static __global__ void __launch_bounds__(256) k_nemochonk_fast_dense_lora_a_f16(
+        const half  * __restrict__ W,
+        const float * __restrict__ X,
+        float       * __restrict__ Y,
+        int K, int M, int N,
+        int64_t stride_w, int64_t stride_x, int64_t stride_y) {
+    const int m  = blockIdx.x;
+    const int n0 = blockIdx.y * M_TILE;
+    if (m >= M || n0 >= N) return;
+
+    const int lane  = threadIdx.x; // 0..31
+    const int warp  = threadIdx.y; // 0..7
+    const int tid   = (warp << 5) | lane;
+    const int n_cnt = min(M_TILE, N - n0);
+    const half * w_row = W + int64_t(m) * stride_w;
+
+    float acc[M_TILE];
+#pragma unroll
+    for (int j = 0; j < M_TILE; ++j) acc[j] = 0.0f;
+
+    if constexpr (VEC8) {
+        for (int k = tid << 3; k < K; k += 256 << 3) {
+            const uint4 raw = __ldg(reinterpret_cast<const uint4 *>(w_row + k));
+            const float2 w01 = __half22float2(*reinterpret_cast<const half2 *>(&raw.x));
+            const float2 w23 = __half22float2(*reinterpret_cast<const half2 *>(&raw.y));
+            const float2 w45 = __half22float2(*reinterpret_cast<const half2 *>(&raw.z));
+            const float2 w67 = __half22float2(*reinterpret_cast<const half2 *>(&raw.w));
+#pragma unroll
+            for (int j = 0; j < M_TILE; ++j) {
+                if (j >= n_cnt) break;
+                const float * xj = X + int64_t(n0 + j) * stride_x + k;
+                const float4 x0 = __ldg(reinterpret_cast<const float4 *>(xj));
+                const float4 x1 = __ldg(reinterpret_cast<const float4 *>(xj + 4));
+                acc[j] = fmaf(w01.x, x0.x, acc[j]);
+                acc[j] = fmaf(w01.y, x0.y, acc[j]);
+                acc[j] = fmaf(w23.x, x0.z, acc[j]);
+                acc[j] = fmaf(w23.y, x0.w, acc[j]);
+                acc[j] = fmaf(w45.x, x1.x, acc[j]);
+                acc[j] = fmaf(w45.y, x1.y, acc[j]);
+                acc[j] = fmaf(w67.x, x1.z, acc[j]);
+                acc[j] = fmaf(w67.y, x1.w, acc[j]);
+            }
+        }
+    } else {
+        for (int k = tid; k < K; k += 256) {
+            const float wv = __half2float(__ldg(&w_row[k]));
+#pragma unroll
+            for (int j = 0; j < M_TILE; ++j) {
+                if (j >= n_cnt) break;
+                acc[j] = fmaf(wv, __ldg(&X[int64_t(n0 + j) * stride_x + k]), acc[j]);
+            }
+        }
+    }
+
+    __shared__ float s_red[8][M_TILE];
+#pragma unroll
+    for (int j = 0; j < M_TILE; ++j) {
+        if (j >= n_cnt) break;
+        const float wsum = warp_sum_f32(acc[j]);
+        if (lane == 0) {
+            s_red[warp][j] = wsum;
+        }
+    }
+    __syncthreads();
+
+    if (warp == 0 && lane < n_cnt) {
+        float tot = 0.0f;
+#pragma unroll
+        for (int w = 0; w < 8; ++w) {
+            tot += s_red[w][lane];
+        }
+        Y[int64_t(n0 + lane) * stride_y + m] = tot;
+    }
+}
+
+// 2-row/CTA dense FP16 LoRA_A for N >= 9: halves X L2 traffic and aligns M=32, N=24 to exact 48 CTAs (1 CTA/SM)!
+template <int M_TILE, bool VEC8>
+static __global__ void __launch_bounds__(256) k_nemochonk_fast_dense_lora_a_f16_r2(
+        const half  * __restrict__ W,
+        const float * __restrict__ X,
+        float       * __restrict__ Y,
+        int K, int M, int N,
+        int64_t stride_w, int64_t stride_x, int64_t stride_y) {
+    const int m0 = blockIdx.x * 2;
+    const int n0 = blockIdx.y * M_TILE;
+    if (m0 >= M || n0 >= N) return;
+
+    const bool has_m1 = (m0 + 1) < M;
+    const int lane  = threadIdx.x; // 0..31
+    const int warp  = threadIdx.y; // 0..7
+    const int tid   = (warp << 5) | lane;
+    const int n_cnt = min(M_TILE, N - n0);
+    const half * w_row0 = W + int64_t(m0) * stride_w;
+    const half * w_row1 = has_m1 ? (W + int64_t(m0 + 1) * stride_w) : w_row0;
+
+    float acc0[M_TILE], acc1[M_TILE];
+#pragma unroll
+    for (int j = 0; j < M_TILE; ++j) { acc0[j] = 0.0f; acc1[j] = 0.0f; }
+
+    if constexpr (VEC8) {
+        for (int k = tid << 3; k < K; k += 256 << 3) {
+            const uint4 r0 = __ldg(reinterpret_cast<const uint4 *>(w_row0 + k));
+            const uint4 r1 = __ldg(reinterpret_cast<const uint4 *>(w_row1 + k));
+            const float2 a01 = __half22float2(*reinterpret_cast<const half2 *>(&r0.x));
+            const float2 a23 = __half22float2(*reinterpret_cast<const half2 *>(&r0.y));
+            const float2 a45 = __half22float2(*reinterpret_cast<const half2 *>(&r0.z));
+            const float2 a67 = __half22float2(*reinterpret_cast<const half2 *>(&r0.w));
+            const float2 b01 = __half22float2(*reinterpret_cast<const half2 *>(&r1.x));
+            const float2 b23 = __half22float2(*reinterpret_cast<const half2 *>(&r1.y));
+            const float2 b45 = __half22float2(*reinterpret_cast<const half2 *>(&r1.z));
+            const float2 b67 = __half22float2(*reinterpret_cast<const half2 *>(&r1.w));
+#pragma unroll
+            for (int j = 0; j < M_TILE; ++j) {
+                if (j >= n_cnt) break;
+                const float * xj = X + int64_t(n0 + j) * stride_x + k;
+                const float4 x0 = __ldg(reinterpret_cast<const float4 *>(xj));
+                const float4 x1 = __ldg(reinterpret_cast<const float4 *>(xj + 4));
+                acc0[j] = fmaf(a01.x, x0.x, acc0[j]); acc1[j] = fmaf(b01.x, x0.x, acc1[j]);
+                acc0[j] = fmaf(a01.y, x0.y, acc0[j]); acc1[j] = fmaf(b01.y, x0.y, acc1[j]);
+                acc0[j] = fmaf(a23.x, x0.z, acc0[j]); acc1[j] = fmaf(b23.x, x0.z, acc1[j]);
+                acc0[j] = fmaf(a23.y, x0.w, acc0[j]); acc1[j] = fmaf(b23.y, x0.w, acc1[j]);
+                acc0[j] = fmaf(a45.x, x1.x, acc0[j]); acc1[j] = fmaf(b45.x, x1.x, acc1[j]);
+                acc0[j] = fmaf(a45.y, x1.y, acc0[j]); acc1[j] = fmaf(b45.y, x1.y, acc1[j]);
+                acc0[j] = fmaf(a67.x, x1.z, acc0[j]); acc1[j] = fmaf(b67.x, x1.z, acc1[j]);
+                acc0[j] = fmaf(a67.y, x1.w, acc0[j]); acc1[j] = fmaf(b67.y, x1.w, acc1[j]);
+            }
+        }
+    } else {
+        for (int k = tid; k < K; k += 256) {
+            const float w0 = __half2float(__ldg(&w_row0[k]));
+            const float w1 = __half2float(__ldg(&w_row1[k]));
+#pragma unroll
+            for (int j = 0; j < M_TILE; ++j) {
+                if (j >= n_cnt) break;
+                const float xv = __ldg(&X[int64_t(n0 + j) * stride_x + k]);
+                acc0[j] = fmaf(w0, xv, acc0[j]);
+                acc1[j] = fmaf(w1, xv, acc1[j]);
+            }
+        }
+    }
+
+    __shared__ float s_red[2][8][M_TILE];
+#pragma unroll
+    for (int j = 0; j < M_TILE; ++j) {
+        if (j >= n_cnt) break;
+        const float wsum0 = warp_sum_f32(acc0[j]);
+        const float wsum1 = warp_sum_f32(acc1[j]);
+        if (lane == 0) {
+            s_red[0][warp][j] = wsum0;
+            s_red[1][warp][j] = wsum1;
+        }
+    }
+    __syncthreads();
+
+    if (warp == 0 && lane < n_cnt) {
+        float t0 = 0.0f, t1 = 0.0f;
+#pragma unroll
+        for (int w = 0; w < 8; ++w) {
+            t0 += s_red[0][w][lane];
+            t1 += s_red[1][w][lane];
+        }
+        Y[int64_t(n0 + lane) * stride_y + m0] = t0;
+        if (has_m1) {
+            Y[int64_t(n0 + lane) * stride_y + m0 + 1] = t1;
+        }
+    }
+}
+
+// Fused dense FP16 LoRA_B + SCALE + ADD for K == 32 (8 lanes/row, 4 rows/warp, 16 rows/CTA -> 256B coalesced W reads!)
+template <int M_MAX>
+static __global__ void __launch_bounds__(128) k_nemochonk_fast_dense_lora_b32_scale_add(
+        const half  * __restrict__ W,
+        const float * __restrict__ A,
+        const float * __restrict__ res,
+        float       * __restrict__ dst,
+        float scale,
+        int M, int N,
+        int64_t stride_w, int64_t stride_a, int64_t stride_res, int64_t stride_dst) {
+    const int lane = threadIdx.x; // 0..31
+    const int warp = threadIdx.y; // 0..3
+    const int tid  = (warp << 5) | lane;
+
+    __shared__ float sA[M_MAX][32];
+    const int total_a = N * 32;
+    for (int idx = tid; idx < total_a; idx += 128) {
+        const int j = idx >> 5;
+        const int k = idx & 31;
+        sA[j][k] = scale * __ldg(&A[int64_t(j) * stride_a + k]);
+    }
+    __syncthreads();
+
+    const int sub = lane & 7;
+    const int row = blockIdx.x * 16 + warp * 4 + (lane >> 3);
+    if (row >= M) return;
+
+    const int k0 = sub << 2;
+    const uint2 raw = __ldg(reinterpret_cast<const uint2 *>(W + int64_t(row) * stride_w + k0));
+    const float2 w01 = __half22float2(*reinterpret_cast<const half2 *>(&raw.x));
+    const float2 w23 = __half22float2(*reinterpret_cast<const half2 *>(&raw.y));
+
+    for (int j = 0; j < N; ++j) {
+        float sum = fmaf(w01.x, sA[j][k0 + 0],
+                    fmaf(w01.y, sA[j][k0 + 1],
+                    fmaf(w23.x, sA[j][k0 + 2],
+                         w23.y * sA[j][k0 + 3])));
+        sum += __shfl_xor_sync(0xFFFFFFFFu, sum, 4);
+        sum += __shfl_xor_sync(0xFFFFFFFFu, sum, 2);
+        sum += __shfl_xor_sync(0xFFFFFFFFu, sum, 1);
+        if (sub == 0) {
+            const float rv = __ldg(&res[int64_t(j) * stride_res + row]);
+            dst[int64_t(j) * stride_dst + row] = rv + sum;
+        }
+    }
+}
+
+// Generic fused dense FP16 LoRA_B + SCALE + ADD for any K <= 64
+template <int M_MAX>
+static __global__ void __launch_bounds__(128) k_nemochonk_fast_dense_lora_b_generic_scale_add(
+        const half  * __restrict__ W,
+        const float * __restrict__ A,
+        const float * __restrict__ res,
+        float       * __restrict__ dst,
+        float scale,
+        int K, int M, int N,
+        int64_t stride_w, int64_t stride_a, int64_t stride_res, int64_t stride_dst) {
+    const int tid = threadIdx.x;
+    __shared__ float sA[M_MAX][64];
+    const int total_a = N * K;
+    for (int idx = tid; idx < total_a; idx += 128) {
+        const int j = idx / K;
+        const int k = idx - j * K;
+        sA[j][k] = scale * __ldg(&A[int64_t(j) * stride_a + k]);
+    }
+    __syncthreads();
+
+    const int row = blockIdx.x * 128 + tid;
+    if (row >= M) return;
+
+    const half * w_row = W + int64_t(row) * stride_w;
+    float wreg[64];
+    for (int k = 0; k < K; ++k) {
+        wreg[k] = __half2float(__ldg(&w_row[k]));
+    }
+    for (int j = 0; j < N; ++j) {
+        float acc = 0.0f;
+        for (int k = 0; k < K; ++k) {
+            acc = fmaf(wreg[k], sA[j][k], acc);
+        }
+        dst[int64_t(j) * stride_dst + row] = __ldg(&res[int64_t(j) * stride_res + row]) + acc;
+    }
+}
+
+//  (b) Vectorized 8-half/lane K-reduction (e.g. lora_a [K=768/4096, r_exp=4, E]):
+template <int NWARPS>
+static __global__ void __launch_bounds__(32 * NWARPS) k_nemochonk_fast_f16_mm_id_vec8(
+        const half    * __restrict__ W,
+        const float   * __restrict__ X,
+        const int32_t * __restrict__ ids,
+        float         * __restrict__ Y,
+        int K, int M, int n_experts, int n_in_slots, int n_used, int n_tokens,
+        int64_t s01, int64_t s02,
+        int64_t s11, int64_t s12,
+        int64_t ids_s1,
+        int64_t s1, int64_t s2) {
+    const int row   = blockIdx.x * NWARPS + threadIdx.y;
+    const int e_idx = blockIdx.y;
+    const int t     = blockIdx.z;
+    if (row >= M || e_idx >= n_used || t >= n_tokens) return;
+
+    const int lane = threadIdx.x;
+    const int exp_id = ids[int64_t(t) * ids_s1 + e_idx];
+    if (exp_id < 0 || exp_id >= n_experts) {
+        if (lane == 0) {
+            Y[int64_t(t) * s2 + int64_t(e_idx) * s1 + row] = 0.0f;
+        }
+        return;
+    }
+
+    const int in_slot = (n_in_slots == 1) ? 0 : e_idx;
+    const float * x_row = X + int64_t(t) * s12 + int64_t(in_slot) * s11;
+    const half  * w_row = W + int64_t(exp_id) * s02 + int64_t(row) * s01;
+
+    float acc = 0.0f;
+    const int nkb = K >> 8;
+    for (int c = 0; c < nkb; ++c) {
+        const int k_off = (c << 8) + (lane << 3);
+        const uint4 raw = __ldg(reinterpret_cast<const uint4 *>(w_row + k_off));
+        const float4 x0 = __ldg(reinterpret_cast<const float4 *>(x_row + k_off));
+        const float4 x1 = __ldg(reinterpret_cast<const float4 *>(x_row + k_off + 4));
+        const float2 w01 = __half22float2(*reinterpret_cast<const half2 *>(&raw.x));
+        const float2 w23 = __half22float2(*reinterpret_cast<const half2 *>(&raw.y));
+        const float2 w45 = __half22float2(*reinterpret_cast<const half2 *>(&raw.z));
+        const float2 w67 = __half22float2(*reinterpret_cast<const half2 *>(&raw.w));
+        acc = fmaf(w01.x, __half2float(__float2half_rn(x0.x)), acc);
+        acc = fmaf(w01.y, __half2float(__float2half_rn(x0.y)), acc);
+        acc = fmaf(w23.x, __half2float(__float2half_rn(x0.z)), acc);
+        acc = fmaf(w23.y, __half2float(__float2half_rn(x0.w)), acc);
+        acc = fmaf(w45.x, __half2float(__float2half_rn(x1.x)), acc);
+        acc = fmaf(w45.y, __half2float(__float2half_rn(x1.y)), acc);
+        acc = fmaf(w67.x, __half2float(__float2half_rn(x1.z)), acc);
+        acc = fmaf(w67.y, __half2float(__float2half_rn(x1.w)), acc);
+    }
+
+    const float sum = warp_sum_f32(acc);
+    if (lane == 0) {
+        Y[int64_t(t) * s2 + int64_t(e_idx) * s1 + row] = sum;
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 5. Phase 3 M2 Backward Kernels: BF16 dX = dY @ W and MXFP4 dX = dY @ W_mxfp4
 // ---------------------------------------------------------------------------
@@ -718,6 +1102,143 @@ void nemochonk_rl_exact_f16_mm_id(
         W_f16, X_f32, ids, Y_f32,
         K, M, n_experts, n_in_slots, n_used, n_tokens,
         s01, s02, s11, s12, ids_s1, s1, s2);
+}
+
+void nemochonk_fast_f16_mm_id(
+        const half * W_f16,
+        const float * X_f32,
+        const int32_t * ids,
+        float * Y_f32,
+        int K, int M, int n_experts, int n_in_slots, int n_used, int n_tokens,
+        int64_t s01, int64_t s02,
+        int64_t s11, int64_t s12,
+        int64_t ids_s1,
+        int64_t s1, int64_t s2,
+        cudaStream_t stream) {
+    if (M <= 0 || n_used <= 0 || n_tokens <= 0 || K <= 0) return;
+    if (K <= 64) {
+        const dim3 block(256, 1, 1);
+        const dim3 grid((unsigned int)((M + 255) / 256), (unsigned int)n_used, (unsigned int)n_tokens);
+        k_nemochonk_fast_f16_mm_id_smallk<false><<<grid, block, 0, stream>>>(
+            W_f16, X_f32, ids, nullptr, Y_f32, 1.0f,
+            K, M, n_experts, n_in_slots, n_used, n_tokens,
+            s01, s02, s11, s12, ids_s1, 0, 0, s1, s2);
+        return;
+    }
+    const bool vec8_ok = ((K & 255) == 0)
+        && ((s01 & 7) == 0) && ((s02 & 7) == 0)
+        && ((s11 & 3) == 0) && ((s12 & 3) == 0)
+        && ((((uintptr_t) W_f16) & 15u) == 0)
+        && ((((uintptr_t) X_f32) & 15u) == 0);
+    constexpr int NWARPS = 4;
+    const dim3 block(32, NWARPS, 1);
+    const dim3 grid((unsigned int)((M + NWARPS - 1) / NWARPS), (unsigned int)n_used, (unsigned int)n_tokens);
+    if (vec8_ok) {
+        k_nemochonk_fast_f16_mm_id_vec8<NWARPS><<<grid, block, 0, stream>>>(
+            W_f16, X_f32, ids, Y_f32,
+            K, M, n_experts, n_in_slots, n_used, n_tokens,
+            s01, s02, s11, s12, ids_s1, s1, s2);
+    } else {
+        k_nemochonk_exact_f16_mm_id<NWARPS><<<grid, block, 0, stream>>>(
+            W_f16, X_f32, ids, Y_f32,
+            K, M, n_experts, n_in_slots, n_used, n_tokens,
+            s01, s02, s11, s12, ids_s1, s1, s2);
+    }
+}
+
+void nemochonk_fast_f16_mm_id_scale_add(
+        const half * W_f16,
+        const float * X_f32,
+        const int32_t * ids,
+        const float * res_f32,
+        float * Y_f32,
+        float scale,
+        int K, int M, int n_experts, int n_in_slots, int n_used, int n_tokens,
+        int64_t s01, int64_t s02,
+        int64_t s11, int64_t s12,
+        int64_t ids_s1,
+        int64_t res_s1, int64_t res_s2,
+        int64_t s1, int64_t s2,
+        cudaStream_t stream) {
+    if (M <= 0 || n_used <= 0 || n_tokens <= 0 || K <= 0) return;
+    const dim3 block(256, 1, 1);
+    const dim3 grid((unsigned int)((M + 255) / 256), (unsigned int)n_used, (unsigned int)n_tokens);
+    k_nemochonk_fast_f16_mm_id_smallk<true><<<grid, block, 0, stream>>>(
+        W_f16, X_f32, ids, res_f32, Y_f32, scale,
+        K, M, n_experts, n_in_slots, n_used, n_tokens,
+        s01, s02, s11, s12, ids_s1, res_s1, res_s2, s1, s2);
+}
+
+void nemochonk_fast_dense_lora_a_f16(
+        const half * W_f16,
+        const float * X_f32,
+        float * Y_f32,
+        int K, int M, int N,
+        int64_t stride_w, int64_t stride_x, int64_t stride_y,
+        cudaStream_t stream) {
+    if (M <= 0 || N <= 0 || K <= 0) return;
+    const bool vec8_ok = ((K & 7) == 0)
+        && ((stride_w & 7) == 0)
+        && ((stride_x & 3) == 0)
+        && ((((uintptr_t) W_f16) & 15u) == 0)
+        && ((((uintptr_t) X_f32) & 15u) == 0);
+    const dim3 block(32, 8, 1);
+    if (N == 1) {
+        const dim3 grid((unsigned int) M, 1, 1);
+        if (vec8_ok) k_nemochonk_fast_dense_lora_a_f16<1, true><<<grid, block, 0, stream>>>(W_f16, X_f32, Y_f32, K, M, N, stride_w, stride_x, stride_y);
+        else         k_nemochonk_fast_dense_lora_a_f16<1, false><<<grid, block, 0, stream>>>(W_f16, X_f32, Y_f32, K, M, N, stride_w, stride_x, stride_y);
+    } else if (N <= 4) {
+        const dim3 grid((unsigned int) M, 1, 1);
+        if (vec8_ok) k_nemochonk_fast_dense_lora_a_f16<4, true><<<grid, block, 0, stream>>>(W_f16, X_f32, Y_f32, K, M, N, stride_w, stride_x, stride_y);
+        else         k_nemochonk_fast_dense_lora_a_f16<4, false><<<grid, block, 0, stream>>>(W_f16, X_f32, Y_f32, K, M, N, stride_w, stride_x, stride_y);
+    } else if (N <= 8) {
+        const dim3 grid((unsigned int) M, 1, 1);
+        if (vec8_ok) k_nemochonk_fast_dense_lora_a_f16<8, true><<<grid, block, 0, stream>>>(W_f16, X_f32, Y_f32, K, M, N, stride_w, stride_x, stride_y);
+        else         k_nemochonk_fast_dense_lora_a_f16<8, false><<<grid, block, 0, stream>>>(W_f16, X_f32, Y_f32, K, M, N, stride_w, stride_x, stride_y);
+    } else {
+        const dim3 grid((unsigned int)((M + 1) / 2), (unsigned int)((N + 7) / 8), 1);
+        if (vec8_ok) k_nemochonk_fast_dense_lora_a_f16_r2<8, true><<<grid, block, 0, stream>>>(W_f16, X_f32, Y_f32, K, M, N, stride_w, stride_x, stride_y);
+        else         k_nemochonk_fast_dense_lora_a_f16_r2<8, false><<<grid, block, 0, stream>>>(W_f16, X_f32, Y_f32, K, M, N, stride_w, stride_x, stride_y);
+    }
+}
+
+void nemochonk_fast_dense_lora_b_scale_add(
+        const half * W_f16,
+        const float * A_f32,
+        const float * res_f32,
+        float * dst_f32,
+        float scale,
+        int K, int M, int N,
+        int64_t stride_w, int64_t stride_a, int64_t stride_res, int64_t stride_dst,
+        cudaStream_t stream) {
+    if (M <= 0 || N <= 0 || K <= 0) return;
+    if (K == 32 && ((stride_w & 3) == 0) && ((((uintptr_t) W_f16) & 7u) == 0)) {
+        const dim3 block(32, 4, 1);
+        const dim3 grid((unsigned int)((M + 15) / 16), 1, 1);
+        if (N <= 8) {
+            k_nemochonk_fast_dense_lora_b32_scale_add<8><<<grid, block, 0, stream>>>(
+                W_f16, A_f32, res_f32, dst_f32, scale, M, N, stride_w, stride_a, stride_res, stride_dst);
+        } else if (N <= 24) {
+            k_nemochonk_fast_dense_lora_b32_scale_add<24><<<grid, block, 0, stream>>>(
+                W_f16, A_f32, res_f32, dst_f32, scale, M, N, stride_w, stride_a, stride_res, stride_dst);
+        } else {
+            k_nemochonk_fast_dense_lora_b32_scale_add<32><<<grid, block, 0, stream>>>(
+                W_f16, A_f32, res_f32, dst_f32, scale, M, N, stride_w, stride_a, stride_res, stride_dst);
+        }
+        return;
+    }
+    const dim3 block(128, 1, 1);
+    const dim3 grid((unsigned int)((M + 127) / 128), 1, 1);
+    if (N <= 8) {
+        k_nemochonk_fast_dense_lora_b_generic_scale_add<8><<<grid, block, 0, stream>>>(
+            W_f16, A_f32, res_f32, dst_f32, scale, K, M, N, stride_w, stride_a, stride_res, stride_dst);
+    } else if (N <= 24) {
+        k_nemochonk_fast_dense_lora_b_generic_scale_add<24><<<grid, block, 0, stream>>>(
+            W_f16, A_f32, res_f32, dst_f32, scale, K, M, N, stride_w, stride_a, stride_res, stride_dst);
+    } else {
+        k_nemochonk_fast_dense_lora_b_generic_scale_add<32><<<grid, block, 0, stream>>>(
+            W_f16, A_f32, res_f32, dst_f32, scale, K, M, N, stride_w, stride_a, stride_res, stride_dst);
+    }
 }
 
 void nemochonk_bwd_bf16_dx(

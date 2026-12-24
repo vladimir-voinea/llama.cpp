@@ -4,8 +4,15 @@
 
 #include "common.h"
 
+#include <functional>
 #include <string>
 #include <vector>
+
+// Skip per-call llama_synchronize() on worker threads when caller already synchronized ctx.
+void common_sampler_set_skip_sync(bool skip);
+
+// Run fn(0..n-1) in parallel across a persistent lightweight worker pool (no-op serial for n <= 1).
+void common_parallel_for(int n, const std::function<void(int)> & fn);
 
 // common_sampler extends llama_sampler with additional functionality:
 //

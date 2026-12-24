@@ -8,13 +8,130 @@
 #include "ggml.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <climits>
 #include <cmath>
+#include <condition_variable>
 #include <cstring>
+#include <mutex>
 #include <random>
+#include <thread>
 #include <unordered_map>
 #include <vector>
+
+namespace {
+
+thread_local bool g_common_sampler_skip_sync = false;
+
+struct common_sample_pool {
+    static constexpr int MAX_WORKERS = 8;
+    std::mutex mu;
+    std::condition_variable cv_work;
+    std::condition_variable cv_done;
+    std::vector<std::thread> workers;
+    const std::function<void(int)> * cur_fn = nullptr;
+    int cur_n = 0;
+    std::atomic<int> next_idx{0};
+    int active_workers = 0;
+    uint64_t gen = 0;
+    bool stop = false;
+    bool inited = false;
+
+    void ensure_init() {
+        if (inited) return;
+        inited = true;
+        const int hw = std::max(1, (int) std::thread::hardware_concurrency());
+        const int nw = std::min(MAX_WORKERS - 1, std::max(1, hw - 1));
+        workers.reserve(nw);
+        for (int w = 0; w < nw; ++w) {
+            workers.emplace_back([this]() {
+                uint64_t my_gen = 0;
+                for (;;) {
+                    const std::function<void(int)> * fn = nullptr;
+                    int n = 0;
+                    {
+                        std::unique_lock<std::mutex> lk(mu);
+                        cv_work.wait(lk, [&]() { return stop || gen != my_gen; });
+                        if (stop) return;
+                        my_gen = gen;
+                        fn = cur_fn;
+                        n  = cur_n;
+                    }
+                    g_common_sampler_skip_sync = true;
+                    for (;;) {
+                        int idx = next_idx.fetch_add(1, std::memory_order_relaxed);
+                        if (idx >= n) break;
+                        (*fn)(idx);
+                    }
+                    g_common_sampler_skip_sync = false;
+                    {
+                        std::lock_guard<std::mutex> lk(mu);
+                        if (--active_workers == 0) {
+                            cv_done.notify_one();
+                        }
+                    }
+                }
+            });
+        }
+    }
+
+    ~common_sample_pool() {
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            stop = true;
+        }
+        cv_work.notify_all();
+        for (auto & t : workers) {
+            if (t.joinable()) t.join();
+        }
+    }
+
+    void run(int n, const std::function<void(int)> & fn) {
+        if (n <= 1) {
+            for (int i = 0; i < n; ++i) fn(i);
+            return;
+        }
+        std::unique_lock<std::mutex> lk(mu);
+        ensure_init();
+        cur_fn = &fn;
+        cur_n  = n;
+        next_idx.store(0, std::memory_order_relaxed);
+        active_workers = (int) workers.size();
+        ++gen;
+        lk.unlock();
+        cv_work.notify_all();
+
+        // Main thread participates too!
+        const bool prev_skip = g_common_sampler_skip_sync;
+        g_common_sampler_skip_sync = true;
+        for (;;) {
+            int idx = next_idx.fetch_add(1, std::memory_order_relaxed);
+            if (idx >= n) break;
+            fn(idx);
+        }
+        g_common_sampler_skip_sync = prev_skip;
+
+        lk.lock();
+        cv_done.wait(lk, [&]() { return active_workers == 0; });
+        cur_fn = nullptr;
+    }
+};
+
+static common_sample_pool & get_sample_pool() {
+    static common_sample_pool pool;
+    return pool;
+}
+
+} // namespace
+
+void common_sampler_set_skip_sync(bool skip) {
+    g_common_sampler_skip_sync = skip;
+}
+
+void common_parallel_for(int n, const std::function<void(int)> & fn) {
+    get_sample_pool().run(n, fn);
+}
 
 // the ring buffer works similarly to std::deque, but with a fixed capacity
 // TODO: deduplicate with llama-impl.h
@@ -612,7 +729,9 @@ struct llama_sampler * common_sampler_get(const struct common_sampler * gsmpl) {
 }
 
 llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_context * ctx, int idx, bool grammar_first) {
-    llama_synchronize(ctx);
+    if (!g_common_sampler_skip_sync) {
+        llama_synchronize(ctx);
+    }
 
     // start measuring sampling time after the llama_context synchronization in order to not measure any ongoing async operations
     const auto tm = gsmpl->tm();
@@ -623,6 +742,31 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
     auto & rbudget = gsmpl->rbudget;
     auto & chain = gsmpl->chain;
     auto & cur_p = gsmpl->cur_p; // initialized by set_logits
+
+    // Pure greedy fast-path (zero 3.14MB llama_token_data copy/sort on 262K vocab!):
+    if (gsmpl->params.temp <= 0.0f && !grmr && !rbudget && gsmpl->params.n_probs == 0 &&
+            gsmpl->params.penalty_repeat == 1.0f && gsmpl->params.penalty_freq == 0.0f &&
+            gsmpl->params.penalty_present == 0.0f && gsmpl->params.logit_bias.empty() &&
+            !llama_get_sampled_probs_ith(ctx, idx) && !llama_get_sampled_logits_ith(ctx, idx) &&
+            llama_get_sampled_token_ith(ctx, idx) == LLAMA_TOKEN_NULL) {
+        const float * logits = llama_get_logits_ith(ctx, idx);
+        const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx)));
+        if (logits && n_vocab > 0) {
+            int best_id = 0;
+            float best_val = logits[0];
+            for (int i = 1; i < n_vocab; ++i) {
+                const float v = logits[i];
+                if (v > best_val) {
+                    best_val = v;
+                    best_id = i;
+                }
+            }
+            gsmpl->cur.resize(1);
+            gsmpl->cur[0] = llama_token_data{ best_id, best_val, 1.0f };
+            cur_p = { gsmpl->cur.data(), 1, 0, true };
+            return best_id;
+        }
+    }
 
     gsmpl->set_logits(ctx, idx);
 

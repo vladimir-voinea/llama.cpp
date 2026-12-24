@@ -429,6 +429,11 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp, 
             ggml_reshape_4d(ctx0, value, d, h, t*r, s),
             ggml_reshape_4d(ctx0, g,     1, h, t*r, s),
             ggml_reshape_4d(ctx0, beta,  1, h, t*r, s), state, il);
+    // value is zero-padded from v=64 to d=128 and state starts at zero, so columns [v, d) stay
+    // identically zero and are immediately sliced away below; hint active_v_cols in op_params[3].
+    if (v < d && out->src[0] != nullptr && out->src[0]->op == GGML_OP_GATED_DELTA_NET) {
+        out->src[0]->op_params[3] = (int32_t) v;
+    }
     out = ggml_view_3d(ctx0, out, v, h, n_tokens, out->nb[1], r*out->nb[2], (r - 1)*out->nb[2]);
     out = ggml_cont_2d(ctx0, out, v*h, n_tokens);
     out = ggml_mul(ctx0, out, ggml_silu(ctx0, build_lora_mm(l.wg, x)));

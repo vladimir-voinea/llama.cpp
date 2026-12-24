@@ -128,7 +128,7 @@ static bool ggml_cuda_should_fuse_mul_mat(const ggml_tensor * ffn_up,
 }
 
 static bool ggml_cuda_should_fuse_mul_mat_vec_f(const ggml_tensor * tensor, const ggml_tensor * gate = nullptr) {
-    if (ggml_cuda_rl_exact_k_enabled()) {
+    if (ggml_cuda_rl_exact_k_mode() == 1) {
         return false;
     }
     ggml_tensor *       src0 = tensor->src[0];
@@ -169,7 +169,7 @@ static bool ggml_cuda_should_fuse_mul_mat_vec_f(const ggml_tensor * tensor, cons
 }
 
 bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor) {
-    if (ggml_cuda_rl_exact_k_enabled()) {
+    if (ggml_cuda_rl_exact_k_mode() == 1) {
         return false;
     }
     ggml_tensor *       src0 = tensor->src[0];
@@ -1576,7 +1576,7 @@ static int ggml_cuda_try_fuse_ssm_conv_hist(ggml_backend_cuda_context * cuda_ctx
 // CONCAT(state, x^T) -> the store (VIEW, VIEW, CPY) -> SSM_CONV -> SILU
 // if x is not F32, a cast of the state to the type of x comes first
 static int ggml_cuda_try_fuse_ssm_conv_state(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
-    if (ggml_cuda_rl_exact_k_enabled()) {
+    if (ggml_cuda_rl_exact_k_mode() == 1) {
         return 0;
     }
     static constexpr ggml_op ops[] = {
@@ -3076,6 +3076,86 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         return 0;
     }
 
+    // Fused LoRA_B + SCALE + ADD:
+    //   MUL_MAT(W_f16 [K<=64, M], A_f32 [K, N<=32]) -> SCALE(s) -> ADD(res, sc)
+    //   MUL_MAT_ID(W_f16 [K<=64, M, E], A_f32, ids) -> SCALE(s) -> ADD(res, sc)
+    // Eliminates convert_unary + cuBLAS/mmvf + splitKreduce + scale_f32 + k_bin_bcast in one zero-cast kernel!
+    if (ggml_cuda_rl_exact_k_mode() != 1 && (node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_MUL_MAT_ID)) {
+        const ggml_op mm_op = node->op;
+        if (ggml_can_fuse(cgraph, i, { mm_op, GGML_OP_SCALE, GGML_OP_ADD })) {
+            ggml_tensor * mm = cgraph->nodes[i];
+            ggml_tensor * sc = cgraph->nodes[i + 1];
+            ggml_tensor * ad = cgraph->nodes[i + 2];
+            float sc_scale = 0.0f, sc_bias = 0.0f;
+            memcpy(&sc_scale, (const float *) sc->op_params + 0, sizeof(float));
+            memcpy(&sc_bias,  (const float *) sc->op_params + 1, sizeof(float));
+
+            ggml_tensor * res_t = nullptr;
+            if (sc->src[0] == mm && sc_bias == 0.0f) {
+                if (ad->src[0] == sc)      res_t = ad->src[1];
+                else if (ad->src[1] == sc) res_t = ad->src[0];
+            }
+
+            if (res_t != nullptr && res_t != mm && res_t != sc
+                    && mm->src[0]->type == GGML_TYPE_F16 && mm->src[1]->type == GGML_TYPE_F32
+                    && mm->type == GGML_TYPE_F32 && sc->type == GGML_TYPE_F32
+                    && res_t->type == GGML_TYPE_F32 && ad->type == GGML_TYPE_F32
+                    && ggml_get_src_scale(mm, 0) == nullptr
+                    && mm->src[0]->ne[0] <= 64
+                    && ggml_are_same_shape(res_t, ad)
+                    && ggml_is_contiguous(mm->src[0]) && ggml_is_contiguous(mm->src[1])
+                    && ggml_is_contiguous(res_t) && ggml_is_contiguous(ad)
+                    && !ggml_cuda_tensors_overlap(ad, mm->src[0])
+                    && !ggml_cuda_tensors_overlap(ad, mm->src[1])) {
+                if (mm_op == GGML_OP_MUL_MAT
+                        && mm->src[0]->ne[2] == 1 && mm->src[0]->ne[3] == 1
+                        && mm->src[1]->ne[2] == 1 && mm->src[1]->ne[3] == 1
+                        && mm->src[1]->ne[1] <= 32) {
+                    nemochonk_fast_dense_lora_b_scale_add(
+                        reinterpret_cast<const half *>(mm->src[0]->data),
+                        reinterpret_cast<const float *>(mm->src[1]->data),
+                        reinterpret_cast<const float *>(res_t->data),
+                        reinterpret_cast<float *>(ad->data),
+                        sc_scale,
+                        (int) mm->src[0]->ne[0], (int) mm->src[0]->ne[1], (int) mm->src[1]->ne[1],
+                        (int64_t)(mm->src[0]->nb[1] / sizeof(half)),
+                        (int64_t)(mm->src[1]->nb[1] / sizeof(float)),
+                        (int64_t)(res_t->nb[1]      / sizeof(float)),
+                        (int64_t)(ad->nb[1]         / sizeof(float)),
+                        cuda_ctx->stream());
+                    return 2;
+                }
+                if (mm_op == GGML_OP_MUL_MAT_ID
+                        && mm->src[2] != nullptr
+                        && !ggml_cuda_tensors_overlap(ad, mm->src[2])) {
+                    const ggml_tensor * src0 = mm->src[0];
+                    const ggml_tensor * src1 = mm->src[1];
+                    const ggml_tensor * ids  = mm->src[2];
+                    nemochonk_fast_f16_mm_id_scale_add(
+                        reinterpret_cast<const half *>(src0->data),
+                        reinterpret_cast<const float *>(src1->data),
+                        reinterpret_cast<const int32_t *>(ids->data),
+                        reinterpret_cast<const float *>(res_t->data),
+                        reinterpret_cast<float *>(ad->data),
+                        sc_scale,
+                        (int) src0->ne[0], (int) src0->ne[1], (int) src0->ne[2],
+                        (int) src1->ne[1], (int) ids->ne[0], (int) src1->ne[2],
+                        (int64_t)(src0->nb[1]  / sizeof(half)),
+                        (int64_t)(src0->nb[2]  / sizeof(half)),
+                        (int64_t)(src1->nb[1]  / sizeof(float)),
+                        (int64_t)(src1->nb[2]  / sizeof(float)),
+                        (int64_t)(ids->nb[1]   / sizeof(int32_t)),
+                        (int64_t)(res_t->nb[1] / sizeof(float)),
+                        (int64_t)(res_t->nb[2] / sizeof(float)),
+                        (int64_t)(ad->nb[1]    / sizeof(float)),
+                        (int64_t)(ad->nb[2]    / sizeof(float)),
+                        cuda_ctx->stream());
+                    return 2;
+                }
+            }
+        }
+    }
+
     // mul_mat + add
     for (ggml_op op : { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT_ID }) {
         const ggml_op bias_op = op == GGML_OP_MUL_MAT ? GGML_OP_ADD : GGML_OP_ADD_ID;
@@ -3303,6 +3383,27 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
                         if (mm->src[j]) {
                             params->add_alloc_dep(params->user_data, mm->src[j], glu);
                         }
+                    }
+                }
+                i += 2;
+                continue;
+            }
+        }
+
+        // Keep inputs of fused LoRA_B -> SCALE -> ADD alive until ADD so the output never aliases W, A, or ids.
+        if (i + 2 < cgraph->n_nodes
+                && (cgraph->nodes[i]->op == GGML_OP_MUL_MAT || cgraph->nodes[i]->op == GGML_OP_MUL_MAT_ID)
+                && cgraph->nodes[i + 1]->op == GGML_OP_SCALE
+                && cgraph->nodes[i + 2]->op == GGML_OP_ADD) {
+            ggml_tensor * mm = cgraph->nodes[i];
+            ggml_tensor * sc = cgraph->nodes[i + 1];
+            ggml_tensor * ad = cgraph->nodes[i + 2];
+            if (sc->src[0] == mm && (ad->src[0] == sc || ad->src[1] == sc)
+                    && mm->src[0]->type == GGML_TYPE_F16 && mm->src[0]->ne[0] <= 64
+                    && mm->src[1]->type == GGML_TYPE_F32 && ad->type == GGML_TYPE_F32) {
+                for (int j = 0; j < GGML_MAX_SRC; ++j) {
+                    if (mm->src[j]) {
+                        params->add_alloc_dep(params->user_data, mm->src[j], ad);
                     }
                 }
                 i += 2;

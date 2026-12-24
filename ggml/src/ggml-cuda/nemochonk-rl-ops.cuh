@@ -66,6 +66,55 @@ void nemochonk_rl_exact_f16_mm_id(
     int64_t s1, int64_t s2,
     cudaStream_t stream);
 
+// Fast zero-sync CUDA-Graph-safe vectorized FP16 3D routed-MoE LoRA MUL_MAT_ID (K <= 64 or M <= 64):
+void nemochonk_fast_f16_mm_id(
+    const half * W_f16,
+    const float * X_f32,
+    const int32_t * ids,
+    float * Y_f32,
+    int K, int M, int n_experts, int n_in_slots, int n_used, int n_tokens,
+    int64_t s01, int64_t s02,
+    int64_t s11, int64_t s12,
+    int64_t ids_s1,
+    int64_t s1, int64_t s2,
+    cudaStream_t stream);
+
+// Fused 3D routed-MoE LoRA_B + SCALE + ADD: Y = res + scale * MUL_MAT_ID(W_f16 [K<=64, M, E], X_f32, ids)
+void nemochonk_fast_f16_mm_id_scale_add(
+    const half * W_f16,
+    const float * X_f32,
+    const int32_t * ids,
+    const float * res_f32,
+    float * Y_f32,
+    float scale,
+    int K, int M, int n_experts, int n_in_slots, int n_used, int n_tokens,
+    int64_t s01, int64_t s02,
+    int64_t s11, int64_t s12,
+    int64_t ids_s1,
+    int64_t res_s1, int64_t res_s2,
+    int64_t s1, int64_t s2,
+    cudaStream_t stream);
+
+// Fast zero-cast multi-CTA dense FP16 LoRA_A: Y[M<=64, N<=32] = W_f16[K, M] @ X_f32[K, N]
+void nemochonk_fast_dense_lora_a_f16(
+    const half * W_f16,
+    const float * X_f32,
+    float * Y_f32,
+    int K, int M, int N,
+    int64_t stride_w, int64_t stride_x, int64_t stride_y,
+    cudaStream_t stream);
+
+// Fused dense FP16 LoRA_B + SCALE + ADD: dst[M, N<=32] = res[M, N] + scale * (W_f16[K<=64, M] @ A_f32[K, N])
+void nemochonk_fast_dense_lora_b_scale_add(
+    const half * W_f16,
+    const float * A_f32,
+    const float * res_f32,
+    float * dst_f32,
+    float scale,
+    int K, int M, int N,
+    int64_t stride_w, int64_t stride_a, int64_t stride_res, int64_t stride_dst,
+    cudaStream_t stream);
+
 // ---------------------------------------------------------------------------
 // Phase 3 M2: Backward Primitives for NemoChonk (BF16, MXFP4 MoE, ReLU^2, GDP r=3, mHC, DSA MQA)
 // ---------------------------------------------------------------------------
