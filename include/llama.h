@@ -1305,6 +1305,17 @@ extern "C" {
             float fd_eps,
             struct llama_rl_baton_fd_result * out);
 
+    // Export accumulated unscaled FP32 LoRA gradients (after llama_rl_baton_step(..., do_step=0))
+    // to a GGUF file matching the active LoRA adapter tensor names & shapes.
+    LLAMA_API bool llama_rl_baton_export_grads_gguf(
+            struct llama_context * ctx,
+            const char * path_out,
+            double * out_grad_norm,
+            int32_t * out_found_inf,
+            int32_t * out_n_tensors,
+            char * err_buf,
+            size_t err_cap);
+
     // Get all output token embeddings.
     // when pooling_type == LLAMA_POOLING_TYPE_NONE or when using a generative model,
     // the embeddings for which llama_batch.logits[i] != 0 are stored contiguously

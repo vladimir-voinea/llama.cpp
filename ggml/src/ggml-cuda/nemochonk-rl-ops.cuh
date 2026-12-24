@@ -5,7 +5,8 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
-// Shared check for RL_EXACT_K=1 or VOLTA_RL_EXACT_K=1 bit-exact batch-invariant mode.
+// Shared check for RL_EXACT_K=1 (strict bit-exact), RL_EXACT_K=2 (fast Tensor-Core BF16 + exact F32 router & MXFP4), or VOLTA_RL_EXACT_K=1.
+int  ggml_cuda_rl_exact_k_mode();
 bool ggml_cuda_rl_exact_k_enabled();
 
 // ---------------------------------------------------------------------------
@@ -107,6 +108,18 @@ struct nb_moe_tile_desc {
 
 // GPU counting sort of r_ids[T, n_used] by exp_id + BN=64 tile worklist (zero host sync!)
 // Returns host upper bound max_tiles to pass as grid.y.
+int nemochonk_moe_sort_and_tile_strided(
+    const int32_t    * ids,
+    int32_t          * exp_counts,
+    int32_t          * exp_offsets,
+    int32_t          * exp_cursor,
+    int32_t          * sorted_te,
+    int32_t          * inv_perm,
+    nb_moe_tile_desc * tiles,
+    int32_t          * d_n_tiles,
+    int n_experts, int n_used, int n_tokens, int64_t ids_s1,
+    cudaStream_t stream);
+
 int nemochonk_moe_sort_and_tile(
     const int32_t * ids,          // [E] where E = T * n_used
     int32_t       * exp_counts,   // [n_experts] scratch

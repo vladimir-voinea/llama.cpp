@@ -978,8 +978,9 @@ void launch_fattn(
 
         static int volta_rl_exact_k_sk = -1;
         if (volta_rl_exact_k_sk < 0) {
-            const char * e = std::getenv("VOLTA_RL_EXACT_K");
-            volta_rl_exact_k_sk = (e && e[0] == '1') ? 1 : 0;
+            const char * e1 = std::getenv("RL_EXACT_K");
+            const char * e2 = std::getenv("VOLTA_RL_EXACT_K");
+            volta_rl_exact_k_sk = ((e1 && (e1[0] == '1' || e1[0] == '2')) || (e2 && e2[0] == '1')) ? 1 : 0;
         }
         const int  max_blocks   = max_blocks_per_sm*nsm;
         const bool use_stream_k = volta_rl_exact_k_sk ? false : should_use_stream_k(cc, ntiles_dst, max_blocks, Q->ne[0]);
@@ -1010,8 +1011,9 @@ void launch_fattn(
     } else {
         static int volta_rl_exact_k_pb = -1;
         if (volta_rl_exact_k_pb < 0) {
-            const char * e = std::getenv("VOLTA_RL_EXACT_K");
-            volta_rl_exact_k_pb = (e && e[0] == '1') ? 1 : 0;
+            const char * e1 = std::getenv("RL_EXACT_K");
+            const char * e2 = std::getenv("VOLTA_RL_EXACT_K");
+            volta_rl_exact_k_pb = ((e1 && (e1[0] == '1' || e1[0] == '2')) || (e2 && e2[0] == '1')) ? 1 : 0;
         }
         // parallel_blocks must not be larger than what the tensor size allows:
         parallel_blocks = volta_rl_exact_k_pb ? 1 : std::min(parallel_blocks, ntiles_KV);

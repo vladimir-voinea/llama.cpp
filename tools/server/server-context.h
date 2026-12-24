@@ -152,6 +152,8 @@ struct server_routes {
     server_http_context::handler_t post_rl_steering_set;
     server_http_context::handler_t post_rl_baton_step;
     server_http_context::handler_t post_rl_baton_fd_check;
+    server_http_context::handler_t post_rl_baton_grads_export;
+    server_http_context::handler_t post_rl_encode_image;
 
     // to be used in router mode
     json get_model_info() const;

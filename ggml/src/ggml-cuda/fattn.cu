@@ -512,7 +512,7 @@ static inline bool volta_rl_exact_k_fattn() {
     if (en < 0) {
         const char * e1 = std::getenv("RL_EXACT_K");
         const char * e2 = std::getenv("VOLTA_RL_EXACT_K");
-        en = ((e1 && e1[0] == '1') || (e2 && e2[0] == '1')) ? 1 : 0;
+        en = ((e1 && (e1[0] == '1' || e1[0] == '2')) || (e2 && e2[0] == '1')) ? 1 : 0;
     }
     return en != 0;
 }
@@ -526,7 +526,7 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1(ggml_backend_cuda_con
     if constexpr (ggml_cuda_flash_attn_ext_mma_f16_may_use_sparse(DKQ, DV, 1, ncols2)) {
         // a sparse variant at the full tile width gathers the union of its queries once, prefer it for large batches
         constexpr bool has_wide_sparse = ggml_cuda_flash_attn_ext_mma_f16_may_use_sparse(DKQ, DV, 64/ncols2, ncols2);
-        if (!(has_wide_sparse && Q->ne[1] > 32/ncols2) && ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(cc, dst, 1, ncols2)) {
+        if ((volta_rl_exact_k_fattn() || !(has_wide_sparse && Q->ne[1] > 32/ncols2)) && ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(cc, dst, 1, ncols2)) {
             ggml_cuda_flash_attn_ext_mma_f16_case<DKQ, DV, 1, ncols2, type_K, type_V>(ctx, dst);
             return;
         }

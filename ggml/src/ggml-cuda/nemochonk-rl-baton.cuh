@@ -150,3 +150,12 @@ bool ggml_cuda_nemochonk_rl_baton_fd_check(
     int32_t                            leg_len,
     float                              fd_eps,
     volta_baton_fd_result            * out);
+
+// Copy unscaled FP32 accumulated gradient (grad / loss_scale) for the LoRA tensor at f16_ptr to host dst.
+// Returns false if f16_ptr is not found or numel mismatches.
+bool ggml_cuda_nemochonk_rl_baton_copy_grad(
+    ggml_backend_t backend,
+    const void   * f16_ptr,
+    float        * dst_host_f32,
+    int64_t        numel,
+    double       * out_loss_scale);

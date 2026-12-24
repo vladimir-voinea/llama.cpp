@@ -486,9 +486,17 @@ struct server_slot {
         mem.seq_rm(id, -1, -1);
 
         prompt.clear();
+        rl_mm_sigs.clear();
 
         shares_cells = false;
     }
+
+    struct rl_mm_sig {
+        int32_t pos = 0;
+        int32_t n_tok = 0;
+        uint64_t hash = 0;
+    };
+    std::vector<rl_mm_sig> rl_mm_sigs;
 
     std::vector<common_adapter_lora_info> lora;
     int32_t alora_invocation_start = -1;
@@ -1012,6 +1020,7 @@ struct server_slot {
         other.stats = stats;
 
         other.prompt = prompt.clone();
+        other.rl_mm_sigs = rl_mm_sigs;
         other.init_sampler();
     }
 };
@@ -1144,6 +1153,37 @@ public:
     server_chat_params chat_params;
 
     server_state_callback_t callback_state = [](server_state, json) -> void {};
+
+    // Thread-safe LRU cache for server-side /rl/encode_image embeddings (referenced by mm_id across /rl/rollout, /rl/teacher_lp, /rl/baton_step)
+    struct rl_mm_cache_entry {
+        int32_t  n_tok  = 0;
+        int32_t  n_embd = 0;
+        uint64_t hash   = 0;
+        std::shared_ptr<const std::vector<float>> embd;
+    };
+    std::mutex rl_mm_cache_mtx;
+    std::unordered_map<std::string, rl_mm_cache_entry> rl_mm_cache;
+    std::deque<std::string> rl_mm_cache_lru;
+
+    void rl_mm_cache_put(const std::string & id, int32_t n_tok, int32_t n_embd, uint64_t hash, std::vector<float> && vec) {
+        std::lock_guard<std::mutex> lk(rl_mm_cache_mtx);
+        if (rl_mm_cache.find(id) == rl_mm_cache.end()) {
+            rl_mm_cache_lru.push_back(id);
+            while (rl_mm_cache_lru.size() > 512) {
+                rl_mm_cache.erase(rl_mm_cache_lru.front());
+                rl_mm_cache_lru.pop_front();
+            }
+        }
+        rl_mm_cache[id] = rl_mm_cache_entry { n_tok, n_embd, hash, std::make_shared<std::vector<float>>(std::move(vec)) };
+    }
+
+    bool rl_mm_cache_get(const std::string & id, rl_mm_cache_entry & out) {
+        std::lock_guard<std::mutex> lk(rl_mm_cache_mtx);
+        auto it = rl_mm_cache.find(id);
+        if (it == rl_mm_cache.end()) return false;
+        out = it->second;
+        return true;
+    }
 
     server_context_impl() {
         mtmd_helper_log_set(common_log_default_callback, nullptr);
@@ -3978,13 +4018,109 @@ private:
                         const bool prev_lse = llama_get_rl_capture_lse(ctx_tgt);
                         llama_set_rl_capture_lse(ctx_tgt, true);
 
+                        // Parse optional multimodal embedding spans (exact parity with /rl/rollout & /rl/baton_step!)
+                        const int32_t n_embd_inp = llama_model_n_embd_inp(model_tgt);
+                        std::vector<server_task::rl_mm_span_owned> mm_spans;
+                        if (p.contains("mm_spans") && p.at("mm_spans").is_array()) {
+                            for (const auto & sj : p.at("mm_spans")) {
+                                server_task::rl_mm_span_owned sp;
+                                sp.pos   = sj.at("pos").get<int32_t>();
+                                sp.n_tok = sj.at("n_tok").get<int32_t>();
+                                if (sp.n_tok <= 0) continue;
+                                if (sj.contains("mm_id")) {
+                                    rl_mm_cache_entry ent;
+                                    const std::string mid = sj.at("mm_id").get<std::string>();
+                                    const int32_t mm_off = sj.value("mm_off", 0);
+                                    if (!rl_mm_cache_get(mid, ent) || mm_off < 0 || mm_off + sp.n_tok > ent.n_tok || ent.n_embd != n_embd_inp) {
+                                        throw std::runtime_error("mm_id not found or shape mismatch in /rl/teacher_lp: " + mid);
+                                    }
+                                    sp.hash = ent.hash ^ ((uint64_t) mm_off * 1099511628211ULL);
+                                    const float * src = ent.embd->data() + (size_t) mm_off * (size_t) n_embd_inp;
+                                    sp.embd.assign(src, src + (size_t) sp.n_tok * (size_t) n_embd_inp);
+                                } else {
+                                    auto raw = rl_base64_decode(sj.at("embd_f32_b64").get<std::string>());
+                                    if (raw.size() != (size_t) sp.n_tok * (size_t) n_embd_inp * sizeof(float)) {
+                                        throw std::runtime_error("mm_spans embd_f32_b64 size mismatch in /rl/teacher_lp");
+                                    }
+                                    sp.embd.resize((size_t) sp.n_tok * (size_t) n_embd_inp);
+                                    std::memcpy(sp.embd.data(), raw.data(), raw.size());
+                                }
+                                mm_spans.push_back(std::move(sp));
+                            }
+                            std::sort(mm_spans.begin(), mm_spans.end(),
+                                [](const auto & a, const auto & b) { return a.pos < b.pos; });
+                        }
+
                         const int32_t max_out = std::max<int32_t>(1, std::min<int32_t>(
                                 (int32_t) params_base.n_outputs_max,
                                 (int32_t) params_base.n_outputs_max_per_seq));
                         std::vector<float> out_lps;
                         llama_batch b = llama_batch_init(leg_len, 0, 1);
+                        size_t mm_idx = 0;
+
+                        auto cleanup_err = [&](const std::string & msg) {
+                            llama_batch_free(b);
+                            llama_set_rl_capture_lse(ctx_tgt, prev_lse);
+                            if (temp_steer) llama_set_adapter_cvec(ctx_tgt, nullptr, 0, 0, -1, -1);
+                            llama_memory_seq_rm(llama_get_memory(ctx_tgt), seq_id, -1, -1);
+                            common_set_adapter_lora(ctx_tgt, saved_loras);
+                            throw std::runtime_error(msg);
+                        };
 
                         for (size_t s = 0; s < N; ) {
+                            while (mm_idx < mm_spans.size() && (size_t)(mm_spans[mm_idx].pos + mm_spans[mm_idx].n_tok) <= s) {
+                                ++mm_idx;
+                            }
+                            if (mm_idx < mm_spans.size() && (size_t) mm_spans[mm_idx].pos == s) {
+                                // Decode multimodal embedding span via b.embd (exact same as /rl/rollout!)
+                                const auto & sp = mm_spans[mm_idx];
+                                const size_t sp_end = std::min<size_t>(N, (size_t)(sp.pos + sp.n_tok));
+                                size_t cur = s;
+                                while (cur < sp_end) {
+                                    int32_t chunk_n = (int32_t) std::min<size_t>((size_t) leg_len, sp_end - cur);
+                                    std::vector<int32_t> q_rows;
+                                    std::vector<llama_token> q_tgts;
+                                    int32_t T = 0, n_out = 0;
+                                    while (T < chunk_n) {
+                                        const bool want = (mask[cur + (size_t) T] != 0);
+                                        if (want && n_out >= max_out) break;
+                                        if (want) {
+                                            q_rows.push_back(T);
+                                            q_tgts.push_back(ids[cur + (size_t) T + 1]);
+                                            ++n_out;
+                                        }
+                                        ++T;
+                                    }
+                                    llama_batch eb = llama_batch_init(T, n_embd_inp, 1);
+                                    std::memcpy(eb.embd, sp.embd.data() + (cur - (size_t) sp.pos) * (size_t) n_embd_inp,
+                                                (size_t) T * (size_t) n_embd_inp * sizeof(float));
+                                    for (int32_t j = 0; j < T; ++j) {
+                                        eb.pos[j]      = (llama_pos)(cur + (size_t) j);
+                                        eb.n_seq_id[j] = 1;
+                                        eb.seq_id[j][0]= seq_id;
+                                        eb.logits[j]   = (mask[cur + (size_t) j] != 0) ? 1 : 0;
+                                    }
+                                    eb.n_tokens = T;
+                                    const int rc = llama_decode(ctx_tgt, eb);
+                                    llama_batch_free(eb);
+                                    if (rc != 0) {
+                                        cleanup_err("llama_decode (embd) failed during /rl/teacher_lp with rc=" + std::to_string(rc));
+                                    }
+                                    if (!q_rows.empty()) {
+                                        const size_t base = out_lps.size();
+                                        out_lps.resize(base + q_rows.size());
+                                        if (!llama_eval_rl_target_logprobs(ctx_tgt, q_rows.data(), q_tgts.data(), (int32_t) q_rows.size(), out_lps.data() + base)) {
+                                            cleanup_err("llama_eval_rl_target_logprobs failed on embd span");
+                                        }
+                                    }
+                                    cur += (size_t) T;
+                                }
+                                s = sp_end;
+                                ++mm_idx;
+                                continue;
+                            }
+
+                            const size_t next_mm = (mm_idx < mm_spans.size()) ? std::min<size_t>(N, (size_t) mm_spans[mm_idx].pos) : N;
                             std::vector<int32_t> q_rows;
                             std::vector<llama_token> q_tgts;
                             q_rows.reserve((size_t) std::min(leg_len, max_out));
@@ -3992,7 +4128,7 @@ private:
 
                             int32_t T = 0;
                             int32_t n_out = 0;
-                            while (T < leg_len && (s + (size_t) T) < N) {
+                            while (T < leg_len && (s + (size_t) T) < next_mm) {
                                 const bool want = (mask[s + (size_t) T] != 0);
                                 if (want && n_out >= max_out) {
                                     break;
@@ -4014,24 +4150,14 @@ private:
 
                             const int rc = llama_decode(ctx_tgt, b);
                             if (rc != 0) {
-                                llama_batch_free(b);
-                                llama_set_rl_capture_lse(ctx_tgt, prev_lse);
-                                if (temp_steer) llama_set_adapter_cvec(ctx_tgt, nullptr, 0, 0, -1, -1);
-                                llama_memory_seq_rm(llama_get_memory(ctx_tgt), seq_id, -1, -1);
-                                common_set_adapter_lora(ctx_tgt, saved_loras);
-                                throw std::runtime_error("llama_decode failed during /rl/teacher_lp with rc=" + std::to_string(rc));
+                                cleanup_err("llama_decode failed during /rl/teacher_lp with rc=" + std::to_string(rc));
                             }
 
                             if (!q_rows.empty()) {
                                 const size_t base = out_lps.size();
                                 out_lps.resize(base + q_rows.size());
                                 if (!llama_eval_rl_target_logprobs(ctx_tgt, q_rows.data(), q_tgts.data(), (int32_t) q_rows.size(), out_lps.data() + base)) {
-                                    llama_batch_free(b);
-                                    llama_set_rl_capture_lse(ctx_tgt, prev_lse);
-                                    if (temp_steer) llama_set_adapter_cvec(ctx_tgt, nullptr, 0, 0, -1, -1);
-                                    llama_memory_seq_rm(llama_get_memory(ctx_tgt), seq_id, -1, -1);
-                                    common_set_adapter_lora(ctx_tgt, saved_loras);
-                                    throw std::runtime_error("llama_eval_rl_target_logprobs failed");
+                                    cleanup_err("llama_eval_rl_target_logprobs failed");
                                 }
                             }
                         }
@@ -4086,6 +4212,7 @@ private:
                             std::vector<float>   lp_smp;
                             std::vector<float>   adv;
                             std::vector<std::vector<uint8_t>> mm_bytes;
+                            std::vector<std::shared_ptr<const std::vector<float>>> mm_shared;
                             std::vector<llama_rl_baton_mm_span> mm_spans;
                         };
                         const auto & ep_arr = p.at("episodes");
@@ -4127,13 +4254,24 @@ private:
 
                             if (ej.contains("mm_spans") && ej.at("mm_spans").is_array()) {
                                 const auto & mms = ej.at("mm_spans");
+                                const int32_t n_embd_inp = llama_model_n_embd_inp(model_tgt);
                                 oe.mm_bytes.reserve(mms.size());
+                                oe.mm_shared.reserve(mms.size());
                                 oe.mm_spans.reserve(mms.size());
                                 for (const auto & sj : mms) {
                                     llama_rl_baton_mm_span sp{};
                                     sp.pos   = sj.at("pos").get<int32_t>();
                                     sp.n_tok = sj.at("n_tok").get<int32_t>();
-                                    if (sj.contains("embd_f32_b64")) {
+                                    if (sj.contains("mm_id")) {
+                                        rl_mm_cache_entry ent;
+                                        const std::string mid = sj.at("mm_id").get<std::string>();
+                                        const int32_t mm_off = sj.value("mm_off", 0);
+                                        if (!rl_mm_cache_get(mid, ent) || mm_off < 0 || mm_off + sp.n_tok > ent.n_tok || ent.n_embd != n_embd_inp) {
+                                            throw std::runtime_error("mm_id not found or shape mismatch in /rl/baton_step: " + mid);
+                                        }
+                                        oe.mm_shared.push_back(ent.embd);
+                                        sp.embd_f32 = oe.mm_shared.back()->data() + (size_t) mm_off * (size_t) n_embd_inp;
+                                    } else if (sj.contains("embd_f32_b64")) {
                                         oe.mm_bytes.push_back(rl_base64_decode(sj.at("embd_f32_b64").get<std::string>()));
                                         sp.embd_f32 = reinterpret_cast<const float *>(oe.mm_bytes.back().data());
                                     } else if (sj.contains("embd_f16_b64")) {
@@ -4272,6 +4410,138 @@ private:
                             {"max_rel_err", fres.max_rel_err},
                             {"layers",      layers_j},
                         };
+                    } catch (const std::exception & e) {
+                        res->data = json {{"ok", false}, {"error", e.what()}};
+                    }
+                    queue_results.send(std::move(res));
+                } break;
+            case SERVER_TASK_TYPE_RL_BATON_GRADS_EXPORT:
+                {
+                    auto res = std::make_unique<server_task_result_rl_json>();
+                    res->id = task.id;
+                    try {
+                        const auto & p = task.rl_payload;
+                        const std::string path = p.at("path").get<std::string>();
+                        common_set_adapter_lora(ctx_tgt, params_base.lora_adapters);
+                        double grad_norm = 0.0;
+                        int32_t found_inf = 0;
+                        int32_t n_tensors = 0;
+                        char err[256] = {};
+                        if (!llama_rl_baton_export_grads_gguf(ctx_tgt, path.c_str(), &grad_norm, &found_inf, &n_tensors, err, sizeof(err))) {
+                            throw std::runtime_error(err[0] ? std::string(err) : std::string("llama_rl_baton_export_grads_gguf failed"));
+                        }
+                        uint64_t fbytes = std::filesystem::exists(path) ? (uint64_t) std::filesystem::file_size(path) : 0;
+                        res->data = json {
+                            {"ok",        true},
+                            {"path",      path},
+                            {"n_tensors", n_tensors},
+                            {"bytes",     fbytes},
+                            {"grad_norm", grad_norm},
+                            {"found_inf", found_inf != 0},
+                        };
+                    } catch (const std::exception & e) {
+                        res->data = json {{"ok", false}, {"error", e.what()}};
+                    }
+                    queue_results.send(std::move(res));
+                } break;
+            case SERVER_TASK_TYPE_RL_ENCODE_IMAGE:
+                {
+                    auto res = std::make_unique<server_task_result_rl_json>();
+                    res->id = task.id;
+                    try {
+                        if (!mctx) {
+                            throw std::runtime_error("mmproj is not loaded on this llama-server (--mmproj required)");
+                        }
+                        const auto & p = task.rl_payload;
+                        const auto img_raw = rl_base64_decode(p.at("image_b64").get<std::string>());
+                        if (img_raw.empty()) {
+                            throw std::runtime_error("empty image_b64");
+                        }
+                        auto bwrap = mtmd_helper_bitmap_init_from_buf(mctx, img_raw.data(), img_raw.size(), false, init_opt);
+                        if (!bwrap.bitmap) {
+                            throw std::runtime_error("mtmd_helper_bitmap_init_from_buf failed to decode image");
+                        }
+                        mtmd::bitmap_ptr bmp(bwrap.bitmap);
+                        const std::string marker = get_media_marker();
+                        mtmd_input_text inp_txt = {
+                            marker.c_str(),
+                            marker.size(),
+                            /* add_special */   false,
+                            /* parse_special */ true,
+                        };
+                        mtmd::input_chunks chunks(mtmd_input_chunks_init());
+                        const mtmd_bitmap * bmp_arr[1] = { bmp.get() };
+                        if (mtmd_tokenize(mctx, chunks.ptr.get(), &inp_txt, bmp_arr, 1) != 0) {
+                            throw std::runtime_error("mtmd_tokenize failed for /rl/encode_image");
+                        }
+                        const mtmd_input_chunk * img_chunk = nullptr;
+                        for (size_t ci = 0; ci < chunks.size(); ++ci) {
+                            const auto * ch = chunks[ci];
+                            if (mtmd_input_chunk_get_type(ch) == MTMD_INPUT_CHUNK_TYPE_IMAGE) {
+                                img_chunk = ch;
+                                break;
+                            }
+                        }
+                        if (!img_chunk) {
+                            throw std::runtime_error("no MTMD_INPUT_CHUNK_TYPE_IMAGE produced");
+                        }
+                        if (mtmd_encode_chunk(mctx, img_chunk) != 0) {
+                            throw std::runtime_error("mtmd_encode_chunk failed");
+                        }
+                        const auto * img_toks = mtmd_input_chunk_get_tokens_image(img_chunk);
+                        const size_t nx = mtmd_image_tokens_get_nx(img_toks);
+                        const size_t ny = mtmd_image_tokens_get_ny(img_toks);
+                        const size_t n_tok = mtmd_input_chunk_get_n_tokens(img_chunk);
+                        const int32_t n_embd = llama_model_n_embd_inp(model_tgt);
+                        const float * embd = mtmd_get_output_embd(mctx);
+                        if (!embd || n_tok == 0 || n_embd <= 0) {
+                            throw std::runtime_error("mtmd_get_output_embd returned empty buffer");
+                        }
+                        const size_t strip_r = (size_t) std::max(0, p.value("strip_rows", 0));
+                        const size_t strip_c = (size_t) std::max(0, p.value("strip_cols", 0));
+                        const bool do_strip = (strip_r > 0 && strip_c > 0 && n_tok == strip_r * strip_c + strip_r - 1);
+                        size_t n_rows_out = ny;
+                        size_t n_cols_out = nx;
+                        size_t n_tok_out = n_tok;
+                        std::vector<float> cached_vec;
+                        if (do_strip) {
+                            n_rows_out = strip_r;
+                            n_cols_out = strip_c;
+                            n_tok_out = strip_r * strip_c;
+                            cached_vec.resize(n_tok_out * (size_t) n_embd);
+                            for (size_t r = 0; r < strip_r; ++r) {
+                                std::memcpy(
+                                    cached_vec.data() + (r * strip_c) * (size_t) n_embd,
+                                    embd + (r * (strip_c + 1)) * (size_t) n_embd,
+                                    strip_c * (size_t) n_embd * sizeof(float));
+                            }
+                        } else {
+                            cached_vec.assign(embd, embd + n_tok * (size_t) n_embd);
+                        }
+                        const size_t n_floats_out = cached_vec.size();
+                        uint64_t h = 14695981039346656037ULL;
+                        for (uint8_t b : img_raw) { h ^= b; h *= 1099511628211ULL; }
+                        if (do_strip) { h ^= (0x5354524950ULL ^ (strip_r << 16) ^ strip_c); h *= 1099511628211ULL; }
+                        char id_buf[24];
+                        std::snprintf(id_buf, sizeof(id_buf), "%016llx", (unsigned long long) h);
+                        const std::string mm_id(id_buf);
+                        const bool cache_only = p.value("cache_only", false);
+                        std::string b64_out;
+                        if (!cache_only) {
+                            b64_out = rl_base64_encode(cached_vec.data(), n_floats_out * sizeof(float));
+                        }
+                        rl_mm_cache_put(mm_id, (int32_t) n_tok_out, n_embd, h, std::move(cached_vec));
+                        res->data = json {
+                            {"ok",     true},
+                            {"mm_id",  mm_id},
+                            {"n_rows", n_rows_out},
+                            {"n_cols", n_cols_out},
+                            {"n_tok",  n_tok_out},
+                            {"n_embd", n_embd},
+                        };
+                        if (!cache_only) {
+                            res->data["embd_f32_b64"] = std::move(b64_out);
+                        }
                     } catch (const std::exception & e) {
                         res->data = json {{"ok", false}, {"error", e.what()}};
                     }
@@ -5024,6 +5294,32 @@ private:
                                 // reuse any previously computed tokens that are common with the new prompt
                                 n_past = slot.prompt.tokens.get_common_prefix(input_tokens);
 
+                                // Clamp n_past if pre-encoded RL multimodal spans (rl_mm_spans) differ from cached slot.rl_mm_sigs!
+                                if (!slot.rl_mm_sigs.empty() || !slot.task->rl_mm_spans.empty()) {
+                                    size_t ia = 0, ib = 0;
+                                    while (ia < slot.rl_mm_sigs.size() && slot.rl_mm_sigs[ia].pos < n_past) {
+                                        if (ib >= slot.task->rl_mm_spans.size()) {
+                                            n_past = std::min(n_past, slot.rl_mm_sigs[ia].pos);
+                                            break;
+                                        }
+                                        const auto & a = slot.rl_mm_sigs[ia];
+                                        const auto & b = slot.task->rl_mm_spans[ib];
+                                        if (a.pos != b.pos || a.n_tok != b.n_tok || a.hash != b.hash) {
+                                            n_past = std::min(n_past, std::min(a.pos, b.pos));
+                                            break;
+                                        }
+                                        if (a.pos + a.n_tok > n_past) {
+                                            n_past = a.pos;
+                                            break;
+                                        }
+                                        ++ia;
+                                        ++ib;
+                                    }
+                                    if (ib < slot.task->rl_mm_spans.size() && slot.task->rl_mm_spans[ib].pos < n_past) {
+                                        n_past = std::min(n_past, slot.task->rl_mm_spans[ib].pos);
+                                    }
+                                }
+
                                 // the children start from the shared prefix, do not go past it
                                 if (slot.task->n_tokens_shared > 0) {
                                     n_past = std::min(n_past, slot.task->n_tokens_shared);
@@ -5223,6 +5519,9 @@ private:
                         metrics.add_prompt_cached(n_past);
 
                         slot.prompt.tokens.keep_first(n_past);
+                        while (!slot.rl_mm_sigs.empty() && slot.rl_mm_sigs.back().pos + slot.rl_mm_sigs.back().n_tok > n_past) {
+                            slot.rl_mm_sigs.pop_back();
+                        }
 
                         // this is to signal the client that the request has started processing
                         if (slot.task->params.stream) {
@@ -5360,6 +5659,70 @@ private:
                         has_mtmd = true;
                     }
 
+                    // Process pre-encoded /rl/rollout multimodal embedding spans (exact parity with /rl/teacher_lp & /rl/baton_step!)
+                    if (!slot.task->rl_mm_spans.empty()) {
+                        bool slot_has_pending = false;
+                        for (const auto & bt : batch.tokens) {
+                            if (bt.id_slot == slot.id) {
+                                slot_has_pending = true;
+                                break;
+                            }
+                        }
+                        while (!slot_has_pending) {
+                            const auto * sp = slot.task->find_rl_mm_span(slot.prompt.n_tokens());
+                            if (!sp) break;
+                            common_set_adapter_lora(ctx_tgt, slot.lora);
+                            const int32_t n_embd_inp = llama_model_n_embd_inp(model_tgt);
+                            const int32_t sp_start = slot.prompt.n_tokens();
+                            const llama_pos pos0 = slot.prompt.tokens.pos_next();
+                            int32_t off = 0;
+                            while (off < sp->n_tok) {
+                                const int32_t cn = std::min<int32_t>(n_ubatch, sp->n_tok - off);
+                                llama_batch eb = llama_batch_init(cn, n_embd_inp, 1);
+                                std::memcpy(eb.embd, sp->embd.data() + (size_t) off * (size_t) n_embd_inp,
+                                            (size_t) cn * (size_t) n_embd_inp * sizeof(float));
+                                for (int32_t j = 0; j < cn; ++j) {
+                                    eb.pos[j]      = pos0 + off + j;
+                                    eb.n_seq_id[j] = 1;
+                                    eb.seq_id[j][0]= slot.id;
+                                    eb.logits[j]   = ((sp_start + off + j) == (slot.task->n_tokens() - 1)) ? 1 : 0;
+                                }
+                                eb.n_tokens = cn;
+                                const int rc = llama_decode(ctx_tgt, eb);
+                                llama_batch_free(eb);
+                                if (rc != 0) {
+                                    send_error(slot, "llama_decode failed on rl_mm_span", ERROR_TYPE_SERVER);
+                                    slot.release();
+                                    return;
+                                }
+                                if (slot.spec) {
+                                    common_batch sbatch(slot.ctx_tgt);
+                                    for (int32_t j = 0; j < cn; ++j) {
+                                        const llama_pos p_j = pos0 + off + j;
+                                        sbatch.add_embd(
+                                            { sp->embd.data() + (size_t) (off + j) * (size_t) n_embd_inp, 1, (size_t) n_embd_inp },
+                                            &p_j,
+                                            slot.id,
+                                            false);
+                                    }
+                                    if (!common_speculative_process(slot.spec, sbatch)) {
+                                        send_error(slot, "failed to process speculative batch on rl_mm_span", ERROR_TYPE_SERVER);
+                                        slot.release();
+                                        return;
+                                    }
+                                }
+                                off += cn;
+                            }
+                            for (int32_t j = 0; j < sp->n_tok; ++j) {
+                                slot.prompt.tokens.push_back(input_tokens[sp_start + j]);
+                            }
+                            slot.rl_mm_sigs.push_back({sp->pos, sp->n_tok, sp->hash});
+                            slot.stats.n_prompt_processed += sp->n_tok;
+                            slot.stats.update_prompt_last();
+                            has_mtmd = true;
+                        }
+                    }
+
                     const auto & spans = slot.task->params.message_spans;
                     const auto last_user_pos = spans.last_user_message_pos();
 
@@ -5371,6 +5734,9 @@ private:
                         llama_token cur_tok = input_tokens[slot.prompt.n_tokens()];
                         if (cur_tok == LLAMA_TOKEN_NULL) {
                             break; // end of text chunk
+                        }
+                        if (!slot.task->rl_mm_spans.empty() && slot.task->find_rl_mm_span(slot.prompt.n_tokens()) != nullptr) {
+                            break; // end of text chunk before pre-encoded RL mm_span
                         }
 
                         // stop at the end of the shared prefix, the children are started from this state
@@ -7787,6 +8153,8 @@ void server_routes::init_routes() {
     this->post_rl_teacher_lp   = make_rl_simple_handler(SERVER_TASK_TYPE_RL_TEACHER_LP);
     this->post_rl_baton_step     = make_rl_simple_handler(SERVER_TASK_TYPE_RL_BATON_STEP);
     this->post_rl_baton_fd_check = make_rl_simple_handler(SERVER_TASK_TYPE_RL_BATON_FD_CHECK);
+    this->post_rl_baton_grads_export = make_rl_simple_handler(SERVER_TASK_TYPE_RL_BATON_GRADS_EXPORT);
+    this->post_rl_encode_image       = make_rl_simple_handler(SERVER_TASK_TYPE_RL_ENCODE_IMAGE);
 
     this->post_rl_rollout = [this](const server_http_req & req) {
         auto res = create_response();
@@ -7814,6 +8182,9 @@ void server_routes::init_routes() {
             cmpl_req["stream"]             = false;
             if (body.contains("stop")) {
                 cmpl_req["stop"] = body.at("stop");
+            }
+            if (body.contains("id_slot")) {
+                cmpl_req["id_slot"] = body.at("id_slot");
             }
             if (body.contains("use_lora") && !body.at("use_lora").get<bool>()) {
                 cmpl_req["lora"] = json::array(); // all adapters scale=0.0 (NO_LORA)
@@ -7853,6 +8224,42 @@ void server_routes::init_routes() {
             if (body.contains("use_lora") && !body.at("use_lora").get<bool>()) {
                 task.params.lora.clear();
                 task.params.lora[-1] = 0.0f; // non-empty map => construct_lora_list sets ALL adapters to 0.0 (NO_LORA)
+            }
+            if (body.contains("mm_spans") && body.at("mm_spans").is_array()) {
+                const int32_t n_embd_inp = llama_model_n_embd_inp(ctx_server.model_tgt);
+                for (const auto & sj : body.at("mm_spans")) {
+                    server_task::rl_mm_span_owned sp;
+                    sp.pos   = sj.at("pos").get<int32_t>();
+                    sp.n_tok = sj.at("n_tok").get<int32_t>();
+                    if (sp.n_tok <= 0) continue;
+                    if (sj.contains("mm_id")) {
+                        server_context_impl::rl_mm_cache_entry ent;
+                        const std::string mid = sj.at("mm_id").get<std::string>();
+                        const int32_t mm_off = sj.value("mm_off", 0);
+                        if (!ctx_server.rl_mm_cache_get(mid, ent) || mm_off < 0 || mm_off + sp.n_tok > ent.n_tok || ent.n_embd != n_embd_inp) {
+                            res->error(format_error_response("mm_id not found or shape mismatch in /rl/rollout: " + mid, ERROR_TYPE_INVALID_REQUEST));
+                            return res;
+                        }
+                        sp.hash = ent.hash ^ ((uint64_t) mm_off * 1099511628211ULL);
+                        const float * src = ent.embd->data() + (size_t) mm_off * (size_t) n_embd_inp;
+                        sp.embd.assign(src, src + (size_t) sp.n_tok * (size_t) n_embd_inp);
+                    } else {
+                        auto raw = rl_base64_decode(sj.at("embd_f32_b64").get<std::string>());
+                        if (raw.size() != (size_t) sp.n_tok * (size_t) n_embd_inp * sizeof(float)) {
+                            res->error(format_error_response("mm_spans embd_f32_b64 size mismatch in /rl/rollout", ERROR_TYPE_INVALID_REQUEST));
+                            return res;
+                        }
+                        // FNV-1a 64-bit content hash for exact KV prefix-cache invalidation
+                        uint64_t h = 14695981039346656037ULL;
+                        for (uint8_t b : raw) { h ^= b; h *= 1099511628211ULL; }
+                        sp.hash = h;
+                        sp.embd.resize((size_t) sp.n_tok * (size_t) n_embd_inp);
+                        std::memcpy(sp.embd.data(), raw.data(), raw.size());
+                    }
+                    task.rl_mm_spans.push_back(std::move(sp));
+                }
+                std::sort(task.rl_mm_spans.begin(), task.rl_mm_spans.end(),
+                    [](const auto & a, const auto & b) { return a.pos < b.pos; });
             }
             for (int j = 1; j < n_cmpl; ++j) {
                 task.add_child(task.id, rd.get_new_id());

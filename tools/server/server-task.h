@@ -39,6 +39,8 @@ enum server_task_type {
     SERVER_TASK_TYPE_RL_TEACHER_LP,
     SERVER_TASK_TYPE_RL_BATON_STEP,
     SERVER_TASK_TYPE_RL_BATON_FD_CHECK,
+    SERVER_TASK_TYPE_RL_BATON_GRADS_EXPORT,
+    SERVER_TASK_TYPE_RL_ENCODE_IMAGE,
 };
 
 // TODO: change this to more generic "response_format" to replace the "format_response_*" in server-common
@@ -263,6 +265,23 @@ struct server_task {
 
     // used by SERVER_TASK_TYPE_RL_*
     json rl_payload; // mapping adapter ID -> scale
+
+    // Optional pre-encoded multimodal embedding spans for /rl/rollout (exact parity with /rl/teacher_lp & /rl/baton_step)
+    struct rl_mm_span_owned {
+        int32_t pos = 0;
+        int32_t n_tok = 0;
+        uint64_t hash = 0;
+        std::vector<float> embd; // [n_tok * n_embd]
+    };
+    std::vector<rl_mm_span_owned> rl_mm_spans; // sorted by pos
+
+    const rl_mm_span_owned * find_rl_mm_span(int32_t pos) const {
+        for (const auto & sp : rl_mm_spans) {
+            if (sp.pos == pos) return &sp;
+            if (sp.pos > pos) break;
+        }
+        return nullptr;
+    }
 
     // used by SERVER_TASK_TYPE_TTS
     mtmd_helper::gen_audio::inp tts_inp;

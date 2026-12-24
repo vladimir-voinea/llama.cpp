@@ -2,6 +2,7 @@
 
 #include "ggml.h"
 #include "llama-arch.h"
+#include "gguf.h"
 #include "llama-graph.h"
 #include "llama-impl.h"
 #include "llama-batch.h"
@@ -5893,6 +5894,143 @@ bool llama_context::rl_baton_fd_check(
     return fn_fd(backend, &mdesc, ep, leg_len, fd_eps, out);
 }
 
+bool llama_context::rl_baton_export_grads_gguf(
+        const char * path_out,
+        double * out_grad_norm,
+        int32_t * out_found_inf,
+        int32_t * out_n_tensors,
+        char * err_buf,
+        size_t err_cap) {
+    if (out_grad_norm) *out_grad_norm = 0.0;
+    if (out_found_inf) *out_found_inf = 0;
+    if (out_n_tensors) *out_n_tensors = 0;
+    auto set_err = [&](const char * msg) {
+        if (err_buf && err_cap > 0) snprintf(err_buf, err_cap, "%s", msg);
+    };
+    if (!path_out || !path_out[0]) {
+        set_err("path_out is empty");
+        return false;
+    }
+    synchronize();
+
+    if (model.arch != LLM_ARCH_NEMOCHONK) {
+        set_err("rl_baton_export_grads_gguf currently implemented for NemoChonk");
+        return false;
+    }
+    ggml_backend_dev_t dev = model.dev_output();
+    ggml_backend_t backend = dev ? backend_from_dev(dev) : nullptr;
+    auto * reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+    using copy_grad_fn_t = bool (*)(ggml_backend_t, const void *, float *, int64_t, double *);
+    auto fn_copy = reg ? (copy_grad_fn_t) ggml_backend_reg_get_proc_address(reg, "ggml_cuda_nemochonk_rl_baton_copy_grad") : nullptr;
+    if (!backend || !fn_copy) {
+        set_err("ggml_cuda_nemochonk_rl_baton_copy_grad proc not found");
+        return false;
+    }
+
+    llama_adapter_lora * active_lora = nullptr;
+    if (loras) {
+        for (const auto & kv : *loras) {
+            if (kv.first && kv.second != 0.0f) {
+                active_lora = kv.first;
+                break;
+            }
+        }
+    }
+    if (!active_lora) {
+        set_err("no active RL LoRA adapter attached to context");
+        return false;
+    }
+
+    struct exported_grad {
+        std::string name;
+        int64_t ne[4];
+        int n_dims;
+        std::vector<float> data;
+    };
+    std::vector<exported_grad> kept;
+    kept.reserve(active_lora->ab_map.size() * 2);
+
+    double sq_sum = 0.0;
+    int32_t found_inf = 0;
+    double loss_scale = 1.0;
+
+    auto grab_tensor = [&](const ggml_tensor * t) {
+        if (!t || !t->data) return;
+        const int64_t numel = ggml_nelements(t);
+        if (numel <= 0) return;
+        std::vector<float> buf((size_t) numel);
+        if (!fn_copy(backend, t->data, buf.data(), numel, &loss_scale)) {
+            return;
+        }
+        bool any_nz = false;
+        for (int64_t i = 0; i < numel; ++i) {
+            const float v = buf[(size_t) i];
+            if (!std::isfinite(v)) {
+                found_inf = 1;
+                any_nz = true;
+            } else if (v != 0.0f) {
+                any_nz = true;
+                sq_sum += double(v) * double(v);
+            }
+        }
+        if (any_nz) {
+            exported_grad eg;
+            eg.name   = ggml_get_name(t);
+            eg.n_dims = ggml_n_dims(t);
+            for (int d = 0; d < 4; ++d) eg.ne[d] = t->ne[d];
+            eg.data = std::move(buf);
+            kept.push_back(std::move(eg));
+        }
+    };
+
+    for (const auto & kv : active_lora->ab_map) {
+        grab_tensor(kv.second.a);
+        grab_tensor(kv.second.b);
+    }
+
+    gguf_context * ctx_gguf = gguf_init_empty();
+    if (!ctx_gguf) {
+        set_err("gguf_init_empty failed");
+        return false;
+    }
+    gguf_set_val_str(ctx_gguf, "general.type", "rl_grads");
+    gguf_set_val_f32(ctx_gguf, "adapter.lora.alpha", active_lora->alpha);
+    gguf_set_val_u64(ctx_gguf, "adapter.rl.version", active_lora->version);
+    gguf_set_val_f32(ctx_gguf, "rl.grad_norm", float(std::sqrt(sq_sum)));
+    gguf_set_val_i32(ctx_gguf, "rl.found_inf", found_inf);
+
+    const size_t meta_sz = std::max<size_t>(1, kept.size()) * ggml_tensor_overhead() + 4096;
+    ggml_init_params gparams = { meta_sz, nullptr, true };
+    ggml_context * gctx = ggml_init(gparams);
+    if (!gctx) {
+        gguf_free(ctx_gguf);
+        set_err("ggml_init failed for grad export");
+        return false;
+    }
+
+    for (auto & eg : kept) {
+        ggml_tensor * gt = (eg.n_dims >= 3)
+            ? ggml_new_tensor_3d(gctx, GGML_TYPE_F32, eg.ne[0], eg.ne[1], eg.ne[2])
+            : ggml_new_tensor_2d(gctx, GGML_TYPE_F32, eg.ne[0], eg.ne[1]);
+        ggml_set_name(gt, eg.name.c_str());
+        gt->data = eg.data.data();
+        gguf_add_tensor(ctx_gguf, gt);
+    }
+
+    const bool ok = gguf_write_to_file(ctx_gguf, path_out, false);
+    ggml_free(gctx);
+    gguf_free(ctx_gguf);
+    if (!ok) {
+        set_err("gguf_write_to_file failed");
+        return false;
+    }
+
+    if (out_grad_norm) *out_grad_norm = std::sqrt(sq_sum);
+    if (out_found_inf) *out_found_inf = found_inf;
+    if (out_n_tensors) *out_n_tensors = (int32_t) kept.size();
+    return true;
+}
+
 bool llama_rl_baton_step(
         struct llama_context * ctx,
         const struct llama_rl_baton_episode * episodes,
@@ -5909,6 +6047,17 @@ bool llama_rl_baton_fd_check(
         float fd_eps,
         struct llama_rl_baton_fd_result * out) {
     return ctx->rl_baton_fd_check(ep, leg_len, fd_eps, out);
+}
+
+bool llama_rl_baton_export_grads_gguf(
+        struct llama_context * ctx,
+        const char * path_out,
+        double * out_grad_norm,
+        int32_t * out_found_inf,
+        int32_t * out_n_tensors,
+        char * err_buf,
+        size_t err_cap) {
+    return ctx->rl_baton_export_grads_gguf(path_out, out_grad_norm, out_found_inf, out_n_tensors, err_buf, err_cap);
 }
 
 float * llama_get_embeddings(llama_context * ctx) {

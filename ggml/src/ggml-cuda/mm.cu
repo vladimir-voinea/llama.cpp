@@ -551,7 +551,8 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
         volta_bf16_f16_mmvf = (e && e[0] == '0') ? 0 : 1;
     }
     const bool volta_bf16_tc = (cc == GGML_CUDA_CC_VOLTA && volta_bf16_f16_mmvf && src0->type == GGML_TYPE_BF16 && ne11 >= 8);
-    const bool rl_exact_k = ggml_cuda_rl_exact_k_enabled();
+    const int  rl_exact_mode = ggml_cuda_rl_exact_k_mode();
+    const bool rl_exact_k    = (rl_exact_mode != 0);
     const bool rl_exact_f16_cublas = (rl_exact_k && src0->type == GGML_TYPE_F16);
     if (rl_exact_f16_cublas && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32
             && ne2 == 1 && ne3 == 1 && ne12 == 1 && ne13 == 1
@@ -568,7 +569,7 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     if (rl_exact_k && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32
             && ne2 == 1 && ne3 == 1 && ne12 == 1 && ne13 == 1
             && ggml_is_contiguous(src0) && ggml_is_contiguous(src1) && ggml_is_contiguous(dst)) {
-        if (src0->type == GGML_TYPE_BF16) {
+        if (rl_exact_mode == 1 && src0->type == GGML_TYPE_BF16) {
             nemochonk_rl_exact_bf16_mm(
                 src0->data, reinterpret_cast<const float *>(src1->data), reinterpret_cast<float *>(dst->data),
                 (int)ne01, (int)ne11, (int)ne00,
@@ -591,7 +592,7 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
             return false;
         }
     }
-    if (!rl_exact_k && ggml_cuda_sm121_bf16p12_try_mul_mat(ctx, src0, src1, dst)) {
+    if (rl_exact_mode != 1 && ggml_cuda_sm121_bf16p12_try_mul_mat(ctx, src0, src1, dst)) {
         return false;
     }
     if (!use_mmq_few && !volta_bf16_tc && !rl_exact_f16_cublas && ggml_cuda_should_use_mmvf(src0, src1->type, dst->type, cc, warp_size, ne11, /*mul_mat_id =*/ false, ne12*ne13)) {

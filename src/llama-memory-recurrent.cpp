@@ -292,6 +292,9 @@ bool llama_memory_recurrent::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos
                 }
                 cells[i].pos = -1;
                 cells[i].src = -1;
+                cells[i].rs_max = 0;
+                cells[i].rs_pend = 0;
+                cells[i].rs_rep = 0;
                 if (new_head == size) {
                     new_head = i;
                 }

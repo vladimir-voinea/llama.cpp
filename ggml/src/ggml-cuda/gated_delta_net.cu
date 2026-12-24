@@ -434,7 +434,7 @@ static ggml_cuda_gdn_mma_args<T> ggml_cuda_gdn_mma_args_from_tensor(const ggml_t
 }
 
 bool ggml_cuda_gated_delta_net_prologue_supported(int device, const ggml_tensor * dst, const ggml_cuda_gated_delta_net_fused_cache & cache) {
-    if (ggml_cuda_rl_exact_k_enabled()) {
+    if (ggml_cuda_rl_exact_k_mode() == 1) {
         return false;
     }
     const ggml_tensor * v = dst->src[2];
@@ -596,7 +596,7 @@ static void ggml_cuda_op_gated_delta_net_t(
         return;
     }
 
-    if (!ggml_cuda_rl_exact_k_enabled()) {
+    if (ggml_cuda_rl_exact_k_mode() != 1) {
         if (!src_pend) {
             ggml_cuda_gdn_mma_args<T> args = ggml_cuda_gdn_mma_args_from_tensor<T>(dst);
             args.state_out = state_d;

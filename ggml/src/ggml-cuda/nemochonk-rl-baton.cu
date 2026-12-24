@@ -1733,35 +1733,183 @@ static __global__ void k_nb_gdp_gate_norm_bwd(
 // 4. DSA Sparse-MQA (H=16, H_kv=1, Hd=256, NoPE, top_k=2048) Forward & Backward
 // ===========================================================================
 
-// Lightning Indexer scores + top-K selection (only needed when N_kv > top_k=2048)
+// Lightning Indexer scores (tiled 8-warp x 8-key = 64 keys/block; loads q_idx[t, 4, 128] ONCE into SMEM)
+__launch_bounds__(256)
 static __global__ void k_nb_indexer_scores(
         const float * __restrict__ q_idx, // [T, 4, 128]
         const float * __restrict__ k_idx, // [N_kv, 128]
         const float * __restrict__ w_idx, // [T, 4] (already scaled by 1/sqrt(512))
         float       * __restrict__ scores,// [T, N_kv]
         int T, int N_kv, int pos0) {
-    const int j = blockIdx.x;
-    const int t = blockIdx.y;
-    const int lane = threadIdx.x; // 0..31
-    if (j >= N_kv || t >= T) return;
+    const int j_base = blockIdx.x * 64;
+    const int t      = blockIdx.y;
+    const int lane   = threadIdx.x; // 0..31
+    const int warp   = threadIdx.y; // 0..7
+    const int tid    = warp * 32 + lane; // 0..255
+    if (t >= T) return;
+
+    __shared__ float sm_q[4 * 128];
+    __shared__ float sm_w[4];
+    const float * qt = q_idx + size_t(t) * 4 * 128;
+    sm_q[tid]       = qt[tid];
+    sm_q[tid + 256] = qt[tid + 256];
+    if (tid < 4) sm_w[tid] = w_idx[size_t(t) * 4 + tid];
+    __syncthreads();
+
     const int qpos = pos0 + t;
-    if (j > qpos) {
-        if (lane == 0) scores[size_t(t) * N_kv + j] = -INFINITY;
+    const int j0 = j_base + warp * 8;
+    for (int u = 0; u < 8; ++u) {
+        const int j = j0 + u;
+        if (j >= N_kv) break;
+        if (j > qpos) {
+            if (lane == 0) scores[size_t(t) * N_kv + j] = -INFINITY;
+            continue;
+        }
+        const float * kj = k_idx + size_t(j) * 128;
+        float k0 = kj[lane];
+        float k1 = kj[lane + 32];
+        float k2 = kj[lane + 64];
+        float k3 = kj[lane + 96];
+        float total = 0.0f;
+#pragma unroll
+        for (int ih = 0; ih < 4; ++ih) {
+            const float * qh = sm_q + ih * 128;
+            float dot = fmaf(qh[lane],      k0, 0.0f);
+            dot       = fmaf(qh[lane + 32], k1, dot);
+            dot       = fmaf(qh[lane + 64], k2, dot);
+            dot       = fmaf(qh[lane + 96], k3, dot);
+            dot = nb_warp_sum(dot);
+            if (lane == 0) {
+                total = fmaf(sm_w[ih], fmaxf(dot, 0.0f), total);
+            }
+        }
+        if (lane == 0) scores[size_t(t) * N_kv + j] = total;
+    }
+}
+
+__device__ __forceinline__ uint32_t nb_float_to_ordered_u32(float x) {
+    if (x == 0.0f) x = 0.0f; // canonicalize -0.0f -> +0.0f
+    uint32_t u = __float_as_uint(x);
+    return (u & 0x80000000u) ? ~u : (u ^ 0x80000000u);
+}
+
+// Pure-GPU 4-pass 8-bit Radix-Select Top-K per query token (ZERO DtoH, ZERO host sync!).
+// Matches exact std::nth_element descending score with smallest-index j tie-breaking.
+__launch_bounds__(256)
+static __global__ void k_nb_sparse_topk_radix(
+        const float * __restrict__ scores, // [T, N_kv]
+        int32_t     * __restrict__ dst_tk, // [T, K_sp]
+        int T, int N_kv, int pos0, int K_sp) {
+    const int t = blockIdx.x;
+    const int tid = threadIdx.x; // 0..255
+    if (t >= T) return;
+
+    const int qpos = pos0 + t;
+    const int qlen = (qpos + 1 < N_kv) ? (qpos + 1) : N_kv;
+    int32_t * out = dst_tk + size_t(t) * K_sp;
+
+    if (qlen <= K_sp) {
+        for (int j = tid; j < K_sp; j += 256) {
+            out[j] = (j < qlen) ? j : -1;
+        }
         return;
     }
-    const float * kj = k_idx + size_t(j) * 128;
-    float total = 0.0f;
-    for (int ih = 0; ih < 4; ++ih) {
-        const float * qh = q_idx + (size_t(t) * 4 + ih) * 128;
-        float dot = 0.0f;
-#pragma unroll
-        for (int i = 0; i < 4; ++i) dot = fmaf(qh[lane + i * 32], kj[lane + i * 32], dot);
-        dot = nb_warp_sum(dot);
-        if (lane == 0) {
-            total = fmaf(w_idx[size_t(t) * 4 + ih], fmaxf(dot, 0.0f), total);
+
+    const float * sr = scores + size_t(t) * N_kv;
+    __shared__ uint32_t sm_hist[256];
+    __shared__ uint32_t sm_prefix;
+    __shared__ uint32_t sm_mask;
+    __shared__ int32_t  sm_rem_k;
+    __shared__ uint32_t sm_out_cnt;
+    __shared__ int32_t  sm_eq_taken;
+    __shared__ uint32_t sm_warp_cnt[8];
+    __shared__ uint32_t sm_warp_off[8];
+
+    if (tid == 0) {
+        sm_prefix   = 0u;
+        sm_mask     = 0u;
+        sm_rem_k    = K_sp;
+        sm_out_cnt  = 0u;
+        sm_eq_taken = 0;
+    }
+    __syncthreads();
+
+    for (int pass = 0; pass < 4; ++pass) {
+        const int shift = 24 - pass * 8;
+        sm_hist[tid] = 0u;
+        __syncthreads();
+
+        const uint32_t pref = sm_prefix;
+        const uint32_t msk  = sm_mask;
+        for (int j = tid; j < qlen; j += 256) {
+            const uint32_t key = nb_float_to_ordered_u32(sr[j]);
+            if ((key & msk) == pref) {
+                atomicAdd(&sm_hist[(key >> shift) & 0xFFu], 1u);
+            }
+        }
+        __syncthreads();
+
+        if (tid == 0) {
+            int32_t rem = sm_rem_k;
+            uint32_t chosen = 0u;
+            for (int b = 255; b >= 0; --b) {
+                const int32_t c = int32_t(sm_hist[b]);
+                if (c >= rem) {
+                    chosen = uint32_t(b);
+                    break;
+                }
+                rem -= c;
+            }
+            sm_rem_k  = rem;
+            sm_prefix = pref | (chosen << shift);
+            sm_mask   = msk  | (0xFFu << shift);
+        }
+        __syncthreads();
+    }
+
+    const uint32_t thresh = sm_prefix;
+    const int32_t eq_need = sm_rem_k; // exact number of ties (key == thresh) to take with smallest j
+
+    // Pass A: scatter all strictly greater keys (key > thresh)
+    for (int j = tid; j < qlen; j += 256) {
+        if (nb_float_to_ordered_u32(sr[j]) > thresh) {
+            const uint32_t p = atomicAdd(&sm_out_cnt, 1u);
+            if (int32_t(p) < K_sp) out[p] = j;
         }
     }
-    if (lane == 0) scores[size_t(t) * N_kv + j] = total;
+    __syncthreads();
+
+    const int32_t gt_total = int32_t(sm_out_cnt);
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+
+    // Pass B: deterministic ascending-j scan for exact smallest-j tie-breaking on key == thresh
+    for (int base = 0; base < qlen; base += 256) {
+        const int32_t cur_taken = sm_eq_taken;
+        if (cur_taken >= eq_need) break;
+        const int j = base + tid;
+        const bool is_eq = (j < qlen) && (nb_float_to_ordered_u32(sr[j]) == thresh);
+        const uint32_t mask_w = __ballot_sync(0xFFFFFFFFu, is_eq);
+        const uint32_t rank_w = __popc(mask_w & ((1u << lane) - 1u));
+        if (lane == 0) sm_warp_cnt[warp] = __popc(mask_w);
+        __syncthreads();
+        if (tid == 0) {
+            uint32_t acc = 0u;
+            for (int w = 0; w < 8; ++w) {
+                sm_warp_off[w] = acc;
+                acc += sm_warp_cnt[w];
+            }
+            sm_eq_taken = cur_taken + int32_t(acc);
+        }
+        __syncthreads();
+        if (is_eq) {
+            const int32_t r = cur_taken + int32_t(sm_warp_off[warp] + rank_w);
+            if (r < eq_need && gt_total + r < K_sp) {
+                out[gt_total + r] = j;
+            }
+        }
+        __syncthreads();
+    }
 }
 
 // 16-Head-Shared MQA Forward (H=16, H_kv=1, Hd=256, NoPE):
@@ -2719,7 +2867,9 @@ struct nemochonk_baton_state {
         if (d_found_inf) cudaFree(d_found_inf);
     }
 
-    bool sync_params(const nemochonk_baton_model_desc & m, bool reset_opt, cudaStream_t stream) {
+    bool has_opt_state = false;
+
+    bool sync_params(const nemochonk_baton_model_desc & m, bool reset_opt, bool need_opt_state, cudaStream_t stream) {
         if (!d_norm_sq)   cudaMalloc(&d_norm_sq,   sizeof(float));
         if (!d_found_inf) cudaMalloc(&d_found_inf, sizeof(int32_t));
 
@@ -2743,8 +2893,29 @@ struct nemochonk_baton_state {
             }
         }
 
+        auto rebuild_chunks = [&]() {
+            std::vector<nb_param_chunk> h_chunks;
+            constexpr int64_t CHUNK_Q4 = 32768; // 131K floats/block -> ~4,500 blocks across 593.6M params!
+            for (const auto & s : params) {
+                const int64_t n4 = s.numel >> 2;
+                if (n4 == 0) {
+                    h_chunks.push_back({s.f32_master, s.f16_ptr, s.grad, s.exp_avg, s.exp_avg_sq, 0, 0, s.numel});
+                } else {
+                    for (int64_t q = 0; q < n4; q += CHUNK_Q4) {
+                        h_chunks.push_back({s.f32_master, s.f16_ptr, s.grad, s.exp_avg, s.exp_avg_sq, q, std::min(n4, q + CHUNK_Q4), s.numel});
+                    }
+                }
+            }
+            n_param_chunks = (int) h_chunks.size();
+            auto * d_ch = b_param_chunks.ensure<nb_param_chunk>(std::max(1, n_param_chunks));
+            if (d_ch && n_param_chunks > 0) {
+                cudaMemcpyAsync(d_ch, h_chunks.data(), size_t(n_param_chunks) * sizeof(nb_param_chunk), cudaMemcpyHostToDevice, stream);
+            }
+        };
+
         if (!same) {
             free_params();
+            has_opt_state = false;
             dense_slot.assign(size_t(m.n_layer) * NB_PROJ_COUNT * 2, -1);
             exp_slot.assign(size_t(m.n_layer) * 4, -1);
 
@@ -2757,22 +2928,26 @@ struct nemochonk_baton_state {
                 s.proj    = proj;
                 s.is_b    = is_b;
                 s.is_3d   = is_3d;
-                if (cudaMalloc(&s.f32_master, size_t(numel) * sizeof(float)) != cudaSuccess ||
-                    cudaMalloc(&s.grad,       size_t(numel) * sizeof(float)) != cudaSuccess ||
-                    cudaMalloc(&s.exp_avg,    size_t(numel) * sizeof(float)) != cudaSuccess ||
-                    cudaMalloc(&s.exp_avg_sq, size_t(numel) * sizeof(float)) != cudaSuccess) {
-                    if (s.f32_master) cudaFree(s.f32_master);
-                    if (s.grad)       cudaFree(s.grad);
-                    if (s.exp_avg)    cudaFree(s.exp_avg);
-                    if (s.exp_avg_sq) cudaFree(s.exp_avg_sq);
+                if (cudaMalloc(&s.grad, size_t(numel) * sizeof(float)) != cudaSuccess) {
                     return -2;
                 }
-                const int blk = 256;
-                const int grd = int((numel + blk - 1) / blk);
-                k_nb_f16_to_f32<<<grd, blk, 0, stream>>>(s.f16_ptr, s.f32_master, numel);
-                cudaMemsetAsync(s.grad,       0, size_t(numel) * sizeof(float), stream);
-                cudaMemsetAsync(s.exp_avg,    0, size_t(numel) * sizeof(float), stream);
-                cudaMemsetAsync(s.exp_avg_sq, 0, size_t(numel) * sizeof(float), stream);
+                cudaMemsetAsync(s.grad, 0, size_t(numel) * sizeof(float), stream);
+                if (need_opt_state) {
+                    if (cudaMalloc(&s.f32_master, size_t(numel) * sizeof(float)) != cudaSuccess ||
+                        cudaMalloc(&s.exp_avg,    size_t(numel) * sizeof(float)) != cudaSuccess ||
+                        cudaMalloc(&s.exp_avg_sq, size_t(numel) * sizeof(float)) != cudaSuccess) {
+                        if (s.f32_master) cudaFree(s.f32_master);
+                        if (s.grad)       cudaFree(s.grad);
+                        if (s.exp_avg)    cudaFree(s.exp_avg);
+                        if (s.exp_avg_sq) cudaFree(s.exp_avg_sq);
+                        return -2;
+                    }
+                    const int blk = 256;
+                    const int grd = int((numel + blk - 1) / blk);
+                    k_nb_f16_to_f32<<<grd, blk, 0, stream>>>(s.f16_ptr, s.f32_master, numel);
+                    cudaMemsetAsync(s.exp_avg,    0, size_t(numel) * sizeof(float), stream);
+                    cudaMemsetAsync(s.exp_avg_sq, 0, size_t(numel) * sizeof(float), stream);
+                }
                 int idx = (int) params.size();
                 params.push_back(s);
                 return idx;
@@ -2806,39 +2981,45 @@ struct nemochonk_baton_state {
                     }
                 }
             }
-            // Build single-launch multi-tensor chunk worklist (864 launches -> 1 launch!)
-            std::vector<nb_param_chunk> h_chunks;
-            constexpr int64_t CHUNK_Q4 = 32768; // 131K floats/block -> ~4,500 blocks across 593.6M params!
-            for (const auto & s : params) {
-                const int64_t n4 = s.numel >> 2;
-                if (n4 == 0) {
-                    h_chunks.push_back({s.f32_master, s.f16_ptr, s.grad, s.exp_avg, s.exp_avg_sq, 0, 0, s.numel});
-                } else {
-                    for (int64_t q = 0; q < n4; q += CHUNK_Q4) {
-                        h_chunks.push_back({s.f32_master, s.f16_ptr, s.grad, s.exp_avg, s.exp_avg_sq, q, std::min(n4, q + CHUNK_Q4), s.numel});
-                    }
-                }
-            }
-            n_param_chunks = (int) h_chunks.size();
-            auto * d_ch = b_param_chunks.ensure<nb_param_chunk>(std::max(1, n_param_chunks));
-            if (d_ch && n_param_chunks > 0) {
-                cudaMemcpyAsync(d_ch, h_chunks.data(), size_t(n_param_chunks) * sizeof(nb_param_chunk), cudaMemcpyHostToDevice, stream);
-            }
+            has_opt_state = need_opt_state;
+            rebuild_chunks();
             cached_lora_ver = m.lora_version;
             opt_step = 0;
             grads_are_zero = true;
-        } else if (reset_opt || m.lora_version != cached_lora_ver) {
-            for (auto & s : params) {
-                const int blk = 256;
-                const int grd = int((s.numel + blk - 1) / blk);
-                k_nb_f16_to_f32<<<grd, blk, 0, stream>>>(s.f16_ptr, s.f32_master, s.numel);
-                if (reset_opt) {
+        } else {
+            if (need_opt_state && !has_opt_state) {
+                for (auto & s : params) {
+                    if (cudaMalloc(&s.f32_master, size_t(s.numel) * sizeof(float)) != cudaSuccess ||
+                        cudaMalloc(&s.exp_avg,    size_t(s.numel) * sizeof(float)) != cudaSuccess ||
+                        cudaMalloc(&s.exp_avg_sq, size_t(s.numel) * sizeof(float)) != cudaSuccess) {
+                        free_params();
+                        return false;
+                    }
+                    const int blk = 256;
+                    const int grd = int((s.numel + blk - 1) / blk);
+                    k_nb_f16_to_f32<<<grd, blk, 0, stream>>>(s.f16_ptr, s.f32_master, s.numel);
                     cudaMemsetAsync(s.exp_avg,    0, size_t(s.numel) * sizeof(float), stream);
                     cudaMemsetAsync(s.exp_avg_sq, 0, size_t(s.numel) * sizeof(float), stream);
                 }
+                has_opt_state = true;
+                rebuild_chunks();
+                opt_step = 0;
+                cached_lora_ver = m.lora_version;
+            } else if (reset_opt || m.lora_version != cached_lora_ver) {
+                if (has_opt_state) {
+                    for (auto & s : params) {
+                        const int blk = 256;
+                        const int grd = int((s.numel + blk - 1) / blk);
+                        k_nb_f16_to_f32<<<grd, blk, 0, stream>>>(s.f16_ptr, s.f32_master, s.numel);
+                        if (reset_opt) {
+                            cudaMemsetAsync(s.exp_avg,    0, size_t(s.numel) * sizeof(float), stream);
+                            cudaMemsetAsync(s.exp_avg_sq, 0, size_t(s.numel) * sizeof(float), stream);
+                        }
+                    }
+                }
+                if (reset_opt) opt_step = 0;
+                cached_lora_ver = m.lora_version;
             }
-            if (reset_opt) opt_step = 0;
-            cached_lora_ver = m.lora_version;
         }
         return true;
     }
@@ -3247,15 +3428,15 @@ static bool nb_run_episode(
     const int max_r_exp   = 32;
     const int LM_CHUNK    = fast_tc ? 128 : 16;
 
-    // Cache S_in_layers across ALL legs when total footprint <= 6.5 GiB (eliminates pass2a up to N=4096!)
+    // Cache S_in_layers across ALL legs when total footprint <= 2.5 GiB (fits <= 90 GiB UMA alongside mmproj + 512K KV!)
+    const size_t s_cache_cap = (std::getenv("NB_S_CACHE_MB") ? size_t(std::atoi(std::getenv("NB_S_CACHE_MB"))) : size_t(2560)) << 20;
     const size_t one_leg_S_elems = size_t(m.n_layer) * Tmax * 3 * D;
     const size_t all_legs_S_bytes = size_t(n_legs) * one_leg_S_elems * sizeof(float);
-    const bool cache_all_legs = do_backward && (all_legs_S_bytes <= (size_t(6656) << 20));
+    const bool cache_all_legs = do_backward && (all_legs_S_bytes <= s_cache_cap);
     const size_t S_in_alloc_legs = cache_all_legs ? size_t(n_legs) : 1;
     const size_t S_in_need_bytes = S_in_alloc_legs * one_leg_S_elems * sizeof(float);
-    // Prevent cross-shape UMA high-watermark stacking (e.g. g=4x1024 mc_* + T=4096 S_in_layers > 90 GiB!)
-    // 10300 MiB fits BOTH legs of g=4x1024 (S_in=3840 + mc=6200 = 10040 MiB) while keeping peak UMA <= 89 GiB!
-    const size_t unified_cache_cap = size_t(10300) << 20;
+    // Keep unified Baton cache <= 4.0 GiB by default so total system UMA stays <= 90 GiB even with mmproj + -np 8 -c 524288!
+    const size_t unified_cache_cap = (std::getenv("NB_CACHE_MB") ? size_t(std::atoi(std::getenv("NB_CACHE_MB"))) : size_t(4096)) << 20;
     const size_t cur_mc_cap = st.b_mc_uexp.cap + st.b_mc_oexp.cap + st.b_mc_sh_u.cap + st.b_mc_lat.cap +
         st.b_mc_latout.cap + st.b_mc_rids.cap + st.b_mc_rw.cap + st.b_mc_rwraw.cap + st.b_mc_rwsum.cap +
         st.b_mc_offsets.cap + st.b_mc_sorted_te.cap + st.b_mc_tiles.cap + st.b_mc_n_tiles.cap +
@@ -3537,29 +3718,15 @@ static bool nb_run_episode(
             const float one = 1.0f, zero = 0.0f, wsc = 1.0f / std::sqrt(float(ih * id));
             nb_launch_f32_to_bf16(idx_ln, bf16_tmp, nx, stream);
             cublasGemmEx(cb, CUBLAS_OP_T, CUBLAS_OP_N, ih * id, T, D, &one, L.idx_wq_b, CUDA_R_16BF, D, bf16_tmp, CUDA_R_16BF, D, &zero, idx_q, CUDA_R_32F, ih * id, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
-            nb_launch_f32_to_bf16(x_a, bf16_tmp, nx, stream);
-            cublasGemmEx(cb, CUBLAS_OP_T, CUBLAS_OP_N, ih, T, D, &wsc, L.idx_proj, CUDA_R_16BF, D, bf16_tmp, CUDA_R_16BF, D, &zero, idx_w, CUDA_R_32F, ih, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+            // blk.{il}.indexer.proj.weight is GGML_TYPE_F32 (not BF16!)
+            cublasGemmEx(cb, CUBLAS_OP_T, CUBLAS_OP_N, ih, T, D, &wsc, L.idx_proj, CUDA_R_32F, D, x_a, CUDA_R_32F, D, &zero, idx_w, CUDA_R_32F, ih, CUBLAS_COMPUTE_32F_PEDANTIC, CUBLAS_GEMM_DEFAULT);
         } else {
             nemochonk_rl_exact_bf16_mm(L.idx_wq_b, idx_ln, idx_q, ih * id, T, D, D, D, ih * id, 1.0f, 0.0f, stream);
-            nemochonk_rl_exact_bf16_mm(L.idx_proj, x_a, idx_w, ih, T, D, D, D, ih, 1.0f / std::sqrt(float(ih * id)), 0.0f, stream);
+            nemochonk_rl_exact_f32_mm(reinterpret_cast<const float *>(L.idx_proj), x_a, idx_w, ih, T, D, D, D, ih, 1.0f / std::sqrt(float(ih * id)), 0.0f, stream);
         }
         const float * k_all_mi = idx_k_all + size_t(mi) * N * id;
-        k_nb_indexer_scores<<<dim3(N_kv_cur, T), 32, 0, stream>>>(idx_q, k_all_mi, idx_w, idx_scores, T, N_kv_cur, p0);
-        // Select exact top-K indices per token on host (only triggered when seq_len > 2048!)
-        std::vector<float> h_sc(size_t(T) * N_kv_cur);
-        std::vector<int32_t> h_tk(size_t(T) * K_sp);
-        CUDA_CHECK(cudaMemcpyAsync(h_sc.data(), idx_scores, h_sc.size() * sizeof(float), cudaMemcpyDeviceToHost, stream));
-        CUDA_CHECK(cudaStreamSynchronize(stream));
-        std::vector<int32_t> ord(N_kv_cur);
-        for (int t = 0; t < T; ++t) {
-            for (int j = 0; j < N_kv_cur; ++j) ord[j] = j;
-            const float * sr = h_sc.data() + size_t(t) * N_kv_cur;
-            std::nth_element(ord.begin(), ord.begin() + K_sp, ord.end(), [&](int a, int b) {
-                return (sr[a] != sr[b]) ? (sr[a] > sr[b]) : (a < b);
-            });
-            std::copy(ord.begin(), ord.begin() + K_sp, h_tk.begin() + size_t(t) * K_sp);
-        }
-        CUDA_CHECK(cudaMemcpyAsync(dst_tk, h_tk.data(), h_tk.size() * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+        k_nb_indexer_scores<<<dim3((N_kv_cur + 63) / 64, T), dim3(32, 8), 0, stream>>>(idx_q, k_all_mi, idx_w, idx_scores, T, N_kv_cur, p0);
+        k_nb_sparse_topk_radix<<<T, 256, 0, stream>>>(idx_scores, dst_tk, T, N_kv_cur, p0, K_sp);
         return dst_tk;
     };
 
@@ -4550,7 +4717,7 @@ bool ggml_cuda_nemochonk_rl_baton_step(
     auto & st = get_nb_state();
     std::lock_guard<std::mutex> lk(st.mu);
 
-    if (!st.sync_params(*model, cfg->reset_opt != 0, stream)) {
+    if (!st.sync_params(*model, cfg->reset_opt != 0, cfg->do_step != 0, stream)) {
         snprintf(out->err, sizeof(out->err), "failed to sync/allocate NemoChonk FP32 LoRA optimizer state");
         return false;
     }
@@ -4693,10 +4860,11 @@ bool ggml_cuda_nemochonk_rl_baton_step(
         }
     }
 
-    // Global grad norm check + single-launch multi-tensor float4 FP32 AdamW step + in-place FP16 sync
+    // Global grad norm check (computed even when do_step==0 so external coordinators see exact local_grad_norm!)
+    // + optional single-launch multi-tensor float4 FP32 AdamW step + in-place FP16 sync
     double grad_norm = 0.0;
     int32_t found_inf = 0;
-    if (cfg->do_step && !st.params.empty()) {
+    if (!st.params.empty()) {
         const auto t_opt0 = std::chrono::steady_clock::now();
         CUDA_CHECK(cudaMemsetAsync(st.d_norm_sq,   0, sizeof(float),   stream));
         CUDA_CHECK(cudaMemsetAsync(st.d_found_inf, 0, sizeof(int32_t), stream));
@@ -4717,44 +4885,60 @@ bool ggml_cuda_nemochonk_rl_baton_step(
         CUDA_CHECK(cudaStreamSynchronize(stream));
         grad_norm = std::sqrt(double(h_norm_sq));
 
-        if (!found_inf) {
-            st.opt_step += 1;
-            const double b1 = cfg->beta1 > 0.0f ? double(cfg->beta1) : 0.9;
-            const double b2 = cfg->beta2 > 0.0f ? double(cfg->beta2) : 0.95;
-            const float bc1_inv = float(1.0 / (1.0 - std::pow(b1, double(st.opt_step))));
-            const float bc2_inv = float(1.0 / (1.0 - std::pow(b2, double(st.opt_step))));
-            const float eps = cfg->eps > 0.0f ? cfg->eps : 1e-8f;
-            float clip = 1.0f;
-            if (cfg->max_grad_norm > 0.0f && grad_norm > double(cfg->max_grad_norm)) {
-                clip = float(double(cfg->max_grad_norm) / (grad_norm + 1e-12));
-            }
-            const float eff_scale = inv_scale * clip;
-            const float decay = 1.0f - cfg->lr * cfg->weight_decay;
-            if (d_ch && st.n_param_chunks > 0) {
-                k_nb_adamw_f32_to_f16_multi<<<st.n_param_chunks, 256, 0, stream>>>(
-                    d_ch, st.n_param_chunks, cfg->lr, float(b1), float(b2), eps, decay,
-                    bc1_inv, bc2_inv, eff_scale);
-            } else {
-                for (auto & s : st.params) {
-                    const int64_t n4 = (s.numel + 3) >> 2;
-                    const int grd = std::min(2048, std::max(1, int((n4 + 255) / 256)));
-                    k_nb_adamw_f32_to_f16_vec4<<<grd, 256, 0, stream>>>(
-                        s.f32_master, s.f16_ptr, s.grad, s.exp_avg, s.exp_avg_sq, s.numel,
-                        cfg->lr, float(b1), float(b2), eps, decay,
-                        bc1_inv, bc2_inv, eff_scale);
+        if (cfg->do_step) {
+            if (!found_inf) {
+                st.opt_step += 1;
+                const double b1 = cfg->beta1 > 0.0f ? double(cfg->beta1) : 0.9;
+                const double b2 = cfg->beta2 > 0.0f ? double(cfg->beta2) : 0.95;
+                const float bc1_inv = float(1.0 / (1.0 - std::pow(b1, double(st.opt_step))));
+                const float bc2_inv = float(1.0 / (1.0 - std::pow(b2, double(st.opt_step))));
+                const float eps = cfg->eps > 0.0f ? cfg->eps : 1e-8f;
+                float clip = 1.0f;
+                if (cfg->max_grad_norm > 0.0f && grad_norm > double(cfg->max_grad_norm)) {
+                    clip = float(double(cfg->max_grad_norm) / (grad_norm + 1e-12));
                 }
+                const float eff_scale = inv_scale * clip;
+                const float decay = 1.0f - cfg->lr * cfg->weight_decay;
+                if (d_ch && st.n_param_chunks > 0) {
+                    k_nb_adamw_f32_to_f16_multi<<<st.n_param_chunks, 256, 0, stream>>>(
+                        d_ch, st.n_param_chunks, cfg->lr, float(b1), float(b2), eps, decay,
+                        bc1_inv, bc2_inv, eff_scale);
+                } else {
+                    for (auto & s : st.params) {
+                        const int64_t n4 = (s.numel + 3) >> 2;
+                        const int grd = std::min(2048, std::max(1, int((n4 + 255) / 256)));
+                        k_nb_adamw_f32_to_f16_vec4<<<grd, 256, 0, stream>>>(
+                            s.f32_master, s.f16_ptr, s.grad, s.exp_avg, s.exp_avg_sq, s.numel,
+                            cfg->lr, float(b1), float(b2), eps, decay,
+                            bc1_inv, bc2_inv, eff_scale);
+                    }
+                }
+                st.grads_are_zero = true;
+                CUDA_CHECK(cudaStreamSynchronize(stream));
+                if (std::getenv("NB_PROFILE") && std::getenv("NB_PROFILE")[0] == '1') {
+                    const double opt_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_opt0).count();
+                    fprintf(stderr, "[nb-prof-opt] grad_norm+adamw=%.1f ms (chunks=%d)\n", opt_ms, st.n_param_chunks);
+                }
+            } else {
+                st.zero_grads(stream);
             }
-            st.grads_are_zero = true;
-            CUDA_CHECK(cudaStreamSynchronize(stream));
-            if (std::getenv("NB_PROFILE") && std::getenv("NB_PROFILE")[0] == '1') {
-                const double opt_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_opt0).count();
-                fprintf(stderr, "[nb-prof-opt] grad_norm+adamw=%.1f ms (chunks=%d)\n", opt_ms, st.n_param_chunks);
-            }
-        } else {
-            st.zero_grads(stream);
         }
     } else {
         CUDA_CHECK(cudaStreamSynchronize(stream));
+    }
+
+    // Release large N-proportional transient buffers after long-context baton_step so rollout has maximum UMA headroom.
+    if (st.b_idx_topk_all.cap > 0 || st.b_H_legs.cap > (size_t(512) << 20)) {
+        st.b_idx_k_all.release(); st.b_idx_q.release(); st.b_idx_w.release();
+        st.b_idx_ln.release(); st.b_idx_scores.release(); st.b_idx_topk.release(); st.b_idx_topk_all.release();
+        st.b_H_legs.release(); st.b_conv_legs.release();
+        st.b_K_all.release(); st.b_V_all.release(); st.b_dK_all.release(); st.b_dV_all.release();
+        st.b_S_in_layers.release(); st.b_S_final_legs.release();
+        st.b_mc_uexp.release(); st.b_mc_oexp.release(); st.b_mc_sh_u.release(); st.b_mc_lat.release();
+        st.b_mc_latout.release(); st.b_mc_rids.release(); st.b_mc_rw.release(); st.b_mc_rwraw.release();
+        st.b_mc_rwsum.release(); st.b_mc_offsets.release(); st.b_mc_sorted_te.release(); st.b_mc_tiles.release();
+        st.b_mc_n_tiles.release(); st.b_mc_lora_tmp_up.release(); st.b_mc_lora_tmp_dn.release();
+        st.b_mc_mqa_q.release(); st.b_mc_mqa_O.release(); st.b_mc_mqa_LSE.release(); st.b_mc_mqa_att.release();
     }
 
     const double elapsed_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
@@ -4795,7 +4979,7 @@ bool ggml_cuda_nemochonk_rl_baton_fd_check(
     auto & st = get_nb_state();
     std::lock_guard<std::mutex> lk(st.mu);
 
-    if (!st.sync_params(*model, false, stream)) {
+    if (!st.sync_params(*model, false, false, stream)) {
         snprintf(out->err, sizeof(out->err), "sync_params failed");
         return false;
     }
@@ -4915,4 +5099,36 @@ bool ggml_cuda_nemochonk_rl_baton_fd_check(
     out->ok = 1;
     out->max_rel_err = max_rel;
     return true;
+}
+
+bool ggml_cuda_nemochonk_rl_baton_copy_grad(
+        ggml_backend_t backend,
+        const void   * f16_ptr,
+        float        * dst_host_f32,
+        int64_t        numel,
+        double       * out_loss_scale) {
+    if (!backend || !f16_ptr || !dst_host_f32 || numel <= 0) return false;
+    auto * ctx = reinterpret_cast<ggml_backend_cuda_context *>(backend->context);
+    ggml_cuda_set_device(ctx->device);
+    cudaStream_t stream = ctx->stream();
+
+    auto & st = get_nb_state();
+    std::lock_guard<std::mutex> lk(st.mu);
+    for (const auto & s : st.params) {
+        if (s.f16_ptr == f16_ptr && s.numel == numel && s.grad != nullptr) {
+            if (cudaMemcpyAsync(dst_host_f32, s.grad, size_t(numel) * sizeof(float), cudaMemcpyDeviceToHost, stream) != cudaSuccess) {
+                return false;
+            }
+            if (cudaStreamSynchronize(stream) != cudaSuccess) {
+                return false;
+            }
+            const float inv_ls = (st.loss_scale > 0.0f) ? (1.0f / st.loss_scale) : 1.0f;
+            if (inv_ls != 1.0f) {
+                for (int64_t i = 0; i < numel; ++i) dst_host_f32[i] *= inv_ls;
+            }
+            if (out_loss_scale) *out_loss_scale = double(st.loss_scale);
+            return true;
+        }
+    }
+    return false;
 }

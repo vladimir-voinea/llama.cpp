@@ -11,14 +11,24 @@
 #include <mma.h>
 #endif
 
-bool ggml_cuda_rl_exact_k_enabled() {
-    static int enabled = -1;
-    if (enabled < 0) {
+int ggml_cuda_rl_exact_k_mode() {
+    static int mode = -1;
+    if (mode < 0) {
         const char * e1 = std::getenv("RL_EXACT_K");
         const char * e2 = std::getenv("VOLTA_RL_EXACT_K");
-        enabled = ((e1 && e1[0] == '1') || (e2 && e2[0] == '1')) ? 1 : 0;
+        if (e1 && e1[0] == '2') {
+            mode = 2;
+        } else if ((e1 && e1[0] == '1') || (e2 && e2[0] == '1')) {
+            mode = 1;
+        } else {
+            mode = 0;
+        }
     }
-    return enabled != 0;
+    return mode;
+}
+
+bool ggml_cuda_rl_exact_k_enabled() {
+    return ggml_cuda_rl_exact_k_mode() != 0;
 }
 
 namespace {
@@ -218,6 +228,147 @@ static __global__ void k_nemochonk_exact_mxfp4_mm_id(
     const float sum = warp_sum_f32(acc);
     if (lane == 0) {
         Y[int64_t(t) * s2 + int64_t(e_idx) * s1 + row] = sum;
+    }
+}
+
+// Bit-exact expert-grouped MXFP4 MUL_MAT_ID for N >= 8 (prefill & /rl/teacher_lp):
+// Reads each active expert's MXFP4 weights ONCE per chunk of up to TM=8 routed tokens
+// while preserving the 100% bit-identical FP32 K-order FMA accumulation of k_nemochonk_exact_mxfp4_mm_id!
+static __global__ void k_nemochonk_group_ids_by_expert(
+        const int32_t * __restrict__ ids,
+        int32_t       * __restrict__ exp_off,  // [n_experts + 1]
+        int32_t       * __restrict__ exp_cur,  // [n_experts]
+        int32_t       * __restrict__ order,    // [n_tokens * n_used]
+        int n_experts, int n_used, int n_tokens, int64_t ids_s1) {
+    const int tid = threadIdx.x;
+    const int total = n_tokens * n_used;
+    for (int e = tid; e < n_experts; e += blockDim.x) {
+        exp_cur[e] = 0;
+    }
+    __syncthreads();
+    for (int i = tid; i < total; i += blockDim.x) {
+        const int t = i / n_used;
+        const int s = i - t * n_used;
+        const int e = ids[int64_t(t) * ids_s1 + s];
+        if (e >= 0 && e < n_experts) {
+            atomicAdd(&exp_cur[e], 1);
+        }
+    }
+    __syncthreads();
+    if (tid == 0) {
+        int sum = 0;
+        for (int e = 0; e < n_experts; ++e) {
+            exp_off[e] = sum;
+            const int c = exp_cur[e];
+            exp_cur[e] = sum;
+            sum += c;
+        }
+        exp_off[n_experts] = sum;
+    }
+    __syncthreads();
+    for (int i = tid; i < total; i += blockDim.x) {
+        const int t = i / n_used;
+        const int s = i - t * n_used;
+        const int e = ids[int64_t(t) * ids_s1 + s];
+        if (e >= 0 && e < n_experts) {
+            const int pos = atomicAdd(&exp_cur[e], 1);
+            order[pos] = i;
+        }
+    }
+}
+
+template <int NWARPS, int TM>
+__launch_bounds__(32 * NWARPS)
+static __global__ void k_nemochonk_exact_mxfp4_mm_id_grouped(
+        const uint8_t * __restrict__ W_bytes,
+        const float   * __restrict__ X,
+        const int32_t * __restrict__ exp_off,
+        const int32_t * __restrict__ order,
+        float         * __restrict__ Y,
+        int K, int M, int n_experts, int n_in_slots, int n_used,
+        size_t nb01, size_t nb02,
+        int64_t s11, int64_t s12,
+        int64_t s1, int64_t s2) {
+    const int row    = blockIdx.x * NWARPS + threadIdx.y;
+    const int exp_id = blockIdx.y;
+    if (row >= M || exp_id >= n_experts) return;
+
+    const int beg = exp_off[exp_id];
+    const int end = exp_off[exp_id + 1];
+    if (beg >= end) return;
+
+    const int lane = threadIdx.x;
+    const block_mxfp4 * w_row = reinterpret_cast<const block_mxfp4 *>(
+        W_bytes + size_t(exp_id) * nb02 + size_t(row) * nb01);
+    const int n_blocks = K >> 5;
+
+    for (int base = beg; base < end; base += TM) {
+        const int cnt = (end - base < TM) ? (end - base) : TM;
+        const float * x_ptrs[TM];
+        int t_arr[TM];
+        int s_arr[TM];
+        float acc[TM];
+#pragma unroll
+        for (int c = 0; c < TM; ++c) {
+            acc[c] = 0.0f;
+            if (c < cnt) {
+                const int item = order[base + c];
+                const int t = item / n_used;
+                const int s = item - t * n_used;
+                t_arr[c] = t;
+                s_arr[c] = s;
+                const int in_slot = (n_in_slots == 1) ? 0 : s;
+                x_ptrs[c] = X + int64_t(t) * s12 + int64_t(in_slot) * s11;
+            } else {
+                x_ptrs[c] = nullptr;
+                t_arr[c] = 0;
+                s_arr[c] = 0;
+            }
+        }
+
+        for (int ib = lane; ib < n_blocks; ib += 32) {
+            const block_mxfp4 blk = w_row[ib];
+            const float d = rl_e8m0_to_fp32_half(blk.e);
+            const int xoff = ib << 5;
+            if (cnt == TM) {
+                float bsum[TM];
+#pragma unroll
+                for (int c = 0; c < TM; ++c) bsum[c] = 0.0f;
+#pragma unroll
+                for (int j = 0; j < 16; ++j) {
+                    const uint8_t q = blk.qs[j];
+                    const float w0 = rl_mxfp4_val(q & 0xFu);
+                    const float w1 = rl_mxfp4_val(q >> 4);
+#pragma unroll
+                    for (int c = 0; c < TM; ++c) {
+                        const float * xb = x_ptrs[c] + xoff;
+                        bsum[c] = fmaf(w0, __ldg(&xb[j]),      bsum[c]);
+                        bsum[c] = fmaf(w1, __ldg(&xb[j + 16]), bsum[c]);
+                    }
+                }
+#pragma unroll
+                for (int c = 0; c < TM; ++c) acc[c] = fmaf(d, bsum[c], acc[c]);
+            } else {
+                for (int c = 0; c < cnt; ++c) {
+                    const float * xb = x_ptrs[c] + xoff;
+                    float bsum = 0.0f;
+#pragma unroll
+                    for (int j = 0; j < 16; ++j) {
+                        const uint8_t q = blk.qs[j];
+                        bsum = fmaf(rl_mxfp4_val(q & 0xFu), __ldg(&xb[j]),      bsum);
+                        bsum = fmaf(rl_mxfp4_val(q >> 4),   __ldg(&xb[j + 16]), bsum);
+                    }
+                    acc[c] = fmaf(d, bsum, acc[c]);
+                }
+            }
+        }
+
+        for (int c = 0; c < cnt; ++c) {
+            const float sum = warp_sum_f32(acc[c]);
+            if (lane == 0) {
+                Y[int64_t(t_arr[c]) * s2 + int64_t(s_arr[c]) * s1 + row] = sum;
+            }
+        }
     }
 }
 
@@ -467,7 +618,79 @@ void nemochonk_rl_exact_mxfp4_mm_id(
         int64_t s1, int64_t s2,
         cudaStream_t stream) {
     if (M <= 0 || n_used <= 0 || n_tokens <= 0 || K <= 0) return;
+    // RL_EXACT_K=2 fast-parity path: dispatch exact same 15-bit Split-BF16 WMMA grouped MXFP4 kernel used by baton_step!
+    const bool contig_ok = (s1 == M) && (s2 == int64_t(n_used) * M) &&
+        ((n_in_slots == 1) ? (s12 == K) : (s11 == K && s12 == int64_t(n_used) * K));
+    if (ggml_cuda_rl_exact_k_mode() == 2 && n_tokens >= 8 && (K % 128 == 0) &&
+            n_experts > 0 && n_experts <= 512 && int64_t(n_tokens) * n_used <= 65536 && contig_ok) {
+        static int32_t          * d_cnt  = nullptr;
+        static int32_t          * d_off  = nullptr;
+        static int32_t          * d_cur  = nullptr;
+        static int32_t          * d_ste  = nullptr;
+        static int32_t          * d_inv  = nullptr;
+        static nb_moe_tile_desc * d_tls  = nullptr;
+        static int32_t          * d_ntls = nullptr;
+        static int cap_exp = 0;
+        static int cap_e   = 0;
+        const int E = n_tokens * n_used;
+        if (n_experts > cap_exp) {
+            if (d_cnt)  cudaFree(d_cnt);
+            if (d_off)  cudaFree(d_off);
+            if (d_cur)  cudaFree(d_cur);
+            if (!d_ntls) cudaMalloc(&d_ntls, sizeof(int32_t));
+            cap_exp = std::max(n_experts, 512);
+            cudaMalloc(&d_cnt, size_t(cap_exp)     * sizeof(int32_t));
+            cudaMalloc(&d_off, size_t(cap_exp + 1) * sizeof(int32_t));
+            cudaMalloc(&d_cur, size_t(cap_exp)     * sizeof(int32_t));
+        }
+        if (E > cap_e) {
+            if (d_ste) cudaFree(d_ste);
+            if (d_inv) cudaFree(d_inv);
+            if (d_tls) cudaFree(d_tls);
+            cap_e = std::max(E, 8192);
+            const int cap_t = cap_exp + cap_e / 64 + 4;
+            cudaMalloc(&d_ste, size_t(cap_e) * sizeof(int32_t));
+            cudaMalloc(&d_inv, size_t(cap_e) * sizeof(int32_t));
+            cudaMalloc(&d_tls, size_t(cap_t) * sizeof(nb_moe_tile_desc));
+        }
+        const int max_tiles = (ids_s1 == n_used)
+            ? nemochonk_moe_sort_and_tile(ids, d_cnt, d_off, d_cur, d_ste, d_inv, d_tls, d_ntls, n_experts, n_used, n_tokens, stream)
+            : nemochonk_moe_sort_and_tile_strided(ids, d_cnt, d_off, d_cur, d_ste, d_inv, d_tls, d_ntls, n_experts, n_used, n_tokens, ids_s1, stream);
+        nemochonk_moe_mxfp4_grouped_fwd(
+            W_mxfp4, X_f32, d_ste, d_tls, d_ntls, max_tiles, Y_f32,
+            K, M, n_in_slots, n_used, nb01, nb02,
+            /*X_is_permuted=*/false, /*Y_is_permuted=*/false, stream);
+        return;
+    }
     constexpr int NWARPS = 4;
+    if (n_tokens >= 8 && n_experts > 0 && n_experts <= 1024 && int64_t(n_tokens) * n_used <= 65536) {
+        static int32_t * d_exp_off = nullptr;
+        static int32_t * d_exp_cur = nullptr;
+        static int32_t * d_order   = nullptr;
+        static int cap_exp = 0;
+        static int cap_ord = 0;
+        const int need_ord = n_tokens * n_used;
+        if (n_experts > cap_exp) {
+            if (d_exp_off) cudaFree(d_exp_off);
+            if (d_exp_cur) cudaFree(d_exp_cur);
+            cap_exp = std::max(n_experts, 512);
+            cudaMalloc(&d_exp_off, size_t(cap_exp + 1) * sizeof(int32_t));
+            cudaMalloc(&d_exp_cur, size_t(cap_exp) * sizeof(int32_t));
+        }
+        if (need_ord > cap_ord) {
+            if (d_order) cudaFree(d_order);
+            cap_ord = std::max(need_ord, 8192);
+            cudaMalloc(&d_order, size_t(cap_ord) * sizeof(int32_t));
+        }
+        k_nemochonk_group_ids_by_expert<<<1, 256, 0, stream>>>(
+            ids, d_exp_off, d_exp_cur, d_order, n_experts, n_used, n_tokens, ids_s1);
+        const dim3 block(32, NWARPS, 1);
+        const dim3 grid((unsigned int)((M + NWARPS - 1) / NWARPS), (unsigned int)n_experts, 1);
+        k_nemochonk_exact_mxfp4_mm_id_grouped<NWARPS, 8><<<grid, block, 0, stream>>>(
+            reinterpret_cast<const uint8_t *>(W_mxfp4), X_f32, d_exp_off, d_order, Y_f32,
+            K, M, n_experts, n_in_slots, n_used, nb01, nb02, s11, s12, s1, s2);
+        return;
+    }
     const dim3 block(32, NWARPS, 1);
     const dim3 grid((unsigned int)((M + NWARPS - 1) / NWARPS), (unsigned int)n_used, (unsigned int)n_tokens);
     k_nemochonk_exact_mxfp4_mm_id<NWARPS><<<grid, block, 0, stream>>>(
@@ -537,6 +760,39 @@ void nemochonk_bwd_mxfp4_dx_id(
 namespace {
 
 static constexpr int NB_MOE_BN = 64;
+
+// Strided-ids variant for ggml MUL_MAT_ID (where ids is a view of argsort with ids_s1 = 512 != n_used = 10)
+static __global__ void k_moe_count_experts_strided(
+        const int32_t * __restrict__ ids,
+        int32_t       * __restrict__ counts,
+        int n_tokens, int n_used, int64_t ids_s1, int n_experts) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    const int E = n_tokens * n_used;
+    if (i >= E) return;
+    const int t = i / n_used;
+    const int s = i - t * n_used;
+    const int e = ids[int64_t(t) * ids_s1 + s];
+    if (e >= 0 && e < n_experts) atomicAdd(&counts[e], 1);
+}
+
+static __global__ void k_moe_scatter_sort_strided(
+        const int32_t * __restrict__ ids,
+        int32_t       * __restrict__ cursor,
+        int32_t       * __restrict__ sorted_te,
+        int32_t       * __restrict__ inv_perm,
+        int n_tokens, int n_used, int64_t ids_s1, int n_experts) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    const int E = n_tokens * n_used;
+    if (i >= E) return;
+    const int t = i / n_used;
+    const int s = i - t * n_used;
+    const int e = ids[int64_t(t) * ids_s1 + s];
+    if (e >= 0 && e < n_experts) {
+        const int pos = atomicAdd(&cursor[e], 1);
+        sorted_te[pos] = i;
+        if (inv_perm) inv_perm[i] = pos;
+    }
+}
 
 static __global__ void k_moe_count_experts(
         const int32_t * __restrict__ ids,
@@ -1828,6 +2084,26 @@ static __global__ void k_nb_moe_reduce_bwd_perm(
 }
 
 } // namespace
+
+int nemochonk_moe_sort_and_tile_strided(
+        const int32_t    * ids,
+        int32_t          * exp_counts,
+        int32_t          * exp_offsets,
+        int32_t          * exp_cursor,
+        int32_t          * sorted_te,
+        int32_t          * inv_perm,
+        nb_moe_tile_desc * tiles,
+        int32_t          * d_n_tiles,
+        int n_experts, int n_used, int n_tokens, int64_t ids_s1,
+        cudaStream_t stream) {
+    const int E = n_tokens * n_used;
+    const int max_tiles = std::min(E, n_experts) + E / NB_MOE_BN + 1;
+    cudaMemsetAsync(exp_counts, 0, size_t(n_experts) * sizeof(int32_t), stream);
+    k_moe_count_experts_strided<<<(E + 255) / 256, 256, 0, stream>>>(ids, exp_counts, n_tokens, n_used, ids_s1, n_experts);
+    k_moe_prefix_and_tiles<<<1, 512, 0, stream>>>(exp_counts, exp_offsets, exp_cursor, tiles, d_n_tiles, n_experts);
+    k_moe_scatter_sort_strided<<<(E + 255) / 256, 256, 0, stream>>>(ids, exp_cursor, sorted_te, inv_perm, n_tokens, n_used, ids_s1, n_experts);
+    return max_tiles;
+}
 
 int nemochonk_moe_sort_and_tile(
         const int32_t    * ids,

@@ -93,6 +93,7 @@ struct llama_context {
     bool  eval_rl_target_logprobs(const int32_t * batch_idxs, const llama_token * tgt_toks, int32_t n_queries, float * lp_out);
     bool  rl_baton_step(const llama_rl_baton_episode * episodes, int32_t n_episodes, const llama_rl_baton_step_cfg * cfg, llama_rl_baton_step_result * out);
     bool  rl_baton_fd_check(const llama_rl_baton_episode * ep, int32_t leg_len, float fd_eps, llama_rl_baton_fd_result * out);
+    bool  rl_baton_export_grads_gguf(const char * path_out, double * out_grad_norm, int32_t * out_found_inf, int32_t * out_n_tensors, char * err_buf, size_t err_cap);
 
     float * get_embeddings();
     float * get_embeddings_ith(int32_t i);
