@@ -22,7 +22,11 @@ Keep every customization strictly isolated in linear, topic-scoped commits on to
 3. **`hw/gb10-sm121`** — GB10 `sm_121a` NemoChonk inference optimizations (`mmv-sm121-bf16p12.{cuh,cu}`, guarded by `cc >= GGML_CUDA_CC_BLACKWELL`):
    - **Lossless 12-bit BF16 weight packing (`SM121_BF16_PACK12=1`, default `MAX_M=4`):** automatic 3-mode axis selection (`GLOBAL` / `ROW` / `COL` exponent window to crush dead-ReLU² neuron escapes 84×–310×, 100.000% bit-identical BF16 reconstruction verified via `SM121_BF16_PACK12_VERIFY=1`, `0.15%` multi-escape fallback cutoff, lazy GPU cache evicted on `ggml_backend_cuda_buffer_free_buffer`).
    - **Draft-only asymmetric INT4 `G=64` `lm_head` (`MTP_DRAFT_LM_HEAD_Q4=1`):** tagged via `GGML_HINT_MTP_DRAFT_LM_HEAD` (`op_params[2] = 0x4D545034`) in `nemochonk.cpp` `draft == true`; cuts MTP draft `lm_head` from `1.61 GB -> 432 MiB` while keeping target trunk verification 100% bit-exact BF16 (`pack12`).
-4. **`baton/arch-nemochonk` (Phase 3)** — NemoChonk Baton RL backward (`MXFP4` MoE, GDP `r=3` Householder, DSA sparse-MQA) plugging into the exact same `llama_rl_baton_step` / `/rl/baton_step` dispatcher.
+4. **`baton/arch-nemochonk`** — Full 40-layer NemoChonk (`Mistral 5 Nano` 95B-A7B MXFP4) Baton RL backend plugging into `llama_rl_baton_step` / `/rl/baton_step`:
+   - `ggml/src/ggml-cuda/nemochonk-rl-ops.{cuh,cu}`: `RL_EXACT_K=1` batch-invariant BF16/F32/MXFP4/F16 exact-K forward GEMMs (`0.00000000` `/rl/rollout` vs `/rl/teacher_lp` across dense + 3D routed-MoE LoRA + built-in MTP `k=2`), plus tiled BF16 `dX` and MXFP4 `dX_id` backward kernels.
+   - `ggml/src/ggml-cuda/nemochonk-rl-baton.{cuh,cu}`: 40L multi-leg reverse-mode Baton engine covering 3-stream mHC, 32× `r=3` Householder GDP (`conv1d+silu`, per-head `L2Norm`, 16-tok segment-checkpointed recurrence with cross-leg `H_state`/`dH_carry`/`conv_state`/`dconv_carry`), 8× DSA Sparse-MQA (`H=16, H_kv=1, Hd=256, NoPE`, Lightning Indexer `top_k=2048`), 4× Dense soft-tanh `ReLU²` (`limit=16`), 28× MoE (`512` MXFP4 experts `top_k=10`, shared expert, latent `768`, exact smooth sigmoid-router backward, 3D FP16 expert LoRA `r_exp`), 262,144-vocab chunked FP32 TIS/OPD LM-head, and FP32 AdamW + in-place FP16 sync.
+   - `include/llama.h`, `src/llama-adapter.cpp`, `src/llama-context.cpp`, `tools/server/server-context.cpp`: `llama_adapter_lora_init_rl_ext(..., r_exp, ...)` and `/rl/lora/init` `"r_exp"` supporting 864 dense + 3D routed-MoE LoRA tensors + in-place 3D reload/export.
+   - `scripts/test_m3_nemochonk_baton.py`: end-to-end M1+M2+M3 verification suite.
 
 ## Rebase Workflow (New Upstream Release)
 
@@ -55,5 +59,7 @@ cmake --build build --target llama-server -j2
 ```
 
 ## Mandatory Post-Rebase Verification Gates
-- **Production Inference (no `VOLTA_RL_EXACT_K`):** `gate.py --skip-needles` -> `GATE GREEN` (5/5).
-- **Baton RL Parity (`VOLTA_RL_EXACT_K=1`):** `test_m3_baton_step.py` -> 52L FD `max_rel_err < 5e-3`, DFlash-2 & `B != 0` LoRA `rollout` vs `teacher_lp` **`0.00000000`**, 10-step live RL convergence, `VmSwap = 0`.
+- **Production Inference — Glimmer `gpu1` (no `VOLTA_RL_EXACT_K`):** `gate.py --skip-needles` -> `GATE GREEN` (5/5).
+- **Production Inference — NemoChonk `dgx5` (`SM121_BF16_PACK12=1 MTP_DRAFT_LM_HEAD_Q4=1`, no `RL_EXACT_K`):** `llama-bench -p 0 -n 128` `>= 26.0 tok/s`, `SM121_BF16_PACK12_VERIFY=1` `0` bit mismatches.
+- **Baton RL Parity — Glimmer (`VOLTA_RL_EXACT_K=1`):** `test_m3_baton_step.py` -> 52L FD `max_rel_err < 5e-3`, DFlash-2 & `B != 0` LoRA `rollout` vs `teacher_lp` **`0.00000000`**, 10-step live RL convergence, `VmSwap = 0`.
+- **Baton RL Parity — NemoChonk (`RL_EXACT_K=1`):** `test_m3_nemochonk_baton.py` -> 7-subsystem 40L 3-leg FD `max_rel_err < 5e-3`, 864-tensor dense+3D-MoE `B != 0` + MTP `rollout` vs `teacher_lp` **`0.00000000`**, 10-step `g=4` live RL convergence, GGUF export/load round-trip **`0.00000000`**, `VmSwap = 0`.

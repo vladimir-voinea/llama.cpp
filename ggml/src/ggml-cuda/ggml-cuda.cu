@@ -27,6 +27,7 @@
 #include "ggml-cuda/mmv-sm121-bf16p12.cuh"
 #include "ggml-cuda/volta-rl-lse.cuh"
 #include "ggml-cuda/volta-rl-baton.cuh"
+#include "ggml-cuda/nemochonk-rl-baton.cuh"
 #include "ggml-cuda/count-equal.cuh"
 #include "ggml-cuda/cpy.cuh"
 #include "ggml-cuda/cross-entropy-loss.cuh"
@@ -4402,6 +4403,12 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_cuda_rl_baton_fd_check") == 0) {
         return (void *)ggml_cuda_rl_baton_fd_check;
+    }
+    if (strcmp(name, "ggml_cuda_nemochonk_rl_baton_step") == 0) {
+        return (void *)ggml_cuda_nemochonk_rl_baton_step;
+    }
+    if (strcmp(name, "ggml_cuda_nemochonk_rl_baton_fd_check") == 0) {
+        return (void *)ggml_cuda_nemochonk_rl_baton_fd_check;
     }
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
     if (strcmp(name, "ggml_cuda_volta_q4k_ensure_repacked") == 0) {

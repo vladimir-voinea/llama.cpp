@@ -772,6 +772,16 @@ extern "C" {
             uint64_t seed,
             enum ggml_type dtype);
 
+    // Extended RL LoRA init supporting 3D routed-MoE expert LoRAs (r_exp > 0) and hybrid SSM/shared/latent targets.
+    LLAMA_API struct llama_adapter_lora * llama_adapter_lora_init_rl_ext(
+            struct llama_model * model,
+            int32_t r_att,
+            int32_t r_ffn,
+            int32_t r_exp,
+            float alpha,
+            uint64_t seed,
+            enum ggml_type dtype);
+
     // Hot-swap LoRA weights from a GGUF LoRA file IN-PLACE into an existing adapter's buffers.
     // Device pointers remain invariant; increments adapter version.
     LLAMA_API bool llama_adapter_lora_reload_inplace(

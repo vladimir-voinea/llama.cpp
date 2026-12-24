@@ -547,8 +547,19 @@ llama_adapter_lora * llama_adapter_lora_init_rl(
         float alpha,
         uint64_t seed,
         enum ggml_type dtype) {
-    if (!model || (r_att <= 0 && r_ffn <= 0)) {
-        LLAMA_LOG_ERROR("%s: invalid args (r_att=%d, r_ffn=%d)\n", __func__, r_att, r_ffn);
+    return llama_adapter_lora_init_rl_ext(model, r_att, r_ffn, 0, alpha, seed, dtype);
+}
+
+llama_adapter_lora * llama_adapter_lora_init_rl_ext(
+        llama_model * model,
+        int32_t r_att,
+        int32_t r_ffn,
+        int32_t r_exp,
+        float alpha,
+        uint64_t seed,
+        enum ggml_type dtype) {
+    if (!model || (r_att <= 0 && r_ffn <= 0 && r_exp <= 0)) {
+        LLAMA_LOG_ERROR("%s: invalid args (r_att=%d, r_ffn=%d, r_exp=%d)\n", __func__, r_att, r_ffn, r_exp);
         return nullptr;
     }
     if (dtype != GGML_TYPE_F16 && dtype != GGML_TYPE_F32) {
@@ -560,10 +571,16 @@ llama_adapter_lora * llama_adapter_lora_init_rl(
     adapter->version = 1;
 
     static const char * k_att_projs[] = {
-        "attn_q.weight", "attn_k.weight", "attn_v.weight", "attn_gate.weight", "attn_output.weight"
+        "attn_q.weight", "attn_k.weight", "attn_v.weight", "attn_gate.weight", "attn_output.weight",
+        "ssm_alpha.weight", "ssm_beta.weight"
     };
     static const char * k_ffn_projs[] = {
-        "ffn_gate.weight", "ffn_up.weight", "ffn_down.weight"
+        "ffn_gate.weight", "ffn_up.weight", "ffn_down.weight",
+        "ffn_up_shexp.weight", "ffn_down_shexp.weight",
+        "ffn_latent_down.weight", "ffn_latent_up.weight"
+    };
+    static const char * k_exp_projs[] = {
+        "ffn_up_exps.weight", "ffn_down_exps.weight"
     };
 
     try {
@@ -571,10 +588,11 @@ llama_adapter_lora * llama_adapter_lora_init_rl(
             std::string name;
             const ggml_tensor * base_w;
             int32_t rank;
+            bool is_3d;
         };
         std::vector<target_spec> targets;
         const uint32_t n_layer = model->hparams.n_layer();
-        targets.reserve((size_t)n_layer * 8);
+        targets.reserve((size_t)n_layer * 12);
 
         for (uint32_t il = 0; il < n_layer; ++il) {
             if (r_att > 0) {
@@ -582,7 +600,7 @@ llama_adapter_lora * llama_adapter_lora_init_rl(
                     const std::string tname = format("blk.%u.%s", il, p);
                     const ggml_tensor * w = model->get_tensor(tname.c_str());
                     if (w && w->ne[2] == 1 && w->ne[3] == 1) {
-                        targets.push_back({tname, w, r_att});
+                        targets.push_back({tname, w, r_att, false});
                     }
                 }
             }
@@ -591,7 +609,16 @@ llama_adapter_lora * llama_adapter_lora_init_rl(
                     const std::string tname = format("blk.%u.%s", il, p);
                     const ggml_tensor * w = model->get_tensor(tname.c_str());
                     if (w && w->ne[2] == 1 && w->ne[3] == 1) {
-                        targets.push_back({tname, w, r_ffn});
+                        targets.push_back({tname, w, r_ffn, false});
+                    }
+                }
+            }
+            if (r_exp > 0) {
+                for (const char * p : k_exp_projs) {
+                    const std::string tname = format("blk.%u.%s", il, p);
+                    const ggml_tensor * w = model->get_tensor(tname.c_str());
+                    if (w && w->ne[2] > 1 && w->ne[3] == 1) {
+                        targets.push_back({tname, w, r_exp, true});
                     }
                 }
             }
@@ -625,12 +652,16 @@ llama_adapter_lora * llama_adapter_lora_init_rl(
         for (const auto & tg : targets) {
             auto * buft = ggml_backend_buffer_get_type(tg.base_w->buffer);
             ggml_context * dev_ctx = ctx_for_buft(buft);
-            // llama.cpp build_lora_mm convention:
-            //   base_w has shape [in_f, out_f] (ne[0]=in_f, ne[1]=out_f)
-            //   lora_a has shape [in_f, rank]  (ne[0]=in_f, ne[1]=rank)
-            //   lora_b has shape [rank, out_f] (ne[0]=rank, ne[1]=out_f)
-            ggml_tensor * ta = ggml_new_tensor_2d(dev_ctx, dtype, tg.base_w->ne[0], tg.rank);
-            ggml_tensor * tb = ggml_new_tensor_2d(dev_ctx, dtype, tg.rank, tg.base_w->ne[1]);
+            // llama.cpp build_lora_mm / build_lora_mm_id convention:
+            //   base_w has shape [in_f, out_f] (or [in_f, out_f, n_exp] for 3D MoE experts)
+            //   lora_a has shape [in_f, rank]  (or [in_f, rank, n_exp])
+            //   lora_b has shape [rank, out_f] (or [rank, out_f, n_exp])
+            ggml_tensor * ta = tg.is_3d
+                ? ggml_new_tensor_3d(dev_ctx, dtype, tg.base_w->ne[0], tg.rank, tg.base_w->ne[2])
+                : ggml_new_tensor_2d(dev_ctx, dtype, tg.base_w->ne[0], tg.rank);
+            ggml_tensor * tb = tg.is_3d
+                ? ggml_new_tensor_3d(dev_ctx, dtype, tg.rank, tg.base_w->ne[1], tg.base_w->ne[2])
+                : ggml_new_tensor_2d(dev_ctx, dtype, tg.rank, tg.base_w->ne[1]);
             ggml_set_name(ta, (tg.name + ".lora_a").c_str());
             ggml_set_name(tb, (tg.name + ".lora_b").c_str());
             adapter->ab_map[tg.name] = llama_adapter_lora_weight(ta, tb);
@@ -737,7 +768,7 @@ bool llama_adapter_lora_reload_inplace(llama_adapter_lora * adapter, const char 
                 throw std::runtime_error("tensor '" + name + "' not present in target RL LoRA adapter");
             }
             ggml_tensor * dst = is_a ? it->second.a : it->second.b;
-            if (!dst || dst->ne[0] != cur->ne[0] || dst->ne[1] != cur->ne[1]) {
+            if (!dst || dst->ne[0] != cur->ne[0] || dst->ne[1] != cur->ne[1] || dst->ne[2] != cur->ne[2]) {
                 throw std::runtime_error("shape mismatch reloading '" + std::string(cur->name) + "'");
             }
 

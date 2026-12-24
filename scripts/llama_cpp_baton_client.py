@@ -103,6 +103,7 @@ class LlamaCppBatonClient:
         self,
         r_att: int = 32,
         r_ffn: int = 32,
+        r_exp: int = 0,
         alpha: Optional[float] = None,
         seed: int = 42,
         scale: float = 1.0,
@@ -111,6 +112,7 @@ class LlamaCppBatonClient:
         payload: Dict[str, Any] = {
             "r_att": int(r_att),
             "r_ffn": int(r_ffn),
+            "r_exp": int(r_exp),
             "seed": int(seed),
             "scale": float(scale),
             "dtype": dtype,

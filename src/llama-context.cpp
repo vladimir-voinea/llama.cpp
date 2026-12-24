@@ -5524,6 +5524,267 @@ static bool build_vb_model_desc(
     return true;
 }
 
+namespace {
+struct nb_layer_desc {
+    int is_recr;
+    int ffn_kind;
+    const void * w_bf16[13];
+    int          w_M[13];
+    int          w_K[13];
+    void *       lora_a[13];
+    void *       lora_b[13];
+    int          lora_r[13];
+    float        lora_scale[13];
+    const float * hc_attn_read;
+    const float * hc_attn_write;
+    const float * hc_attn_mix;
+    const float * attn_norm;
+    const float * hc_ffn_read;
+    const float * hc_ffn_write;
+    const float * hc_ffn_mix;
+    const float * ffn_norm;
+    const float * hc_moe_read;
+    const float * ffn_pre_exp_norm;
+    const float * ssm_conv1d;
+    const float * ssm_a;
+    const float * ssm_dt_b;
+    const float * ssm_norm;
+    const float * idx_q_norm;
+    const float * idx_q_norm_b;
+    const float * idx_k_norm;
+    const float * idx_k_norm_b;
+    const void  * idx_wq_b;
+    const void  * idx_wk;
+    const void  * idx_proj;
+    const float * ffn_gate_inp;
+    const float * ffn_exp_probs_b;
+    const float * ffn_routed_norm;
+    const void  * ffn_up_exps;
+    size_t        ffn_up_exps_nb1;
+    size_t        ffn_up_exps_nb2;
+    const void  * ffn_down_exps;
+    size_t        ffn_down_exps_nb1;
+    size_t        ffn_down_exps_nb2;
+    void *        exp_up_lora_a;
+    void *        exp_up_lora_b;
+    int           exp_up_lora_r;
+    float         exp_up_lora_scale;
+    void *        exp_down_lora_a;
+    void *        exp_down_lora_b;
+    int           exp_down_lora_r;
+    float         exp_down_lora_scale;
+    const float * cvec;
+};
+
+struct nb_model_desc {
+    int   n_layer;
+    int   D;
+    int   V;
+    int   n_stream;
+    int   H_mqa;
+    int   Hd_mqa;
+    int   idx_n_head;
+    int   idx_head_dim;
+    int   idx_top_k;
+    int   ssm_h;
+    int   ssm_d;
+    int   ssm_v;
+    int   ssm_r;
+    int   ssm_k_conv;
+    float ssm_decay_min;
+    int   n_expert;
+    int   n_expert_used;
+    int   moe_latent;
+    int   moe_ff;
+    int   dense_ff;
+    float expert_w_scale;
+    int   expert_w_norm;
+    int   router_bias_on_logits;
+    float rms_eps;
+    float ln_eps;
+    float relu_clamp;
+    const void  * tok_embd_bf16;
+    const float * hc_head_read;
+    const float * output_norm;
+    const void  * output_w_bf16;
+    uint64_t lora_version;
+    const nb_layer_desc * layers;
+};
+} // namespace
+
+static bool build_nb_model_desc(
+        const llama_model & model,
+        const llama_adapter_loras * loras,
+        const llama_adapter_cvec * cvec,
+        std::vector<nb_layer_desc> & layer_descs,
+        nb_model_desc & out_desc,
+        llama_adapter_lora *& out_active_lora,
+        char * err_buf,
+        size_t err_cap)
+{
+    out_active_lora = nullptr;
+    if (!model.tok_embd || model.tok_embd->type != GGML_TYPE_BF16 ||
+        !model.output || model.output->type != GGML_TYPE_BF16 ||
+        !model.output_norm || !model.hc_head_read) {
+        snprintf(err_buf, err_cap, "NemoChonk Baton RL requires BF16 tok_embd/output + F32 norms");
+        return false;
+    }
+
+    float active_scale = 0.0f;
+    if (loras) {
+        for (const auto & kv : *loras) {
+            if (kv.first && kv.second != 0.0f) {
+                out_active_lora = kv.first;
+                active_scale    = kv.second;
+                break;
+            }
+        }
+    }
+
+    const int n_layer = (int) model.hparams.n_layer();
+    layer_descs.assign((size_t) n_layer, nb_layer_desc{});
+
+    int dense_ff = 0, moe_ff = 0, n_exp_used = 0;
+
+    for (int il = 0; il < n_layer; ++il) {
+        const auto & L = model.layers[il];
+        auto & D = layer_descs[il];
+        D.is_recr  = model.hparams.is_recr(il) ? 1 : 0;
+        D.ffn_kind = L.ffn_norm ? (L.ffn_up_exps ? 2 : 1) : 0;
+
+        if (D.ffn_kind == 1 && dense_ff == 0) dense_ff = (int) model.hparams.n_ff(il);
+        if (D.ffn_kind == 2 && moe_ff == 0) {
+            moe_ff     = (int) model.hparams.n_ff_exp(il);
+            n_exp_used = (int) model.hparams.n_expert_used(il);
+        }
+
+        ggml_tensor * ws[13] = {
+            L.wq, L.wk, L.wv, L.wg, L.wo,
+            L.ssm_alpha, L.ssm_beta,
+            L.ffn_up, L.ffn_down,
+            L.ffn_up_shexp, L.ffn_down_shexp,
+            L.ffn_latent_down, L.ffn_latent_up
+        };
+        for (int p = 0; p < 13; ++p) {
+            if (!ws[p]) continue;
+            if (ws[p]->type != GGML_TYPE_BF16) {
+                snprintf(err_buf, err_cap, "NemoChonk layer %d proj %d is not BF16", il, p);
+                return false;
+            }
+            D.w_bf16[p] = ws[p]->data;
+            D.w_K[p]    = (int) ws[p]->ne[0];
+            D.w_M[p]    = (int) ws[p]->ne[1];
+            if (out_active_lora) {
+                if (auto * lw = out_active_lora->get_weight(ws[p])) {
+                    if (lw->a && lw->b && lw->a->type == GGML_TYPE_F16 && lw->b->type == GGML_TYPE_F16) {
+                        D.lora_a[p]     = lw->a->data;
+                        D.lora_b[p]     = lw->b->data;
+                        D.lora_r[p]     = (int) lw->b->ne[0];
+                        D.lora_scale[p] = lw->get_scale(out_active_lora->alpha, active_scale);
+                    }
+                }
+            }
+        }
+
+        D.hc_attn_read  = (const float *) L.hc_attn_read->data;
+        D.hc_attn_write = (const float *) L.hc_attn_write->data;
+        D.hc_attn_mix   = (const float *) L.hc_attn_mix->data;
+        D.attn_norm     = (const float *) L.attn_norm->data;
+
+        if (D.ffn_kind > 0) {
+            D.hc_ffn_read  = (const float *) L.hc_ffn_read->data;
+            D.hc_ffn_write = (const float *) L.hc_ffn_write->data;
+            D.hc_ffn_mix   = (const float *) L.hc_ffn_mix->data;
+            D.ffn_norm     = (const float *) L.ffn_norm->data;
+        }
+        if (D.is_recr) {
+            D.ssm_conv1d = (const float *) L.ssm_conv1d->data;
+            D.ssm_a      = (const float *) L.ssm_a->data;
+            D.ssm_dt_b   = (const float *) L.ssm_dt_b->data;
+            D.ssm_norm   = (const float *) L.ssm_norm->data;
+        } else {
+            D.idx_q_norm   = (const float *) L.indexer_q_norm->data;
+            D.idx_q_norm_b = (const float *) L.indexer_q_norm_b->data;
+            D.idx_k_norm   = (const float *) L.indexer_k_norm->data;
+            D.idx_k_norm_b = (const float *) L.indexer_k_norm_b->data;
+            D.idx_wq_b     = L.indexer_attn_q_b->data;
+            D.idx_wk       = L.indexer_attn_k->data;
+            D.idx_proj     = L.indexer_proj->data;
+        }
+        if (D.ffn_kind == 2) {
+            D.hc_moe_read      = (const float *) L.hc_moe_read->data;
+            D.ffn_pre_exp_norm = (const float *) L.ffn_pre_exp_norm->data;
+            D.ffn_gate_inp     = (const float *) L.ffn_gate_inp->data;
+            D.ffn_exp_probs_b  = L.ffn_exp_probs_b ? (const float *) L.ffn_exp_probs_b->data : nullptr;
+            D.ffn_routed_norm  = (const float *) L.ffn_routed_norm->data;
+            if (L.ffn_up_exps->type != GGML_TYPE_MXFP4 || L.ffn_down_exps->type != GGML_TYPE_MXFP4) {
+                snprintf(err_buf, err_cap, "NemoChonk layer %d routed experts are not MXFP4", il);
+                return false;
+            }
+            D.ffn_up_exps       = L.ffn_up_exps->data;
+            D.ffn_up_exps_nb1   = L.ffn_up_exps->nb[1];
+            D.ffn_up_exps_nb2   = L.ffn_up_exps->nb[2];
+            D.ffn_down_exps     = L.ffn_down_exps->data;
+            D.ffn_down_exps_nb1 = L.ffn_down_exps->nb[1];
+            D.ffn_down_exps_nb2 = L.ffn_down_exps->nb[2];
+            if (out_active_lora) {
+                if (auto * lw = out_active_lora->get_weight(L.ffn_up_exps)) {
+                    if (lw->a && lw->b && lw->a->type == GGML_TYPE_F16 && lw->b->type == GGML_TYPE_F16) {
+                        D.exp_up_lora_a     = lw->a->data;
+                        D.exp_up_lora_b     = lw->b->data;
+                        D.exp_up_lora_r     = (int) lw->b->ne[0];
+                        D.exp_up_lora_scale = lw->get_scale(out_active_lora->alpha, active_scale);
+                    }
+                }
+                if (auto * lw = out_active_lora->get_weight(L.ffn_down_exps)) {
+                    if (lw->a && lw->b && lw->a->type == GGML_TYPE_F16 && lw->b->type == GGML_TYPE_F16) {
+                        D.exp_down_lora_a     = lw->a->data;
+                        D.exp_down_lora_b     = lw->b->data;
+                        D.exp_down_lora_r     = (int) lw->b->ne[0];
+                        D.exp_down_lora_scale = lw->get_scale(out_active_lora->alpha, active_scale);
+                    }
+                }
+            }
+        }
+        ggml_tensor * cv = cvec ? cvec->tensor_for(il) : nullptr;
+        D.cvec = (cv && cv->type == GGML_TYPE_F32) ? (const float *) cv->data : nullptr;
+    }
+
+    out_desc.n_layer       = n_layer;
+    out_desc.D             = (int) model.hparams.n_embd;
+    out_desc.V             = (int) model.vocab.n_tokens();
+    out_desc.n_stream      = (int) model.hparams.dsv4_hc_mult;
+    out_desc.H_mqa         = (int) model.hparams.n_head(0);
+    out_desc.Hd_mqa        = (int) model.hparams.n_embd_head_k();
+    out_desc.idx_n_head    = (int) model.hparams.indexer_n_head;
+    out_desc.idx_head_dim  = (int) model.hparams.indexer_head_size;
+    out_desc.idx_top_k     = (int) model.hparams.indexer_top_k;
+    out_desc.ssm_h         = (int) model.hparams.ssm_n_group;
+    out_desc.ssm_d         = (int) model.hparams.ssm_d_state;
+    out_desc.ssm_v         = (int) (model.hparams.ssm_d_inner / model.hparams.ssm_n_group);
+    out_desc.ssm_r         = (int) model.hparams.ssm_householder_count;
+    out_desc.ssm_k_conv    = (int) model.hparams.ssm_d_conv;
+    out_desc.ssm_decay_min = model.hparams.ssm_decay_min;
+    out_desc.n_expert      = (int) model.hparams.n_expert;
+    out_desc.n_expert_used = n_exp_used;
+    out_desc.moe_latent    = (int) model.hparams.moe_latent_size;
+    out_desc.moe_ff        = moe_ff;
+    out_desc.dense_ff      = dense_ff;
+    out_desc.expert_w_scale= model.hparams.expert_weights_scale;
+    out_desc.expert_w_norm = model.hparams.expert_weights_norm ? 1 : 0;
+    out_desc.router_bias_on_logits = model.hparams.router_bias_on_logits ? 1 : 0;
+    out_desc.rms_eps       = model.hparams.f_norm_rms_eps;
+    out_desc.ln_eps        = model.hparams.f_norm_eps;
+    out_desc.relu_clamp    = model.hparams.relu_clamp;
+    out_desc.tok_embd_bf16 = model.tok_embd->data;
+    out_desc.hc_head_read  = (const float *) model.hc_head_read->data;
+    out_desc.output_norm   = (const float *) model.output_norm->data;
+    out_desc.output_w_bf16 = model.output->data;
+    out_desc.lora_version  = out_active_lora ? out_active_lora->version : 0;
+    out_desc.layers        = layer_descs.data();
+    return true;
+}
+
 bool llama_context::rl_baton_step(
         const llama_rl_baton_episode * episodes,
         int32_t n_episodes,
@@ -5540,6 +5801,27 @@ bool llama_context::rl_baton_step(
         return false;
     }
     auto * reg = ggml_backend_dev_backend_reg(dev);
+
+    if (model.arch == LLM_ARCH_NEMOCHONK) {
+        using nb_step_fn_t = bool (*)(ggml_backend_t, const nb_model_desc *, const llama_rl_baton_episode *, int32_t, const llama_rl_baton_step_cfg *, llama_rl_baton_step_result *);
+        auto fn_step = reg ? (nb_step_fn_t) ggml_backend_reg_get_proc_address(reg, "ggml_cuda_nemochonk_rl_baton_step") : nullptr;
+        if (!fn_step) {
+            snprintf(out->err, sizeof(out->err), "ggml_cuda_nemochonk_rl_baton_step proc not found");
+            return false;
+        }
+        std::vector<nb_layer_desc> layer_descs;
+        nb_model_desc mdesc{};
+        llama_adapter_lora * active_lora = nullptr;
+        if (!build_nb_model_desc(model, loras.get(), cvec.get(), layer_descs, mdesc, active_lora, out->err, sizeof(out->err))) {
+            return false;
+        }
+        const bool ok = fn_step(backend, &mdesc, episodes, n_episodes, cfg, out);
+        if (ok && cfg && cfg->do_step && !out->found_inf && active_lora) {
+            active_lora->version += 1;
+        }
+        return ok;
+    }
+
     using step_fn_t = bool (*)(ggml_backend_t, const vb_model_desc *, const llama_rl_baton_episode *, int32_t, const llama_rl_baton_step_cfg *, llama_rl_baton_step_result *);
     auto fn_step = reg ? (step_fn_t) ggml_backend_reg_get_proc_address(reg, "ggml_cuda_rl_baton_step") : nullptr;
     if (!fn_step) {
@@ -5577,6 +5859,23 @@ bool llama_context::rl_baton_fd_check(
         return false;
     }
     auto * reg = ggml_backend_dev_backend_reg(dev);
+
+    if (model.arch == LLM_ARCH_NEMOCHONK) {
+        using nb_fd_fn_t = bool (*)(ggml_backend_t, const nb_model_desc *, const llama_rl_baton_episode *, int32_t, float, llama_rl_baton_fd_result *);
+        auto fn_fd = reg ? (nb_fd_fn_t) ggml_backend_reg_get_proc_address(reg, "ggml_cuda_nemochonk_rl_baton_fd_check") : nullptr;
+        if (!fn_fd) {
+            snprintf(out->err, sizeof(out->err), "ggml_cuda_nemochonk_rl_baton_fd_check proc not found");
+            return false;
+        }
+        std::vector<nb_layer_desc> layer_descs;
+        nb_model_desc mdesc{};
+        llama_adapter_lora * active_lora = nullptr;
+        if (!build_nb_model_desc(model, loras.get(), cvec.get(), layer_descs, mdesc, active_lora, out->err, sizeof(out->err))) {
+            return false;
+        }
+        return fn_fd(backend, &mdesc, ep, leg_len, fd_eps, out);
+    }
+
     using fd_fn_t = bool (*)(ggml_backend_t, const vb_model_desc *, const llama_rl_baton_episode *, int32_t, float, llama_rl_baton_fd_result *);
     auto fn_fd = reg ? (fd_fn_t) ggml_backend_reg_get_proc_address(reg, "ggml_cuda_rl_baton_fd_check") : nullptr;
     if (!fn_fd) {

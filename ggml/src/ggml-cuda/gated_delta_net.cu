@@ -1,5 +1,6 @@
 #include "gated_delta_net.cuh"
 #include "gated-delta-net-mma.cuh"
+#include "nemochonk-rl-ops.cuh"
 #include "ggml-cuda/common-context.cuh"
 #include "ggml-cuda/common-launch.cuh"
 #include "ggml-cuda/common-reduce.cuh"
@@ -433,6 +434,9 @@ static ggml_cuda_gdn_mma_args<T> ggml_cuda_gdn_mma_args_from_tensor(const ggml_t
 }
 
 bool ggml_cuda_gated_delta_net_prologue_supported(int device, const ggml_tensor * dst, const ggml_cuda_gated_delta_net_fused_cache & cache) {
+    if (ggml_cuda_rl_exact_k_enabled()) {
+        return false;
+    }
     const ggml_tensor * v = dst->src[2];
     if (v->ne[0] != 128 || dst->src[3]->ne[0] != 1 || ggml_get_op_params_i32(dst, 0) > 1) {
         return false;
@@ -592,24 +596,26 @@ static void ggml_cuda_op_gated_delta_net_t(
         return;
     }
 
-    if (!src_pend) {
-        ggml_cuda_gdn_mma_args<T> args = ggml_cuda_gdn_mma_args_from_tensor<T>(dst);
-        args.state_out = state_d;
-        if (ggml_cuda_gdn_mma_launch(ctx.device, args, stream)) {
-            return;
-        }
-    } else if (!rep.keep && rep.st[0] == nullptr) {
-        // the chunked kernels (not KDA) do not replay: replay the pending tokens into the state output, then
-        // run the new tokens from there in place (each thread reads and writes the same state elements)
-        ggml_cuda_gdn_mma_args<T> args = ggml_cuda_gdn_mma_args_from_tensor<T>(dst);
-        args.state     = state_d;
-        args.state_out = state_d;
-        if (ggml_cuda_gdn_mma_supported(ctx.device, args)) {
-            gdn_replay_args rep_only = rep;
-            rep_only.keep = true;
-            GDN_LAUNCH_N(false, false, true, 0, rep_only);
-            ggml_cuda_gdn_mma_launch(ctx.device, args, stream);
-            return;
+    if (!ggml_cuda_rl_exact_k_enabled()) {
+        if (!src_pend) {
+            ggml_cuda_gdn_mma_args<T> args = ggml_cuda_gdn_mma_args_from_tensor<T>(dst);
+            args.state_out = state_d;
+            if (ggml_cuda_gdn_mma_launch(ctx.device, args, stream)) {
+                return;
+            }
+        } else if (!rep.keep && rep.st[0] == nullptr) {
+            // the chunked kernels (not KDA) do not replay: replay the pending tokens into the state output, then
+            // run the new tokens from there in place (each thread reads and writes the same state elements)
+            ggml_cuda_gdn_mma_args<T> args = ggml_cuda_gdn_mma_args_from_tensor<T>(dst);
+            args.state     = state_d;
+            args.state_out = state_d;
+            if (ggml_cuda_gdn_mma_supported(ctx.device, args)) {
+                gdn_replay_args rep_only = rep;
+                rep_only.keep = true;
+                GDN_LAUNCH_N(false, false, true, 0, rep_only);
+                ggml_cuda_gdn_mma_launch(ctx.device, args, stream);
+                return;
+            }
         }
     }
 

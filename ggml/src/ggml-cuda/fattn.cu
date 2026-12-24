@@ -510,8 +510,9 @@ bool ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(const int cc, const ggml_
 static inline bool volta_rl_exact_k_fattn() {
     static int en = -1;
     if (en < 0) {
-        const char * e = std::getenv("VOLTA_RL_EXACT_K");
-        en = (e && e[0] == '1') ? 1 : 0;
+        const char * e1 = std::getenv("RL_EXACT_K");
+        const char * e2 = std::getenv("VOLTA_RL_EXACT_K");
+        en = ((e1 && e1[0] == '1') || (e2 && e2[0] == '1')) ? 1 : 0;
     }
     return en != 0;
 }
@@ -533,14 +534,14 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1(ggml_backend_cuda_con
 #endif // !defined(GGML_USE_MUSA)
 
     if constexpr (ncols2 <= 8) {
-        if (turing_mma_available(cc) && Q->ne[1] <= 8/ncols2) {
+        if (!volta_rl_exact_k_fattn() && turing_mma_available(cc) && Q->ne[1] <= 8/ncols2) {
             ggml_cuda_flash_attn_ext_mma_f16_case<DKQ, DV, 8/ncols2, ncols2, type_K, type_V>(ctx, dst);
             return;
         }
     }
 
     if constexpr (ncols2 <= 16) {
-        if (!volta_mma_available(cc) && Q->ne[1] <= 16/ncols2) {
+        if (!volta_rl_exact_k_fattn() && !volta_mma_available(cc) && Q->ne[1] <= 16/ncols2) {
             ggml_cuda_flash_attn_ext_mma_f16_case<DKQ, DV, 16/ncols2, ncols2, type_K, type_V>(ctx, dst);
             return;
         }
@@ -1112,6 +1113,9 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
 
     // If Turing tensor cores are available, use them:
     if (turing_mma_available(cc)) {
+        if (volta_rl_exact_k_fattn()) {
+            return BEST_FATTN_KERNEL_MMA_F16;
+        }
         if (can_use_vector_kernel) {
             const bool quantized = ggml_is_quantized(K->type) || ggml_is_quantized(V->type);
 

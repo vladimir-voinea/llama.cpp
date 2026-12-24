@@ -3733,7 +3733,8 @@ private:
                         const auto & p = task.rl_payload;
                         const int32_t  r_att = p.value("r_att", 32);
                         const int32_t  r_ffn = p.value("r_ffn", r_att);
-                        const float    alpha = p.value("alpha", (float) std::max(r_att, r_ffn));
+                        const int32_t  r_exp = p.value("r_exp", 0);
+                        const float    alpha = p.value("alpha", (float) std::max({r_att, r_ffn, r_exp}));
                         const uint64_t seed  = p.value("seed",  (uint64_t) 0);
                         const float    scale = p.value("scale", 1.0f);
                         const std::string dt_s = p.value("dtype", std::string("f16"));
@@ -3751,9 +3752,9 @@ private:
                             }
                         }
 
-                        llama_adapter_lora * adapter = llama_adapter_lora_init_rl(model_tgt, r_att, r_ffn, alpha, seed, dtype);
+                        llama_adapter_lora * adapter = llama_adapter_lora_init_rl_ext(model_tgt, r_att, r_ffn, r_exp, alpha, seed, dtype);
                         if (!adapter) {
-                            throw std::runtime_error("llama_adapter_lora_init_rl failed");
+                            throw std::runtime_error("llama_adapter_lora_init_rl_ext failed");
                         }
 
                         common_adapter_lora_info info;
