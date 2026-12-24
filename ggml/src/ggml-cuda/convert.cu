@@ -855,9 +855,65 @@ to_fp32_cuda_t ggml_get_to_fp32_cuda(ggml_type type) {
     }
 }
 
+template <bool VEC4>
+static __global__ void convert_f8_e4m3_f16_rows(
+        const void * __restrict__ vx, half * __restrict__ y,
+        const int64_t ne00, const int64_t ne01,
+        const int32_t * __restrict__ rows, const int64_t n_rows) {
+    const int64_t row_idx = blockIdx.x;
+    const int64_t i01 = (row_idx < n_rows) ? (int64_t) rows[row_idx] : 0;
+    if (i01 < 0 || i01 >= ne01) {
+        return; // padding or out-of-range sentinel
+    }
+
+    const ggml_fp8_e4m3_t * x_row = (const ggml_fp8_e4m3_t *) vx + i01 * ne00;
+    half * y_row = y + i01 * ne00;
+
+    if constexpr (VEC4) {
+        const int64_t k4 = ne00 >> 2;
+        const cvt_vec4<ggml_fp8_e4m3_t> * x4 = (const cvt_vec4<ggml_fp8_e4m3_t> *) x_row;
+        cvt_vec4<half> * y4 = (cvt_vec4<half> *) y_row;
+        for (int64_t j = threadIdx.x; j < k4; j += blockDim.x) {
+            const cvt_vec4<ggml_fp8_e4m3_t> xv = x4[j];
+            cvt_vec4<half> yv;
+#pragma unroll
+            for (int l = 0; l < 4; ++l) {
+                yv.v[l] = ggml_cuda_cast<half>(xv.v[l]);
+            }
+            y4[j] = yv;
+        }
+    } else {
+        for (int64_t j = threadIdx.x; j < ne00; j += blockDim.x) {
+            y_row[j] = ggml_cuda_cast<half>(x_row[j]);
+        }
+    }
+}
+
+// for ne01 contiguous rows of ne00 F8_E4M3 elements, converts only the rows in rows[0..n_rows) and row 0
+static void convert_f8_e4m3_f16_rows_cuda(
+        const void * vx, half * y, const int64_t ne00, const int64_t ne01,
+        const int32_t * rows, const int64_t n_rows, cudaStream_t stream) {
+    if (n_rows + 1 >= ne01) {
+        convert_unary_cont_cuda<ggml_fp8_e4m3_t>(vx, y, ne00 * ne01, stream);
+        return;
+    }
+    const bool vec4_ok = (ne00 % 4 == 0) && (((uintptr_t) vx & 3u) == 0) && (((uintptr_t) y & 7u) == 0);
+    if (vec4_ok) {
+        const int64_t k4 = ne00 >> 2;
+        const int nthreads = (int) std::min<int64_t>(256, std::max<int64_t>(32, ((k4 + 31) / 32) * 32));
+        convert_f8_e4m3_f16_rows<true><<<(unsigned int)(n_rows + 1), nthreads, 0, stream>>>(vx, y, ne00, ne01, rows, n_rows);
+    } else {
+        const int nthreads = (int) std::min<int64_t>(256, std::max<int64_t>(32, ((ne00 + 31) / 32) * 32));
+        convert_f8_e4m3_f16_rows<false><<<(unsigned int)(n_rows + 1), nthreads, 0, stream>>>(vx, y, ne00, ne01, rows, n_rows);
+    }
+}
+
 to_fp16_rows_cuda_t ggml_get_to_fp16_rows_cuda(ggml_type type) {
     if (type == GGML_TYPE_Q8_0 && fp16_available(ggml_cuda_info().devices[ggml_cuda_get_device()].cc)) {
         return dequantize_block_q8_0_f16_rows_cuda;
+    }
+    if (type == GGML_TYPE_F8_E4M3 && fp16_available(ggml_cuda_info().devices[ggml_cuda_get_device()].cc)) {
+        return convert_f8_e4m3_f16_rows_cuda;
     }
     return nullptr;
 }

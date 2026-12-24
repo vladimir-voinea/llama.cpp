@@ -128,10 +128,47 @@ static __global__ void top_k_radix_histogram(
     __syncthreads();
 
     const top_k_radix_state state = states[row];
-    for (int64_t col = col_begin + tid; col < col_end; col += BLOCK_SIZE) {
-        const uint32_t key = top_k_float_to_ordered(row_src[col]);
-        if ((key & state.prefix_mask) == state.prefix) {
+    const uint32_t prefix = state.prefix;
+    const uint32_t pmask  = state.prefix_mask;
+    // Fast register-accumulated -INF (ordered key 0x007FFFFF) counting avoids 256-thread SMEM atomicAdd
+    // serialization on histogram[0] when 50%-87.5% of causal/multi-session scores are masked to -INF!
+    const bool track_ninf = ((0x007FFFFFu & pmask) == prefix);
+    const uint32_t ninf_bin = (0x007FFFFFu >> shift) & (NBINS - 1);
+    int ninf_cnt = 0;
+
+    auto process_val = [&](float v) {
+        const uint32_t key = top_k_float_to_ordered(v);
+        if (key == 0x007FFFFFu) {
+            if (track_ninf) {
+                ++ninf_cnt;
+            }
+            return;
+        }
+        if ((key & pmask) == prefix) {
             atomicAdd(&histogram[(key >> shift) & (NBINS - 1)], 1);
+        }
+    };
+
+    int64_t col = col_begin;
+    if ((((uintptr_t)(row_src + col_begin)) & 15u) == 0) {
+        const int64_t vec_end = col_begin + ((col_end - col_begin) & ~3LL);
+        for (int64_t c4 = col_begin + int64_t(tid) * 4; c4 < vec_end; c4 += int64_t(BLOCK_SIZE) * 4) {
+            const float4 fv = __ldg(reinterpret_cast<const float4 *>(row_src + c4));
+            process_val(fv.x);
+            process_val(fv.y);
+            process_val(fv.z);
+            process_val(fv.w);
+        }
+        col = vec_end;
+    }
+    for (int64_t c = col + tid; c < col_end; c += BLOCK_SIZE) {
+        process_val(__ldg(&row_src[c]));
+    }
+    if (track_ninf) {
+        constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+        ninf_cnt = warp_reduce_sum<warp_size>(ninf_cnt);
+        if ((tid % warp_size) == 0 && ninf_cnt > 0) {
+            atomicAdd(&histogram[ninf_bin], ninf_cnt);
         }
     }
     __syncthreads();
@@ -204,12 +241,46 @@ static __global__ void top_k_radix_gather(
     const int64_t warp_end   = min(warp_begin + warp_cols, (int64_t) ncols);
 
     int nties = 0;
-    for (int64_t col = warp_begin + lane; col < warp_end; col += warp_size) {
-        const uint32_t key = top_k_float_to_ordered(row_src[col]);
-        if (key > threshold) {
-            const int pos = atomicAdd(&state->greater_count, 1);
-            row_dst[pos] = col;
-        } else if (key == threshold) {
+    auto emit_warp_gt = [&](bool is_gt, int64_t col_idx) {
+        const ggml_cuda_thread_mask_t gt_mask = ggml_cuda_ballot(is_gt);
+        if (gt_mask != 0) {
+            const int cnt = ggml_cuda_popc(gt_mask);
+            int base_pos = 0;
+            if (lane == 0) {
+                base_pos = atomicAdd(&state->greater_count, cnt);
+            }
+            base_pos = warp_reduce_sum<warp_size>(base_pos);
+            if (is_gt) {
+                const int off = ggml_cuda_popc(gt_mask & (((ggml_cuda_thread_mask_t) 1 << lane) - 1));
+                row_dst[base_pos + off] = (int) col_idx;
+            }
+        }
+    };
+
+    int64_t tile_start = warp_begin;
+    if ((((uintptr_t)(row_src + warp_begin)) & 15u) == 0 && (warp_end - warp_begin) >= 4 * warp_size) {
+        const int64_t vec_end = warp_begin + (((warp_end - warp_begin) / (4 * warp_size)) * (4 * warp_size));
+        for (int64_t base = warp_begin; base < vec_end; base += 4 * warp_size) {
+            const int64_t c4 = base + (int64_t) lane * 4;
+            const float4 fv = __ldg(reinterpret_cast<const float4 *>(row_src + c4));
+            const uint32_t k0 = top_k_float_to_ordered(fv.x);
+            const uint32_t k1 = top_k_float_to_ordered(fv.y);
+            const uint32_t k2 = top_k_float_to_ordered(fv.z);
+            const uint32_t k3 = top_k_float_to_ordered(fv.w);
+            emit_warp_gt(k0 > threshold, c4 + 0);
+            emit_warp_gt(k1 > threshold, c4 + 1);
+            emit_warp_gt(k2 > threshold, c4 + 2);
+            emit_warp_gt(k3 > threshold, c4 + 3);
+            nties += (k0 == threshold) + (k1 == threshold) + (k2 == threshold) + (k3 == threshold);
+        }
+        tile_start = vec_end;
+    }
+    for (int64_t base = tile_start; base < warp_end; base += warp_size) {
+        const int64_t col = base + lane;
+        const bool in_bounds = col < warp_end;
+        const uint32_t key = in_bounds ? top_k_float_to_ordered(__ldg(&row_src[col])) : 0u;
+        emit_warp_gt(in_bounds && key > threshold, col);
+        if (in_bounds && key == threshold) {
             nties++;
         }
     }
