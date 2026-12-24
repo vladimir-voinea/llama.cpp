@@ -2744,8 +2744,9 @@ private:
             slot.debug_generated_text = slot.generated.text;
         }
 
-        // in stream mode, content and tokens are already in last partial chunk
-        if (slot.task->params.stream) {
+        // in stream mode, content and tokens are already in last partial chunk,
+        // except for /rl/rollout (rl_logprobs=true) which emits full comp_ids/text in the terminal 'done' event
+        if (slot.task->params.stream && !slot.task->params.rl_logprobs) {
             res->content     = {};
             res->tokens      = llama_tokens{};
         } else {
@@ -8247,8 +8248,10 @@ void server_routes::init_routes() {
 
     this->post_rl_rollout = [this](const server_http_req & req) {
         auto res = create_response();
+        res->set_req(&req);
         try {
             const json body = json::parse(req.body);
+            const bool stream = body.value("stream", false);
             json cmpl_req = json::object();
             if (body.contains("prompt_ids")) {
                 cmpl_req["prompt"] = body.at("prompt_ids");
@@ -8268,7 +8271,7 @@ void server_routes::init_routes() {
             cmpl_req["cache_prompt"]       = body.value("save_cache", true);
             cmpl_req["return_tokens"]      = true;
             cmpl_req["rl_return_logprobs"] = true;
-            cmpl_req["stream"]             = false;
+            cmpl_req["stream"]             = stream;
             if (body.contains("stop")) {
                 cmpl_req["stop"] = body.at("stop");
             }
@@ -8298,10 +8301,11 @@ void server_routes::init_routes() {
             auto & rd = res->rd;
             std::vector<server_task> tasks;
             server_task task(SERVER_TASK_TYPE_COMPLETION);
-            task.id     = rd.get_new_id();
-            task.index  = 0;
-            task.tokens = std::move(prompt_tokens[0]);
-            task.params = server_schema::eval_llama_cmpl_schema(
+            task.id      = rd.get_new_id();
+            task.index   = 0;
+            task.id_slot = body.value("id_slot", -1);
+            task.tokens  = std::move(prompt_tokens[0]);
+            task.params  = server_schema::eval_llama_cmpl_schema(
                 ctx_server.vocab,
                 params,
                 meta->logit_bias_eog,
@@ -8309,7 +8313,7 @@ void server_routes::init_routes() {
             task.params.n_cmpl        = n_cmpl;
             task.params.return_tokens = true;
             task.params.rl_logprobs   = true;
-            task.params.stream        = false;
+            task.params.stream        = stream;
             if (body.contains("use_lora") && !body.at("use_lora").get<bool>()) {
                 task.params.lora.clear();
                 task.params.lora[-1] = 0.0f; // non-empty map => construct_lora_list sets ALL adapters to 0.0 (NO_LORA)
@@ -8356,47 +8360,221 @@ void server_routes::init_routes() {
             tasks.push_back(std::move(task));
             rd.post_tasks(std::move(tasks));
 
-            std::vector<json> completions((size_t) n_cmpl);
-            uint64_t lora_ver = 0;
-            int got = 0;
-            while (got < n_cmpl) {
-                auto result = rd.next(req.should_stop);
-                if (!result) {
-                    GGML_ASSERT(req.should_stop());
-                    return res;
-                }
-                if (result->is_error()) {
-                    res->error(result->to_json());
-                    return res;
-                }
-                auto * fin = dynamic_cast<server_task_result_cmpl_final *>(result.get());
-                if (!fin) continue;
-                lora_ver = fin->rl_lora_version;
-                const int idx = (fin->index < (size_t) n_cmpl) ? (int) fin->index : got;
+            auto build_cmpl_json = [](const server_task_result_cmpl_final * fin, int idx) -> json {
                 const char * fr_str = (fin->stop == STOP_TYPE_EOS) ? "eos" :
                                       (fin->stop == STOP_TYPE_WORD) ? "word" :
                                       (fin->stop == STOP_TYPE_LIMIT_TOKEN || fin->stop == STOP_TYPE_LIMIT_CONTEXT || fin->stop == STOP_TYPE_LIMIT_TIME) ? "length" : "none";
-                completions[(size_t) idx] = json {
+                return json {
                     {"index",          idx},
                     {"comp_ids",       fin->tokens},
                     {"text",           fin->content.text},
                     {"lp_pol_f32_b64", rl_base64_encode(fin->rl_lp_pol.data(), fin->rl_lp_pol.size() * sizeof(float))},
                     {"lp_smp_f32_b64", rl_base64_encode(fin->rl_lp_smp.data(), fin->rl_lp_smp.size() * sizeof(float))},
                     {"finish_reason",  fr_str},
+                    {"has_eos",        fin->stop == STOP_TYPE_EOS},
+                    {"kv_reused",      fin->n_prompt_tokens_cache},
+                    {"n_prompt",       fin->n_prompt_tokens},
+                    {"n_decoded",      fin->n_decoded},
                     {"n_drafted",      fin->stats.n_draft_verif_steps},
                     {"n_accepted",     fin->stats.n_draft_accepted},
                     {"timings",        fin->stats.to_json()},
                 };
-                ++got;
+            };
+
+            if (!stream) {
+                std::vector<json> completions((size_t) n_cmpl);
+                uint64_t lora_ver = 0;
+                int got = 0;
+                while (got < n_cmpl) {
+                    auto result = rd.next(req.should_stop);
+                    if (!result) {
+                        GGML_ASSERT(req.should_stop());
+                        return res;
+                    }
+                    if (result->is_error()) {
+                        res->error(result->to_json());
+                        return res;
+                    }
+                    auto * fin = dynamic_cast<server_task_result_cmpl_final *>(result.get());
+                    if (!fin) continue;
+                    lora_ver = fin->rl_lora_version;
+                    const int idx = (fin->index < (size_t) n_cmpl) ? (int) fin->index : got;
+                    completions[(size_t) idx] = build_cmpl_json(fin, idx);
+                    ++got;
+                }
+
+                json out = json {
+                    {"ok",           true},
+                    {"lora_version", lora_ver},
+                    {"prompt_ids",   prompt_id_vec},
+                    {"completions",  completions},
+                };
+                res->ok(out);
+                return res;
             }
 
-            json out = json {
-                {"ok",           true},
-                {"lora_version", lora_ver},
-                {"prompt_ids",   prompt_id_vec},
-                {"completions",  completions},
+            // Streaming mode (stream=true): wait for first event so upfront validation/context errors
+            // return a proper HTTP error status before switching to Content-Type: text/event-stream.
+            auto first_result = rd.next(req.should_stop);
+            if (!first_result) {
+                GGML_ASSERT(req.should_stop());
+                return res;
+            }
+            if (first_result->is_error()) {
+                res->error(first_result->to_json());
+                return res;
+            }
+
+            struct rl_stream_state {
+                int n_cmpl = 1;
+                int got = 0;
+                uint64_t lora_ver = 0;
+                bool done_queued = false;
+                llama_tokens prompt_ids;
+                std::vector<json> completions;
+                std::vector<float> first_lp_pol;
+                std::vector<float> first_lp_smp;
             };
-            res->ok(out);
+            auto st = std::make_shared<rl_stream_state>();
+            st->n_cmpl = n_cmpl;
+            st->prompt_ids = prompt_id_vec;
+            st->completions.resize((size_t) n_cmpl);
+
+            auto format_sse = [](const json & ev) -> std::string {
+                return "data: " + safe_json_to_str(ev) + "\n\n";
+            };
+
+            auto format_done_event = [st, format_sse]() -> std::string {
+                const json & c0 = st->completions[0];
+                json done_ev = json {
+                    {"type",           "done"},
+                    {"ok",             true},
+                    {"lora_version",   st->lora_ver},
+                    {"prompt_ids",     st->prompt_ids},
+                    {"completions",    st->completions},
+                    {"comp_ids",       c0.at("comp_ids")},
+                    {"text",           c0.at("text")},
+                    {"lp_pol_f32_b64", c0.at("lp_pol_f32_b64")},
+                    {"lp_smp_f32_b64", c0.at("lp_smp_f32_b64")},
+                    {"lp_pol",         st->first_lp_pol},
+                    {"lp_smp",         st->first_lp_smp},
+                    {"finish_reason",  c0.at("finish_reason")},
+                    {"has_eos",        c0.at("has_eos")},
+                    {"kv_reused",      c0.at("kv_reused")},
+                    {"n_prompt",       c0.at("n_prompt")},
+                    {"n_decoded",      c0.at("n_decoded")},
+                    {"n_drafted",      c0.at("n_drafted")},
+                    {"n_accepted",     c0.at("n_accepted")},
+                    {"timings",        c0.at("timings")},
+                };
+                return format_sse(done_ev);
+            };
+
+            auto process_stream_result = [st, build_cmpl_json, format_sse, format_done_event](const server_task_result_ptr & r, std::string & out) -> bool {
+                if (r->is_error()) {
+                    out = format_sse(json {{"type", "error"}, {"error", r->to_json()}});
+                    st->done_queued = true;
+                    return false;
+                }
+                if (auto * part = dynamic_cast<server_task_result_cmpl_partial *>(r.get())) {
+                    if (!part->tokens.empty()) {
+                        json ev = json {
+                            {"type",      "delta"},
+                            {"token_ids", part->tokens},
+                            {"n_decoded", part->n_decoded},
+                        };
+                        if (st->n_cmpl > 1) {
+                            ev["index"] = part->index;
+                        }
+                        out = format_sse(ev);
+                    } else {
+                        out.clear();
+                    }
+                    return true;
+                }
+                if (auto * fin = dynamic_cast<server_task_result_cmpl_final *>(r.get())) {
+                    st->lora_ver = fin->rl_lora_version;
+                    const int idx = (fin->index < (size_t) st->n_cmpl) ? (int) fin->index : st->got;
+                    st->completions[(size_t) idx] = build_cmpl_json(fin, idx);
+                    if (idx == 0) {
+                        st->first_lp_pol = fin->rl_lp_pol;
+                        st->first_lp_smp = fin->rl_lp_smp;
+                    }
+                    ++st->got;
+                    if (st->got >= st->n_cmpl) {
+                        out = format_done_event();
+                        st->done_queued = true;
+                        return false;
+                    }
+                    out.clear();
+                    return true;
+                }
+                out.clear();
+                return true;
+            };
+
+            res->status = 200;
+            res->content_type = "text/event-stream";
+            process_stream_result(first_result, res->data);
+
+            const int32_t sse_ping_s = params.sse_ping_interval > 0 ? params.sse_ping_interval : 15;
+            res->set_next([res_this = res.get(), st, process_stream_result, format_sse, sse_ping_s](std::string & output) -> bool {
+                auto effective_should_stop = [&res_this]() {
+                    return res_this->should_stop();
+                };
+                try {
+                    if (effective_should_stop()) {
+                        return false;
+                    }
+                    if (!res_this->data.empty()) {
+                        output = std::move(res_this->data);
+                        res_this->data.clear();
+                        return !st->done_queued;
+                    }
+                    if (st->done_queued || !res_this->rd.has_next()) {
+                        output.clear();
+                        return false;
+                    }
+
+                    // Loop until we produce a non-empty SSE chunk, a keepalive ping, termination, or disconnect.
+                    while (true) {
+                        if (effective_should_stop()) {
+                            return false;
+                        }
+                        if (!res_this->rd.has_next()) {
+                            output.clear();
+                            return false;
+                        }
+                        bool ping_timeout = false;
+                        const int64_t t0 = ggml_time_ms();
+                        auto result = res_this->rd.next([&ping_timeout, t0, sse_ping_s, &effective_should_stop]() {
+                            if (effective_should_stop()) {
+                                return true;
+                            }
+                            if (sse_ping_s > 0 && ggml_time_ms() - t0 > (int64_t) sse_ping_s * 1000) {
+                                ping_timeout = true;
+                                return true;
+                            }
+                            return false;
+                        });
+                        if (ping_timeout) {
+                            output = ":\n\n";
+                            return true;
+                        }
+                        if (!result) {
+                            return false;
+                        }
+                        const bool cont = process_stream_result(result, output);
+                        if (!output.empty() || !cont) {
+                            return cont;
+                        }
+                    }
+                } catch (const std::exception & e) {
+                    output = format_sse(json {{"type", "error"}, {"error", format_error_response(e.what(), ERROR_TYPE_SERVER)}});
+                    st->done_queued = true;
+                    return false;
+                }
+            });
         } catch (const std::exception & e) {
             res->error(format_error_response(e.what(), ERROR_TYPE_INVALID_REQUEST));
         }
