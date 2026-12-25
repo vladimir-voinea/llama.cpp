@@ -463,6 +463,8 @@ def main() -> None:
             cmd += ["--spec-draft-sampling", "probabilistic"]
         if args.draft_kv_fp8:
             cmd += ["-ctkd", "f8_e4m3", "-ctvd", "f8_e4m3"]
+        elif args.draft_model:
+            cmd += ["-ctkd", "f16", "-ctvd", "f16"]
         if "ngram-mod" in args.spec_type:
             cmd += ["--spec-ngram-mod-n-match", str(args.ngram_match), "--spec-ngram-mod-n-min", str(args.ngram_min), "--spec-ngram-mod-n-max", str(args.ngram_max)]
         if "ngram-simple" in args.spec_type:

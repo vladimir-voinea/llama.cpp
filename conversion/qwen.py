@@ -905,7 +905,13 @@ class DFlashModel(Qwen3Model):
         self._target_is_inkling2 = False
         self._target_is_qwen4 = False
         self._target_is_qwen4_moe = False
+        self._target_is_mistral = False
         if self.target_model_dir is not None:
+            self._target_is_mistral = (
+                not (self.target_model_dir / "config.json").is_file()
+                and (self.target_model_dir / "params.json").is_file()
+            )
+        if self.target_model_dir is not None and not self._target_is_mistral:
             target_hparams = ModelBase.load_hparams(self.target_model_dir, False)
             target_arch = get_model_architecture(target_hparams, ModelType.TEXT)
             from . import get_model_class
@@ -932,20 +938,23 @@ class DFlashModel(Qwen3Model):
         original_dir = self.dir_model
         self.dir_model = self.target_model_dir
 
-        # Reuse the target model's own vocab handler (e.g. Gemma-4 needs its
-        # own tokenizer logic, not the Qwen default).
-        from . import get_model_class
-        with open(self.target_model_dir / "config.json", "r", encoding="utf-8") as f:
-            target_hparams = json.load(f)
-        target_arch = get_model_architecture(target_hparams, ModelType.TEXT)
-        target_cls = get_model_class(target_arch)
-
-        if target_cls is not type(self):
-            if target_arch == "NemotronHForCausalLM":
-                setattr(self, "is_moe", "num_experts_per_tok" in target_hparams)
-            target_cls.set_vocab(self)  # ty: ignore[missing-attribute]
+        if self._target_is_mistral:
+            self._set_vocab_mistral()
         else:
-            super().set_vocab()
+            # Reuse the target model's own vocab handler (e.g. Gemma-4 needs its
+            # own tokenizer logic, not the Qwen default).
+            from . import get_model_class
+            with open(self.target_model_dir / "config.json", "r", encoding="utf-8") as f:
+                target_hparams = json.load(f)
+            target_arch = get_model_architecture(target_hparams, ModelType.TEXT)
+            target_cls = get_model_class(target_arch)
+
+            if target_cls is not type(self):
+                if target_arch == "NemotronHForCausalLM":
+                    setattr(self, "is_moe", "num_experts_per_tok" in target_hparams)
+                target_cls.set_vocab(self)  # ty: ignore[missing-attribute]
+            else:
+                super().set_vocab()
 
         self.dir_model = original_dir
 
@@ -996,7 +1005,7 @@ class DFlashModel(Qwen3Model):
         embedding_scale = dflash_config.get(
             "input_embedding_scale", self.hparams.get("input_embedding_scale")
         )
-        if embedding_scale is None and self.target_model_dir is not None:
+        if embedding_scale is None and self.target_model_dir is not None and not self._target_is_mistral:
             # the draft shares the target's token embeddings, and Gemma scales them by sqrt(hidden_size) in the forward pass
             target_hparams = ModelBase.load_hparams(self.target_model_dir, False)
             if get_model_architecture(target_hparams, ModelType.TEXT).startswith("Gemma"):
@@ -1016,11 +1025,11 @@ class DFlashModel(Qwen3Model):
         # which target hidden state the draft was trained on: the layer input (default) or the attention input.
         # The Qwen4-35B-A3B drafts (RadixArk, incoai) tap the attention input without saying so;
         # the Qwen3.8-Flash-Next drafts tap the hyper-connection mean, i.e. the layer input
-        tap_mode = dflash_config.get("feature_tap_mode")
+        tap_mode = dflash_config.get("feature_tap_mode") or dflash_config.get("tap_mode")
         if tap_mode is None and self._target_is_qwen4_moe:
             tap_mode = "attn_mix"
         if tap_mode is not None:
-            taps = {"hc_mean": "layer_input", "attn_mix": "attn_input"}
+            taps = {"hc_mean": "layer_input", "attn_mix": "attn_input", "block_readout": "layer_input"}
             if tap_mode not in taps:
                 raise ValueError(f"DFlash: unknown feature_tap_mode {tap_mode!r}")
             self.gguf_writer.add_target_feature_tap(taps[tap_mode])
@@ -1107,9 +1116,12 @@ class DFlashModel(Qwen3Model):
         yield embedding_name, embeddings
 
     def _target_uses_mrope(self) -> bool:
-        if self.target_model_dir is None:
+        if self.target_model_dir is None or self._target_is_mistral:
             return False
-        with open(self.target_model_dir / "config.json", "r", encoding="utf-8") as f:
+        cfg_path = self.target_model_dir / "config.json"
+        if not cfg_path.is_file():
+            return False
+        with open(cfg_path, "r", encoding="utf-8") as f:
             cfg = json.load(f)
         cfg = cfg.get("text_config", cfg)
         rope = cfg.get("rope_parameters") or cfg.get("rope_scaling") or {}
