@@ -278,7 +278,7 @@ struct server_task {
 
     const rl_mm_span_owned * find_rl_mm_span(int32_t pos) const {
         for (const auto & sp : rl_mm_spans) {
-            if (sp.pos == pos) return &sp;
+            if (pos >= sp.pos && pos < sp.pos + sp.n_tok) return &sp;
             if (sp.pos > pos) break;
         }
         return nullptr;

@@ -1,6 +1,7 @@
 #include "common-arch.cuh"
 #include "common-context.cuh"
 #include "mmq-config.cuh"
+#include "nemochonk-rl-ops.cuh"
 #include "quantize.cuh"
 #include "mmid.cuh"
 
@@ -137,9 +138,9 @@ ggml_prec ggml_cuda_mmq_get_prec_src1(const ggml_type type, const ggml_prec prec
     GGML_ASSERT(ggml_cuda_mmq_prec_src1_supported(prec_requested));
     const ggml_prec prec = ggml_cuda_mmq_get_prec(prec_requested);
 
-    // Q4 only for the FP4 types on Blackwell
+    // Q4 only for the FP4 types on Blackwell (never use lossy 4-bit activation quantization in RL_EXACT_K mode!)
     const bool can_use_q4 = (type == GGML_TYPE_NVFP4 || type == GGML_TYPE_MXFP4) && blackwell_mma_available(cc);
-    if (prec == GGML_PREC_Q8 || !can_use_q4) {
+    if (prec == GGML_PREC_Q8 || !can_use_q4 || (prec != GGML_PREC_Q4 && ggml_cuda_rl_exact_k_enabled())) {
         return GGML_PREC_Q8;
     }
     return GGML_PREC_Q4;

@@ -784,6 +784,24 @@ extern "C" {
             uint64_t seed,
             enum ggml_type dtype);
 
+    // Initialize a mutable in-memory RL LoRA targeting ONLY the MTP draft layer (blk.<n_layer>.*)
+    // for detached online speculative drafter self-distillation on ctx_dft (zero policy weight perturbation).
+    LLAMA_API struct llama_adapter_lora * llama_adapter_lora_init_rl_mtp(
+            struct llama_model * model,
+            int32_t r_att,
+            int32_t r_ffn,
+            int32_t r_exp,
+            float alpha,
+            uint64_t seed,
+            enum ggml_type dtype);
+
+    // Extract a single token's raw input embedding row converted to FP32 [n_embd].
+    LLAMA_API bool llama_model_get_tok_embd_f32(
+            const struct llama_model * model,
+            llama_token tok,
+            float * dst,
+            int32_t n_embd);
+
     // Hot-swap LoRA weights from a GGUF LoRA file IN-PLACE into an existing adapter's buffers.
     // Device pointers remain invariant; increments adapter version.
     LLAMA_API bool llama_adapter_lora_reload_inplace(
@@ -1296,12 +1314,46 @@ extern "C" {
         char    err[256];
     };
 
+    struct llama_rl_mtp_rider_cfg {
+        int32_t enable;
+        int32_t mtp_only;
+        int32_t do_step;
+        int32_t zero_grad_before;
+        int32_t reset_opt;
+        float   lr;
+        float   beta1;
+        float   beta2;
+        float   eps;
+        float   weight_decay;
+        float   max_grad_norm;
+    };
+
+    struct llama_rl_mtp_rider_result {
+        int32_t  ran;
+        uint64_t opt_step;
+        double   loss;
+        double   grad_norm;
+        int32_t  found_inf;
+        int64_t  ntok;
+        double   elapsed_ms;
+    };
+
     LLAMA_API bool llama_rl_baton_step(
             struct llama_context * ctx,
             const struct llama_rl_baton_episode * episodes,
             int32_t n_episodes,
             const struct llama_rl_baton_step_cfg * cfg,
             struct llama_rl_baton_step_result * out);
+
+    LLAMA_API bool llama_rl_baton_step_with_mtp(
+            struct llama_context * ctx_tgt,
+            struct llama_context * ctx_dft,
+            const struct llama_rl_baton_episode * episodes,
+            int32_t n_episodes,
+            const struct llama_rl_baton_step_cfg * cfg,
+            struct llama_rl_baton_step_result * out,
+            const struct llama_rl_mtp_rider_cfg * mtp_cfg,
+            struct llama_rl_mtp_rider_result * mtp_out);
 
     LLAMA_API bool llama_rl_baton_fd_check(
             struct llama_context * ctx,
@@ -1320,6 +1372,11 @@ extern "C" {
             int32_t * out_n_tensors,
             char * err_buf,
             size_t err_cap);
+
+    // Transiently release / re-reserve idle KV/recurrent/indexer memory + scheduler compute buffers around
+    // Baton backward when running full 8 x 262,144 unified KV pools (keeping model & LoRA weights resident).
+    LLAMA_API void llama_suspend_for_rl_baton(struct llama_context * ctx);
+    LLAMA_API void llama_resume_after_rl_baton(struct llama_context * ctx);
 
     // Get all output token embeddings.
     // when pooling_type == LLAMA_POOLING_TYPE_NONE or when using a generative model,

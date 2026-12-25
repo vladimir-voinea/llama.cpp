@@ -1947,7 +1947,7 @@ static void launch_draft_q4_gemv(
         int ncols_dst, int64_t stride_y, int64_t stride_dst,
         cudaStream_t stream) {
     if constexpr (std::is_same_v<T_y, half>) {
-        if (ncols_dst >= 5 && ncols_dst <= 16 && e.N >= 3072) {
+        if (ncols_dst >= 2 && ncols_dst <= 16 && e.N >= 3072) {
             const dim3 block32(32, 8, 1);
             const dim3 grid32((unsigned int)((e.N + 31) / 32), 1, 1);
             if (ncols_dst <= 8) {
@@ -1960,7 +1960,7 @@ static void launch_draft_q4_gemv(
             return;
         }
     }
-    if (ncols_dst >= 5 && ncols_dst <= 16) {
+    if (ncols_dst >= 2 && ncols_dst <= 16) {
         const dim3 block_tc(32, 4, 1);
         const dim3 grid_tc((unsigned int)((e.N + 15) / 16), 1, 1);
         if (ncols_dst <= 8) {
@@ -2267,7 +2267,7 @@ bool ggml_cuda_sm121_bf16p12_try_mul_mat(
         if (ready) {
             cudaStreamCaptureStatus cap_q4 = cudaStreamCaptureStatusNone;
             const bool is_cap_q4 = (cudaStreamIsCapturing(ctx.stream(), &cap_q4) != cudaSuccess || cap_q4 != cudaStreamCaptureStatusNone);
-            uint16_t * y_scr = (src1->type == GGML_TYPE_F32 && M >= 5 && M <= 16 && N >= 3072)
+            uint16_t * y_scr = (src1->type == GGML_TYPE_F32 && M >= 2 && M <= 16 && N >= 3072)
                 ? cache.ensure_y_scratch(ctx.device, is_cap_q4)
                 : nullptr;
             if (y_scr != nullptr && size_t(M) * size_t(K) <= sm121_cache_state::Y_SCRATCH_ELEMS) {

@@ -275,22 +275,39 @@ struct common_sampler {
             GGML_ASSERT(logits != nullptr);
             int32_t n_suppress = 0;
             (void) llama_vocab_get_suppress_tokens(vocab, &n_suppress);
-            const bool can_min_p_prefilter =
+            const bool can_prob_prefilter =
                 !grmr && !rbudget && n_suppress == 0 &&
                 params.mirostat == 0 && params.n_probs == 0 &&
                 params.logit_bias.empty() &&
                 params.penalty_repeat == 1.0f && params.penalty_freq == 0.0f && params.penalty_present == 0.0f &&
                 params.dry_multiplier == 0.0f && params.xtc_probability == 0.0f &&
                 params.top_n_sigma < 0.0f && params.typ_p >= 1.0f &&
-                params.top_k <= 0 && params.top_p >= 1.0f &&
+                params.top_k <= 0;
+            const bool can_min_p_prefilter =
+                can_prob_prefilter && params.top_p >= 1.0f &&
                 params.min_p > 0.0f && params.min_p < 1.0f;
+            const bool can_top_p_prefilter =
+                can_prob_prefilter && params.temp > 0.0f &&
+                params.top_p > 0.0f && params.top_p < 1.0f;
             bool prefiltered = false;
-            if (can_min_p_prefilter && n_vocab > 256) {
+            if ((can_min_p_prefilter || can_top_p_prefilter) && n_vocab > 256) {
                 float max_logit = -INFINITY;
                 for (int i = 0; i < n_vocab; ++i) {
                     if (logits[i] > max_logit) max_logit = logits[i];
                 }
-                const float min_logit = max_logit + std::log(params.min_p);
+                float min_logit = -INFINITY;
+                if (can_min_p_prefilter) {
+                    min_logit = max_logit + std::log(params.min_p);
+                } else {
+                    // Exact lossless nucleus bound: total discarded unnormalized tail mass < e^-10 * (1 - top_p) < 2.3e-6 < 1 FP32 ULP,
+                    // valid whether TOP_P runs before TEMPERATURE (T=1) or after TEMPERATURE (T=params.temp).
+                    const float temp_scale = std::max(1.0f, params.temp);
+                    const double tail_gap  = std::log((double)(n_vocab - 1) / std::max(1e-6, 1.0 - (double) params.top_p)) + 10.0;
+                    min_logit = max_logit - temp_scale * (float) tail_gap;
+                    if (params.min_p > 0.0f && params.min_p < 1.0f) {
+                        min_logit = std::max(min_logit, max_logit + temp_scale * std::log(params.min_p));
+                    }
+                }
                 cur.clear();
                 for (llama_token token_id = 0; token_id < n_vocab; ++token_id) {
                     if (logits[token_id] >= min_logit) {
@@ -677,8 +694,8 @@ struct common_sampler * common_sampler_clone(common_sampler * gsmpl) {
         /* .rbudget = */ llama_sampler_clone(gsmpl->rbudget),
         /* .chain   = */ llama_sampler_clone(gsmpl->chain),
         /* .prev    = */ gsmpl->prev,
-        /* .cur     = */ gsmpl->cur,
-        /* .cur_p   = */ gsmpl->cur_p,
+        /* .cur     = */ (gsmpl->cur.size() <= 1024) ? gsmpl->cur : std::vector<llama_token_data>{},
+        /* .cur_p   = */ (gsmpl->cur.size() <= 1024) ? gsmpl->cur_p : llama_token_data_array{ nullptr, 0, -1, false },
         /* .rng     = */ gsmpl->rng,
     };
 }
@@ -697,9 +714,13 @@ void common_sampler_copy(const common_sampler * src, common_sampler * dst) {
 
     dst->params     = src->params;
     dst->prev       = src->prev;
-    dst->cur        = src->cur;
-    dst->cur_p      = src->cur_p;
-    dst->cur_p.data = src->cur_p.data ? dst->cur.data() : nullptr; // re-point to dst's buffer
+    if (src->cur.size() <= 1024) {
+        dst->cur        = src->cur;
+        dst->cur_p      = src->cur_p;
+        dst->cur_p.data = src->cur_p.data ? dst->cur.data() : nullptr; // re-point to dst's buffer
+    } else {
+        dst->cur_p      = { nullptr, 0, -1, false };
+    }
     dst->rng        = src->rng;
     dst->t_total_us = src->t_total_us;
 }

@@ -98,6 +98,36 @@ struct nemochonk_baton_layer_desc {
     const float * cvec;
 };
 
+struct nemochonk_baton_mtp_rider_desc {
+    int   enable;
+    int   mtp_only;
+    int   do_step;
+    int   zero_grad_before;
+    int   reset_opt;
+    float lr;
+    float beta1;
+    float beta2;
+    float eps;
+    float weight_decay;
+    float max_grad_norm;
+
+    const float * enorm;            // F32 [D]
+    const float * hnorm;            // F32 [D]
+    const float * shared_head_norm; // F32 [D]
+    uint64_t      dft_lora_version;
+    // blk.40 layer descriptor (eh_proj [6144 -> 3072] stored in NB_PROJ_GATE!)
+    nemochonk_baton_layer_desc layer40;
+
+    // Output stats populated by ggml_cuda_nemochonk_rl_baton_step
+    int32_t  out_ran;
+    uint64_t out_opt_step;
+    double   out_loss;
+    double   out_grad_norm;
+    int32_t  out_found_inf;
+    int64_t  out_ntok;
+    double   out_elapsed_ms;
+};
+
 struct nemochonk_baton_model_desc {
     int   n_layer;          // 40
     int   D;                // 3072
@@ -133,6 +163,7 @@ struct nemochonk_baton_model_desc {
 
     uint64_t lora_version;
     const nemochonk_baton_layer_desc * layers;
+    nemochonk_baton_mtp_rider_desc   * mtp; // nullable: detached blk.40 MTP drafter LoRA rider
 };
 
 bool ggml_cuda_nemochonk_rl_baton_step(

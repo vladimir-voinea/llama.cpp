@@ -237,7 +237,10 @@ bool ggml_cuda_rl_full_vocab_lse(
     if (want_tgt) {
         CUDA_CHECK(cudaMemcpyAsync(tgt_lp_host_out, sc.d_f32_b, (size_t)n_rows * sizeof(float), cudaMemcpyDeviceToHost, stream));
     }
-    CUDA_CHECK(cudaStreamSynchronize(stream));
+    static const bool force_sync_lse = (std::getenv("VOLTA_RL_SYNC_LSE") && std::getenv("VOLTA_RL_SYNC_LSE")[0] == '1');
+    if (want_tgt || force_sync_lse) {
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+    }
     return true;
 }
 

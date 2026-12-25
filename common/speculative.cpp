@@ -2469,7 +2469,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             std::vector<const float *> h_rows(active_seqs.size(), nullptr);
             std::vector<std::vector<llama_token_data>> sampled_qs(active_seqs.size());
 
-            common_parallel_for((int) active_seqs.size(), [&](int idx_a) {
+            auto sample_one_dft = [&](int idx_a) {
                 const llama_seq_id seq_id = active_seqs[idx_a].first;
                 const int32_t      ib     = active_seqs[idx_a].second;
                 auto & dp = dparams.at(seq_id);
@@ -2485,7 +2485,14 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 if (dp.result_q) {
                     sampled_qs[idx_a].assign(cur_p->data, cur_p->data + cur_p->size);
                 }
-            });
+            };
+            if (active_seqs.size() <= 16 && llama_get_sampled_logits_ith(ctx_dft, active_seqs[0].second) != nullptr) {
+                for (int idx_a = 0; idx_a < (int) active_seqs.size(); ++idx_a) {
+                    sample_one_dft(idx_a);
+                }
+            } else {
+                common_parallel_for((int) active_seqs.size(), sample_one_dft);
+            }
 
             for (size_t idx_a = 0; idx_a < active_seqs.size(); ++idx_a) {
                 const llama_seq_id seq_id = active_seqs[idx_a].first;
@@ -3429,6 +3436,8 @@ common_speculative_init_result::common_speculative_init_result(
 
     if (spec_mtp) {
         cparams.ctx_type = LLAMA_CONTEXT_TYPE_MTP;
+        cparams.n_outputs_max = std::max<int32_t>(1, params.n_parallel);
+        cparams.n_outputs_max_per_seq = 1;
     }
 
     // the draft context holds as many tokens per sequence as the target context

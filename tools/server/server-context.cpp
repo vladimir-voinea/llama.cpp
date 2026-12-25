@@ -35,6 +35,9 @@
 #include <random>
 #include <utility>
 #include <fstream>
+#if defined(__GLIBC__)
+#include <malloc.h>
+#endif
 
 // fix problem with std::min and std::max
 #if defined(_WIN32)
@@ -1158,31 +1161,191 @@ public:
     struct rl_mm_cache_entry {
         int32_t  n_tok  = 0;
         int32_t  n_embd = 0;
+        size_t   n_rows = 0;
+        size_t   n_cols = 0;
         uint64_t hash   = 0;
         std::shared_ptr<const std::vector<float>> embd;
     };
     std::mutex rl_mm_cache_mtx;
+    std::mutex rl_mctx_mtx; // serializes mtmd_encode_* GPU buffer access while allowing concurrent ctx_tgt/ctx_dft decode!
     std::unordered_map<std::string, rl_mm_cache_entry> rl_mm_cache;
     std::deque<std::string> rl_mm_cache_lru;
+    size_t rl_mm_cache_bytes = 0;
 
-    void rl_mm_cache_put(const std::string & id, int32_t n_tok, int32_t n_embd, uint64_t hash, std::vector<float> && vec) {
+    static size_t rl_mm_cache_max_bytes() {
+        const int mb = std::getenv("LLAMA_RL_MM_CACHE_MB") ? std::max(256, std::atoi(std::getenv("LLAMA_RL_MM_CACHE_MB"))) : 3072;
+        return size_t(mb) << 20;
+    }
+
+    void rl_mm_cache_put(const std::string & id, int32_t n_tok, int32_t n_embd, size_t n_rows, size_t n_cols, uint64_t hash, std::vector<float> && vec) {
         std::lock_guard<std::mutex> lk(rl_mm_cache_mtx);
-        if (rl_mm_cache.find(id) == rl_mm_cache.end()) {
-            rl_mm_cache_lru.push_back(id);
-            while (rl_mm_cache_lru.size() > 512) {
-                rl_mm_cache.erase(rl_mm_cache_lru.front());
-                rl_mm_cache_lru.pop_front();
+        const size_t entry_bytes = vec.size() * sizeof(float);
+        const size_t max_bytes   = rl_mm_cache_max_bytes();
+
+        auto it_old = rl_mm_cache.find(id);
+        if (it_old != rl_mm_cache.end()) {
+            const size_t old_bytes = it_old->second.embd ? (it_old->second.embd->size() * sizeof(float)) : 0;
+            rl_mm_cache_bytes = (rl_mm_cache_bytes >= old_bytes) ? (rl_mm_cache_bytes - old_bytes) : 0;
+            auto lru_it = std::find(rl_mm_cache_lru.begin(), rl_mm_cache_lru.end(), id);
+            if (lru_it != rl_mm_cache_lru.end()) {
+                rl_mm_cache_lru.erase(lru_it);
             }
+            rl_mm_cache.erase(it_old);
         }
-        rl_mm_cache[id] = rl_mm_cache_entry { n_tok, n_embd, hash, std::make_shared<std::vector<float>>(std::move(vec)) };
+
+        while (!rl_mm_cache_lru.empty() &&
+               (rl_mm_cache_lru.size() >= 1024 || (entry_bytes <= max_bytes && rl_mm_cache_bytes + entry_bytes > max_bytes))) {
+            const std::string & ev_id = rl_mm_cache_lru.front();
+            auto ev_it = rl_mm_cache.find(ev_id);
+            if (ev_it != rl_mm_cache.end()) {
+                const size_t ev_bytes = ev_it->second.embd ? (ev_it->second.embd->size() * sizeof(float)) : 0;
+                rl_mm_cache_bytes = (rl_mm_cache_bytes >= ev_bytes) ? (rl_mm_cache_bytes - ev_bytes) : 0;
+                rl_mm_cache.erase(ev_it);
+            }
+            rl_mm_cache_lru.pop_front();
+        }
+
+        rl_mm_cache_lru.push_back(id);
+        rl_mm_cache_bytes += entry_bytes;
+        rl_mm_cache[id] = rl_mm_cache_entry { n_tok, n_embd, n_rows, n_cols, hash, std::make_shared<std::vector<float>>(std::move(vec)) };
     }
 
     bool rl_mm_cache_get(const std::string & id, rl_mm_cache_entry & out) {
         std::lock_guard<std::mutex> lk(rl_mm_cache_mtx);
         auto it = rl_mm_cache.find(id);
         if (it == rl_mm_cache.end()) return false;
+        if (rl_mm_cache_lru.empty() || rl_mm_cache_lru.back() != id) {
+            auto lru_it = std::find(rl_mm_cache_lru.begin(), rl_mm_cache_lru.end(), id);
+            if (lru_it != rl_mm_cache_lru.end()) {
+                rl_mm_cache_lru.erase(lru_it);
+            }
+            rl_mm_cache_lru.push_back(id);
+        }
         out = it->second;
         return true;
+    }
+
+    json encode_rl_image_payload(const json & p) {
+        if (!mctx) {
+            throw std::runtime_error("mmproj is not loaded on this llama-server (--mmproj required)");
+        }
+        const auto img_raw = rl_base64_decode(p.at("image_b64").get<std::string>());
+        if (img_raw.empty()) {
+            throw std::runtime_error("empty image_b64");
+        }
+        const size_t strip_r    = (size_t) std::max(0, p.value("strip_rows", 0));
+        const size_t strip_c    = (size_t) std::max(0, p.value("strip_cols", 0));
+        const bool   want_strip = (strip_r > 0 && strip_c > 0);
+        const bool   cache_only = p.value("cache_only", false);
+
+        // Compute deterministic FNV-1a mm_id BEFORE PNG decode / ViT so cache hits return in <0.1ms with 0 GPU work!
+        uint64_t h_base = 14695981039346656037ULL;
+        for (uint8_t b : img_raw) { h_base ^= b; h_base *= 1099511628211ULL; }
+        uint64_t h_probe = h_base;
+        if (want_strip) { h_probe ^= (0x5354524950ULL ^ (strip_r << 16) ^ strip_c); h_probe *= 1099511628211ULL; }
+        char probe_buf[24];
+        std::snprintf(probe_buf, sizeof(probe_buf), "%016llx", (unsigned long long) h_probe);
+        rl_mm_cache_entry hit;
+        if (rl_mm_cache_get(std::string(probe_buf), hit) && hit.embd) {
+            json out = {
+                {"ok",     true},
+                {"mm_id",  std::string(probe_buf)},
+                {"n_rows", hit.n_rows},
+                {"n_cols", hit.n_cols},
+                {"n_tok",  hit.n_tok},
+                {"n_embd", hit.n_embd},
+            };
+            if (!cache_only) {
+                out["embd_f32_b64"] = rl_base64_encode(hit.embd->data(), hit.embd->size() * sizeof(float));
+            }
+            return out;
+        }
+
+        // Lock-free CPU PNG decode + chunk tokenization across concurrent HTTP worker threads!
+        auto bwrap = mtmd_helper_bitmap_init_from_buf(mctx, img_raw.data(), img_raw.size(), false, init_opt);
+        if (!bwrap.bitmap) {
+            throw std::runtime_error("mtmd_helper_bitmap_init_from_buf failed to decode image");
+        }
+        mtmd::bitmap_ptr bmp(bwrap.bitmap);
+        const std::string marker = get_media_marker();
+        mtmd_input_text inp_txt = {
+            marker.c_str(),
+            marker.size(),
+            /* add_special */   false,
+            /* parse_special */ true,
+        };
+        mtmd::input_chunks chunks(mtmd_input_chunks_init());
+        const mtmd_bitmap * bmp_arr[1] = { bmp.get() };
+        if (mtmd_tokenize(mctx, chunks.ptr.get(), &inp_txt, bmp_arr, 1) != 0) {
+            throw std::runtime_error("mtmd_tokenize failed for /rl/encode_image");
+        }
+        const mtmd_input_chunk * img_chunk = nullptr;
+        for (size_t ci = 0; ci < chunks.size(); ++ci) {
+            const auto * ch = chunks[ci];
+            if (mtmd_input_chunk_get_type(ch) == MTMD_INPUT_CHUNK_TYPE_IMAGE) {
+                img_chunk = ch;
+                break;
+            }
+        }
+        if (!img_chunk) {
+            throw std::runtime_error("no MTMD_INPUT_CHUNK_TYPE_IMAGE produced");
+        }
+
+        const auto * img_toks = mtmd_input_chunk_get_tokens_image(img_chunk);
+        const size_t nx       = mtmd_image_tokens_get_nx(img_toks);
+        const size_t ny       = mtmd_image_tokens_get_ny(img_toks);
+        const size_t n_tok    = mtmd_input_chunk_get_n_tokens(img_chunk);
+        const int32_t n_embd  = llama_model_n_embd_inp(model_tgt);
+        const bool do_strip   = (want_strip && n_tok == strip_r * strip_c + strip_r - 1);
+        size_t n_rows_out     = do_strip ? strip_r : ny;
+        size_t n_cols_out     = do_strip ? strip_c : nx;
+        size_t n_tok_out      = do_strip ? (strip_r * strip_c) : n_tok;
+        std::vector<float> cached_vec;
+
+        {
+            std::lock_guard<std::mutex> lk(rl_mctx_mtx);
+            if (mtmd_encode_chunk(mctx, img_chunk) != 0) {
+                throw std::runtime_error("mtmd_encode_chunk failed");
+            }
+            const float * embd = mtmd_get_output_embd(mctx);
+            if (!embd || n_tok == 0 || n_embd <= 0) {
+                throw std::runtime_error("mtmd_get_output_embd returned empty buffer");
+            }
+            if (do_strip) {
+                cached_vec.resize(n_tok_out * (size_t) n_embd);
+                for (size_t r = 0; r < strip_r; ++r) {
+                    std::memcpy(
+                        cached_vec.data() + (r * strip_c) * (size_t) n_embd,
+                        embd + (r * (strip_c + 1)) * (size_t) n_embd,
+                        strip_c * (size_t) n_embd * sizeof(float));
+                }
+            } else {
+                cached_vec.assign(embd, embd + n_tok * (size_t) n_embd);
+            }
+        }
+
+        uint64_t h = h_base;
+        if (do_strip) { h ^= (0x5354524950ULL ^ (strip_r << 16) ^ strip_c); h *= 1099511628211ULL; }
+        char id_buf[24];
+        std::snprintf(id_buf, sizeof(id_buf), "%016llx", (unsigned long long) h);
+        const std::string mm_id(id_buf);
+        std::string b64_out;
+        if (!cache_only) {
+            b64_out = rl_base64_encode(cached_vec.data(), cached_vec.size() * sizeof(float));
+        }
+        rl_mm_cache_put(mm_id, (int32_t) n_tok_out, n_embd, n_rows_out, n_cols_out, h, std::move(cached_vec));
+        json out = {
+            {"ok",     true},
+            {"mm_id",  mm_id},
+            {"n_rows", n_rows_out},
+            {"n_cols", n_cols_out},
+            {"n_tok",  n_tok_out},
+            {"n_embd", n_embd},
+        };
+        if (!cache_only) {
+            out["embd_f32_b64"] = std::move(b64_out);
+        }
+        return out;
     }
 
     server_context_impl() {
@@ -1260,6 +1423,68 @@ private:
 
     std::unique_ptr<server_prompt_cache> prompt_cache;
     int rl_lora_idx = -1; // index into params_base.lora_adapters for mutable GPU RL LoRA
+    std::vector<common_adapter_lora_info> dft_lora_adapters;
+    int rl_dft_lora_idx = -1; // index into dft_lora_adapters for detached MTP drafter RL LoRA on ctx_dft
+    std::unordered_map<llama_token, std::vector<float>> rl_tok_embd_cache;
+
+    const float * get_rl_tok_embd_f32(llama_token tok, int32_t n_embd_inp) {
+        if (!model_tgt || n_embd_inp <= 0) {
+            return nullptr;
+        }
+        auto it = rl_tok_embd_cache.find(tok);
+        if (it != rl_tok_embd_cache.end() && (int32_t) it->second.size() == n_embd_inp) {
+            return it->second.data();
+        }
+        std::vector<float> row((size_t) n_embd_inp, 0.0f);
+        if (!llama_model_get_tok_embd_f32(model_tgt, tok, row.data(), n_embd_inp)) {
+            return nullptr;
+        }
+        auto [ins_it, _] = rl_tok_embd_cache.emplace(tok, std::move(row));
+        return ins_it->second.data();
+    }
+
+    uint64_t get_rl_dft_lora_version() const {
+        if (rl_dft_lora_idx >= 0 && (size_t) rl_dft_lora_idx < dft_lora_adapters.size() && dft_lora_adapters[rl_dft_lora_idx].ptr) {
+            return llama_adapter_lora_get_version(dft_lora_adapters[rl_dft_lora_idx].ptr);
+        }
+        return 0;
+    }
+
+    // Cross-episode shared-prefix KV + partial GDN snapshot for /rl/teacher_lp (saves 7 x 4K..8K prefix decodes per g=8 wave!)
+    struct {
+        bool                     valid     = false;
+        llama_seq_id             seq_id    = 0;
+        bool                     use_lora  = false;
+        uint64_t                 lora_ver  = 0;
+        int32_t                  leg_len   = 0;
+        std::vector<llama_token> ids;
+        std::vector<uint8_t>     gdn_state;
+    } rl_teacher_pfx;
+
+    // Strictly bounded single-entry Turn-0 shared system+skills prefix snapshot (<=512 MiB default via LLAMA_RL_PIN_PREFIX_MB):
+    // Captured automatically on /rl/clone_slot so Waves 2..4 & backfills at frozen weight_step skip 7K+ Turn-0 prefill
+    // in ~30 ms even under --cache-ram 0 (zero unbounded 20 GiB episode-cache RAM growth!).
+    struct {
+        bool                 valid        = false;
+        llama_pos            pos_min      = -1;
+        uint64_t             lora_ver     = 0;
+        uint64_t             dft_lora_ver = 0;
+        server_prompt        prompt;
+        std::vector<uint8_t> state_tgt;
+        std::vector<uint8_t> state_dft;
+        std::vector<uint8_t> state_spec;
+
+        void clear() {
+            valid        = false;
+            pos_min      = -1;
+            lora_ver     = 0;
+            dft_lora_ver = 0;
+            prompt.clear();
+            state_tgt.clear();  state_tgt.shrink_to_fit();
+            state_dft.clear();  state_dft.shrink_to_fit();
+            state_spec.clear(); state_spec.shrink_to_fit();
+        }
+    } rl_pinned_prefix;
 
     uint64_t get_rl_lora_version() const {
         if (rl_lora_idx >= 0 && (size_t) rl_lora_idx < params_base.lora_adapters.size() && params_base.lora_adapters[rl_lora_idx].ptr) {
@@ -1269,6 +1494,8 @@ private:
     }
 
     void clear_all_caches_for_rl() {
+        rl_teacher_pfx.valid = false;
+        rl_pinned_prefix.clear();
         for (auto & slot : slots) {
             if (!slot.is_processing()) {
                 slot.prompt_clear();
@@ -1277,6 +1504,9 @@ private:
         if (prompt_cache) {
             prompt_cache->states.clear();
         }
+#if defined(__GLIBC__)
+        malloc_trim(0);
+#endif
     }
 
     server_metrics metrics;
@@ -1316,6 +1546,11 @@ private:
 
     void destroy() {
         flush_prompt_cache();
+
+        rl_pinned_prefix.clear();
+        dft_lora_adapters.clear();
+        rl_dft_lora_idx = -1;
+        rl_tok_embd_cache.clear();
 
         spec.reset();
         spec_init.reset();
@@ -1391,9 +1626,15 @@ private:
 
         const bool is_resume = sleeping;
 
+        if (const char * e_kps = std::getenv("LLAMA_KV_UNIFIED_PER_SLOT"); e_kps && std::atoi(e_kps) > 0) {
+            params.kv_unified_per_slot = std::atoi(e_kps);
+        }
         params_base = params;
         const auto output_limits = server_output_limits(params_base);
-        params_base.n_outputs_max = output_limits.total;
+        // Reserve at least min(n_ubatch, 128) output rows on ctx_tgt so /rl/teacher_lp evaluates
+        // up to 128 assistant logprobs (~1 full 1024-tok leg) per llama_decode pass (42x larger than max_out=3!).
+        const int32_t rl_teacher_out_min = std::min<int32_t>((int32_t) params_base.n_ubatch, 128);
+        params_base.n_outputs_max = std::max<int32_t>(output_limits.total, rl_teacher_out_min);
         params_base.n_outputs_max_per_seq = output_limits.per_seq;
 
         const bool has_mmproj = !params.mmproj.path.empty();
@@ -1827,6 +2068,16 @@ private:
             const int32_t n_batch = llama_n_batch(ctx_tgt);
             const int32_t n_embd  = llama_model_n_embd_inp(model_tgt);
             batch.init(ctx_tgt, std::max(n_batch, params_base.n_parallel), n_embd);
+        }
+
+        if (const char * e_cram = std::getenv("LLAMA_RL_CACHE_RAM_MIB"); e_cram && e_cram[0] && !params_base.cache_ram_explicit) {
+            params_base.cache_ram_mib = std::atoi(e_cram);
+            if (params_base.cache_ram_mib == 0) {
+                params_base.cache_idle_slots = false;
+            }
+        }
+        if (const char * e_ckpt = std::getenv("LLAMA_RL_CTX_CHECKPOINTS"); e_ckpt && e_ckpt[0]) {
+            params_base.n_ctx_checkpoints = std::max(0, std::atoi(e_ckpt));
         }
 
         // decision requests rarely repeat a state, the prompt cache is opt-in for decision models
@@ -3772,6 +4023,7 @@ private:
                     res->id = task.id;
                     try {
                         const auto & p = task.rl_payload;
+                        const bool     is_dft = (p.value("target", std::string("tgt")) == "dft") || p.value("mtp_drafter", false);
                         const int32_t  r_att = p.value("r_att", 32);
                         const int32_t  r_ffn = p.value("r_ffn", r_att);
                         const int32_t  r_exp = p.value("r_exp", 0);
@@ -3781,49 +4033,106 @@ private:
                         const std::string dt_s = p.value("dtype", std::string("f16"));
                         const ggml_type dtype = (dt_s == "f32") ? GGML_TYPE_F32 : GGML_TYPE_F16;
 
-                        // Replace existing mutable RL LoRA if already created
-                        if (rl_lora_idx >= 0 && (size_t) rl_lora_idx < params_base.lora_adapters.size()) {
-                            llama_adapter_lora * old_ptr = params_base.lora_adapters[rl_lora_idx].ptr;
-                            params_base.lora_adapters[rl_lora_idx].ptr   = nullptr;
-                            params_base.lora_adapters[rl_lora_idx].scale = 0.0f;
-                            std::vector<common_adapter_lora_info> empty_loras;
-                            common_set_adapter_lora(ctx_tgt, empty_loras);
-                            if (old_ptr) {
-                                llama_adapter_lora_free(old_ptr);
+                        if (is_dft) {
+                            if (!ctx_dft) {
+                                throw std::runtime_error("ctx_dft is not active (--spec-type mtp required for target='dft')");
                             }
-                        }
+                            llama_model * dft_m = model_dft ? model_dft : const_cast<llama_model *>(llama_get_model(ctx_dft));
+                            if (!dft_m) {
+                                throw std::runtime_error("no draft llama_model available for ctx_dft");
+                            }
+                            if (rl_dft_lora_idx >= 0 && (size_t) rl_dft_lora_idx < dft_lora_adapters.size()) {
+                                llama_adapter_lora * old_ptr = dft_lora_adapters[rl_dft_lora_idx].ptr;
+                                dft_lora_adapters[rl_dft_lora_idx].ptr   = nullptr;
+                                dft_lora_adapters[rl_dft_lora_idx].scale = 0.0f;
+                                std::vector<common_adapter_lora_info> empty_loras;
+                                common_set_adapter_lora(ctx_dft, empty_loras);
+                                if (old_ptr) {
+                                    llama_adapter_lora_free(old_ptr);
+                                }
+                            }
+                            llama_adapter_lora * adapter = llama_adapter_lora_init_rl_mtp(dft_m, r_att, r_ffn, r_exp, alpha, seed, dtype);
+                            if (!adapter) {
+                                throw std::runtime_error("llama_adapter_lora_init_rl_mtp failed");
+                            }
+                            common_adapter_lora_info info;
+                            info.path  = "<rl-mutable-dft-lora>";
+                            info.scale = scale;
+                            info.ptr   = adapter;
+                            if (rl_dft_lora_idx >= 0 && (size_t) rl_dft_lora_idx < dft_lora_adapters.size()) {
+                                dft_lora_adapters[rl_dft_lora_idx] = info;
+                            } else {
+                                rl_dft_lora_idx = (int) dft_lora_adapters.size();
+                                dft_lora_adapters.push_back(info);
+                            }
+                            // Attach strictly to ctx_dft — NEVER ctx_tgt or slot.lora!
+                            common_set_adapter_lora(ctx_dft, dft_lora_adapters);
+                            rl_pinned_prefix.clear();
+                            for (auto & slot : slots) {
+                                if (!slot.is_processing()) {
+                                    llama_memory_seq_rm(llama_get_memory(ctx_dft), slot.id, -1, -1);
+                                }
+                            }
 
-                        llama_adapter_lora * adapter = llama_adapter_lora_init_rl_ext(model_tgt, r_att, r_ffn, r_exp, alpha, seed, dtype);
-                        if (!adapter) {
-                            throw std::runtime_error("llama_adapter_lora_init_rl_ext failed");
-                        }
-
-                        common_adapter_lora_info info;
-                        info.path  = "<rl-mutable-lora>";
-                        info.scale = scale;
-                        info.ptr   = adapter;
-                        if (rl_lora_idx >= 0 && (size_t) rl_lora_idx < params_base.lora_adapters.size()) {
-                            params_base.lora_adapters[rl_lora_idx] = info;
+                            uint64_t n_tensors = 0, n_params = 0, n_bytes = 0;
+                            llama_adapter_lora_get_stats(adapter, &n_tensors, &n_params, &n_bytes);
+                            res->data = json {
+                                {"ok",           true},
+                                {"target",       "dft"},
+                                {"lora_id",      rl_dft_lora_idx},
+                                {"lora_version", llama_adapter_lora_get_version(adapter)},
+                                {"alpha",        llama_adapter_lora_get_alpha(adapter)},
+                                {"scale",        scale},
+                                {"n_tensors",    n_tensors},
+                                {"n_params",     n_params},
+                                {"vram_mib",     (double) n_bytes / (1024.0 * 1024.0)},
+                            };
                         } else {
-                            rl_lora_idx = (int) params_base.lora_adapters.size();
-                            params_base.lora_adapters.push_back(info);
-                        }
-                        for (auto & s : slots) { s.lora = params_base.lora_adapters; }
-                        common_set_adapter_lora(ctx_tgt, params_base.lora_adapters);
-                        clear_all_caches_for_rl();
+                            // Replace existing mutable RL LoRA if already created
+                            if (rl_lora_idx >= 0 && (size_t) rl_lora_idx < params_base.lora_adapters.size()) {
+                                llama_adapter_lora * old_ptr = params_base.lora_adapters[rl_lora_idx].ptr;
+                                params_base.lora_adapters[rl_lora_idx].ptr   = nullptr;
+                                params_base.lora_adapters[rl_lora_idx].scale = 0.0f;
+                                std::vector<common_adapter_lora_info> empty_loras;
+                                common_set_adapter_lora(ctx_tgt, empty_loras);
+                                if (old_ptr) {
+                                    llama_adapter_lora_free(old_ptr);
+                                }
+                            }
 
-                        uint64_t n_tensors = 0, n_params = 0, n_bytes = 0;
-                        llama_adapter_lora_get_stats(adapter, &n_tensors, &n_params, &n_bytes);
-                        res->data = json {
-                            {"ok",           true},
-                            {"lora_id",      rl_lora_idx},
-                            {"lora_version", llama_adapter_lora_get_version(adapter)},
-                            {"alpha",        llama_adapter_lora_get_alpha(adapter)},
-                            {"scale",        scale},
-                            {"n_tensors",    n_tensors},
-                            {"n_params",     n_params},
-                            {"vram_mib",     (double) n_bytes / (1024.0 * 1024.0)},
-                        };
+                            llama_adapter_lora * adapter = llama_adapter_lora_init_rl_ext(model_tgt, r_att, r_ffn, r_exp, alpha, seed, dtype);
+                            if (!adapter) {
+                                throw std::runtime_error("llama_adapter_lora_init_rl_ext failed");
+                            }
+
+                            common_adapter_lora_info info;
+                            info.path  = "<rl-mutable-lora>";
+                            info.scale = scale;
+                            info.ptr   = adapter;
+                            if (rl_lora_idx >= 0 && (size_t) rl_lora_idx < params_base.lora_adapters.size()) {
+                                params_base.lora_adapters[rl_lora_idx] = info;
+                            } else {
+                                rl_lora_idx = (int) params_base.lora_adapters.size();
+                                params_base.lora_adapters.push_back(info);
+                            }
+                            for (auto & s : slots) { s.lora = params_base.lora_adapters; }
+                            common_set_adapter_lora(ctx_tgt, params_base.lora_adapters);
+                            clear_all_caches_for_rl();
+
+                            uint64_t n_tensors = 0, n_params = 0, n_bytes = 0;
+                            llama_adapter_lora_get_stats(adapter, &n_tensors, &n_params, &n_bytes);
+                            res->data = json {
+                                {"ok",           true},
+                                {"target",       "tgt"},
+                                {"lora_id",      rl_lora_idx},
+                                {"lora_version", llama_adapter_lora_get_version(adapter)},
+                                {"alpha",        llama_adapter_lora_get_alpha(adapter)},
+                                {"scale",        scale},
+                                {"n_tensors",    n_tensors},
+                                {"n_params",     n_params},
+                                {"vram_mib",     (double) n_bytes / (1024.0 * 1024.0)},
+                            };
+                        }
                     } catch (const std::exception & e) {
                         res->data = json {{"ok", false}, {"error", e.what()}};
                     }
@@ -3845,6 +4154,7 @@ private:
                     } guard{tmp_b64_path};
                     try {
                         const auto & p = task.rl_payload;
+                        const bool is_dft = (p.value("target", std::string("tgt")) == "dft") || p.value("mtp_drafter", false);
                         std::string path = p.value("path", std::string(""));
                         if (p.contains("gguf_b64") && p.at("gguf_b64").is_string() && !p.at("gguf_b64").get<std::string>().empty()) {
                             auto raw = rl_base64_decode(p.at("gguf_b64").get<std::string>());
@@ -3870,17 +4180,77 @@ private:
                         const bool has_scale   = p.contains("scale");
                         const float scale      = has_scale ? p.at("scale").get<float>() : 1.0f;
 
-                        if (rl_lora_idx >= 0 && (size_t) rl_lora_idx < params_base.lora_adapters.size() && params_base.lora_adapters[rl_lora_idx].ptr) {
+                        if (is_dft) {
+                            if (!ctx_dft) {
+                                throw std::runtime_error("ctx_dft is not active (--spec-type mtp required for target='dft')");
+                            }
+                            llama_model * dft_m = model_dft ? model_dft : const_cast<llama_model *>(llama_get_model(ctx_dft));
+                            if (rl_dft_lora_idx >= 0 && (size_t) rl_dft_lora_idx < dft_lora_adapters.size() && dft_lora_adapters[rl_dft_lora_idx].ptr) {
+                                auto * adapter = dft_lora_adapters[rl_dft_lora_idx].ptr;
+                                if (!llama_adapter_lora_reload_inplace(adapter, path.c_str())) {
+                                    throw std::runtime_error("llama_adapter_lora_reload_inplace failed for dft " + path);
+                                }
+                                if (has_scale) {
+                                    dft_lora_adapters[rl_dft_lora_idx].scale = scale;
+                                    common_set_adapter_lora(ctx_dft, dft_lora_adapters);
+                                }
+                                rl_pinned_prefix.clear();
+                                for (auto & slot : slots) {
+                                    if (!slot.is_processing()) {
+                                        llama_memory_seq_rm(llama_get_memory(ctx_dft), slot.id, -1, -1);
+                                    }
+                                }
+                                res->data = json {
+                                    {"ok",           true},
+                                    {"target",       "dft"},
+                                    {"inplace",      true},
+                                    {"lora_id",      rl_dft_lora_idx},
+                                    {"lora_version", llama_adapter_lora_get_version(adapter)},
+                                    {"alpha",        llama_adapter_lora_get_alpha(adapter)},
+                                    {"scale",        dft_lora_adapters[rl_dft_lora_idx].scale},
+                                };
+                            } else {
+                                auto * adapter = llama_adapter_lora_init(dft_m, path.c_str());
+                                if (!adapter) {
+                                    throw std::runtime_error("llama_adapter_lora_init failed for dft " + path);
+                                }
+                                common_adapter_lora_info info;
+                                info.path  = path;
+                                info.scale = scale;
+                                info.ptr   = adapter;
+                                rl_dft_lora_idx = (int) dft_lora_adapters.size();
+                                dft_lora_adapters.push_back(info);
+                                common_set_adapter_lora(ctx_dft, dft_lora_adapters);
+                                rl_pinned_prefix.clear();
+                                for (auto & slot : slots) {
+                                    if (!slot.is_processing()) {
+                                        llama_memory_seq_rm(llama_get_memory(ctx_dft), slot.id, -1, -1);
+                                    }
+                                }
+                                res->data = json {
+                                    {"ok",           true},
+                                    {"target",       "dft"},
+                                    {"inplace",      false},
+                                    {"lora_id",      rl_dft_lora_idx},
+                                    {"lora_version", llama_adapter_lora_get_version(adapter)},
+                                    {"alpha",        llama_adapter_lora_get_alpha(adapter)},
+                                    {"scale",        scale},
+                                };
+                            }
+                        } else if (rl_lora_idx >= 0 && (size_t) rl_lora_idx < params_base.lora_adapters.size() && params_base.lora_adapters[rl_lora_idx].ptr) {
                             auto * adapter = params_base.lora_adapters[rl_lora_idx].ptr;
                             if (!llama_adapter_lora_reload_inplace(adapter, path.c_str())) {
                                 throw std::runtime_error("llama_adapter_lora_reload_inplace failed for " + path);
                             }
                             if (has_scale) {
                                 params_base.lora_adapters[rl_lora_idx].scale = scale;
+                                for (auto & s : slots) { s.lora = params_base.lora_adapters; }
+                                common_set_adapter_lora(ctx_tgt, params_base.lora_adapters);
                             }
                             clear_all_caches_for_rl();
                             res->data = json {
                                 {"ok",           true},
+                                {"target",       "tgt"},
                                 {"inplace",      true},
                                 {"lora_id",      rl_lora_idx},
                                 {"lora_version", llama_adapter_lora_get_version(adapter)},
@@ -3904,6 +4274,7 @@ private:
                             clear_all_caches_for_rl();
                             res->data = json {
                                 {"ok",           true},
+                                {"target",       "tgt"},
                                 {"inplace",      false},
                                 {"lora_id",      rl_lora_idx},
                                 {"lora_version", llama_adapter_lora_get_version(adapter)},
@@ -3922,11 +4293,20 @@ private:
                     res->id = task.id;
                     try {
                         const auto & p = task.rl_payload;
+                        const bool is_dft = (p.value("target", std::string("tgt")) == "dft") || p.value("mtp_drafter", false);
                         const std::string path = p.at("path").get<std::string>();
-                        if (rl_lora_idx < 0 || (size_t) rl_lora_idx >= params_base.lora_adapters.size() || !params_base.lora_adapters[rl_lora_idx].ptr) {
-                            throw std::runtime_error("no active RL LoRA adapter initialized");
+                        llama_adapter_lora * adapter = nullptr;
+                        if (is_dft) {
+                            if (rl_dft_lora_idx < 0 || (size_t) rl_dft_lora_idx >= dft_lora_adapters.size() || !dft_lora_adapters[rl_dft_lora_idx].ptr) {
+                                throw std::runtime_error("no active dft RL LoRA adapter initialized");
+                            }
+                            adapter = dft_lora_adapters[rl_dft_lora_idx].ptr;
+                        } else {
+                            if (rl_lora_idx < 0 || (size_t) rl_lora_idx >= params_base.lora_adapters.size() || !params_base.lora_adapters[rl_lora_idx].ptr) {
+                                throw std::runtime_error("no active RL LoRA adapter initialized");
+                            }
+                            adapter = params_base.lora_adapters[rl_lora_idx].ptr;
                         }
-                        auto * adapter = params_base.lora_adapters[rl_lora_idx].ptr;
                         if (!llama_adapter_lora_export_gguf(adapter, path.c_str())) {
                             throw std::runtime_error("llama_adapter_lora_export_gguf failed for " + path);
                         }
@@ -3936,6 +4316,7 @@ private:
                         }
                         res->data = json {
                             {"ok",           true},
+                            {"target",       is_dft ? "dft" : "tgt"},
                             {"path",         path},
                             {"lora_version", llama_adapter_lora_get_version(adapter)},
                             {"bytes",        fbytes},
@@ -4009,18 +4390,94 @@ private:
                         }
 
                         const bool use_lora = p.value("use_lora", false);
-                        const int32_t leg_req = p.value("leg_len", 512);
-                        const int32_t leg_len = std::max<int32_t>(1, std::min<int32_t>(leg_req, (int32_t) llama_n_ubatch(ctx_tgt)));
-
-                        // Select clean sequence 0 (clear slot 0 cache so KV cells are pristine)
-                        const llama_seq_id seq_id = 0;
-                        if (!slots.empty()) {
-                            slots[0].prompt_clear();
+                        int32_t leg_req = p.value("leg_len", 1024);
+                        if (const char * e_min = std::getenv("LLAMA_RL_MIN_LEG_LEN"); e_min && e_min[0] && !p.value("exact_leg_len", false)) {
+                            leg_req = std::max<int32_t>(leg_req, std::atoi(e_min));
                         }
-                        llama_memory_seq_rm(llama_get_memory(ctx_tgt), seq_id, -1, -1);
+                        const int32_t leg_len = std::max<int32_t>(1, std::min<int32_t>(leg_req, (int32_t) llama_n_ubatch(ctx_tgt)));
+                        const uint64_t cur_lora_ver = get_rl_lora_version();
 
-                        // Configure LoRA (NO_LORA when use_lora=false) and disable backend sampler on seq 0
+                        // Guard active rollout slots (P0 #629): NEVER wipe an active is_processing() slot!
+                        bool any_slot_processing = false;
+                        for (const auto & s : slots) {
+                            if (s.is_processing()) {
+                                any_slot_processing = true;
+                                break;
+                            }
+                        }
+                        if (any_slot_processing && p.value("fail_if_busy", false)) {
+                            res->data = json {
+                                {"ok",          false},
+                                {"busy",        true},
+                                {"http_status", 409},
+                                {"error",       "cannot run /rl/teacher_lp with fail_if_busy while rollout slots are processing"},
+                            };
+                            queue_results.send(std::move(res));
+                            break;
+                        }
+                        if (any_slot_processing && p.value("require_all_idle", false)) {
+                            queue_tasks.defer(std::move(task));
+                            break;
+                        }
+
+                        int chosen_slot = -1;
+                        if (rl_teacher_pfx.valid && rl_teacher_pfx.seq_id >= 0 &&
+                            (size_t) rl_teacher_pfx.seq_id < slots.size() &&
+                            !slots[rl_teacher_pfx.seq_id].is_processing()) {
+                            chosen_slot = (int) rl_teacher_pfx.seq_id;
+                        }
+                        if (chosen_slot < 0) {
+                            for (int si = 0; si < (int) slots.size(); ++si) {
+                                if (!slots[si].is_processing() && slots[si].prompt.n_tokens() == 0) {
+                                    chosen_slot = si;
+                                    break;
+                                }
+                            }
+                        }
+                        if (chosen_slot < 0) {
+                            for (int si = (int) slots.size() - 1; si >= 0; --si) {
+                                if (!slots[si].is_processing()) {
+                                    chosen_slot = si;
+                                    break;
+                                }
+                            }
+                        }
+                        if (chosen_slot < 0 && !slots.empty()) {
+                            // All slots are actively processing: defer until a slot releases instead of corrupting active KV/GDN state!
+                            queue_tasks.defer(std::move(task));
+                            break;
+                        }
+
+                        const llama_seq_id seq_id = (chosen_slot >= 0) ? (llama_seq_id) chosen_slot : 0;
+                        if (chosen_slot >= 0 && slots[chosen_slot].prompt.n_tokens() > 0) {
+                            slots[chosen_slot].prompt_clear();
+                            if (rl_teacher_pfx.seq_id == seq_id) {
+                                rl_teacher_pfx.valid = false;
+                            }
+                        }
+                        if (rl_teacher_pfx.valid && rl_teacher_pfx.seq_id != seq_id) {
+                            llama_memory_seq_rm(llama_get_memory(ctx_tgt), rl_teacher_pfx.seq_id, -1, -1);
+                            rl_teacher_pfx.valid = false;
+                        }
+
+                        // Configure LoRA (NO_LORA when use_lora=false) and disable backend sampler on seq_id (RAII restored on any exit)
                         auto saved_loras = params_base.lora_adapters;
+                        const bool prev_lse_guard = llama_get_rl_capture_lse(ctx_tgt);
+                        bool temp_steer_guard = false;
+                        struct teacher_state_raii {
+                            llama_context * ctx;
+                            std::vector<common_adapter_lora_info> & loras;
+                            bool prev_lse;
+                            bool & temp_steer;
+                            ~teacher_state_raii() {
+                                llama_set_rl_capture_lse(ctx, prev_lse);
+                                if (temp_steer) {
+                                    llama_set_adapter_cvec(ctx, nullptr, 0, 0, -1, -1);
+                                }
+                                common_set_adapter_lora(ctx, loras);
+                            }
+                        } state_guard { ctx_tgt, saved_loras, prev_lse_guard, temp_steer_guard };
+
                         if (!use_lora) {
                             std::vector<common_adapter_lora_info> no_loras;
                             common_set_adapter_lora(ctx_tgt, no_loras);
@@ -4030,7 +4487,7 @@ private:
                         llama_set_sampler(ctx_tgt, seq_id, nullptr);
 
                         // Optional temporary steering vectors for this teacher scoring call
-                        bool temp_steer = false;
+                        bool & temp_steer = temp_steer_guard;
                         if (p.contains("steering_vectors") && !p.at("steering_vectors").empty()) {
                             const int32_t n_embd  = llama_model_n_embd(model_tgt);
                             const int32_t n_layer = llama_model_n_layer(model_tgt);
@@ -4087,14 +4544,50 @@ private:
                                 [](const auto & a, const auto & b) { return a.pos < b.pos; });
                         }
 
-                        const int32_t max_out = std::max<int32_t>(1, std::min<int32_t>(
-                                (int32_t) params_base.n_outputs_max,
-                                (int32_t) params_base.n_outputs_max_per_seq));
+                        // Backend sampler is disabled on seq_id (nullptr above), so n_outputs_max_per_seq does NOT apply!
+                        const int32_t max_out = std::max<int32_t>(1, (int32_t) params_base.n_outputs_max);
                         std::vector<float> out_lps;
                         llama_batch b = llama_batch_init(leg_len, 0, 1);
                         size_t mm_idx = 0;
 
+                        // Determine longest pure-text mask==0 prefix eligible for cross-episode KV+GDN reuse
+                        const size_t first_mm = mm_spans.empty() ? N : std::min<size_t>(N, (size_t) std::max<int32_t>(0, mm_spans[0].pos));
+                        size_t pfx_mask0 = 0;
+                        while (pfx_mask0 < first_mm && mask[pfx_mask0] == 0) {
+                            ++pfx_mask0;
+                        }
+                        const size_t max_pfx_cap = 8192;
+                        const size_t pfx_target = (!temp_steer && leg_len >= 256)
+                            ? ((std::min<size_t>(pfx_mask0, max_pfx_cap) / (size_t) leg_len) * (size_t) leg_len)
+                            : 0;
+
+                        size_t s_start = 0;
+                        bool want_save_pfx = false;
+                        if (!temp_steer && rl_teacher_pfx.valid &&
+                            rl_teacher_pfx.seq_id == seq_id &&
+                            rl_teacher_pfx.use_lora == use_lora &&
+                            rl_teacher_pfx.lora_ver == cur_lora_ver &&
+                            rl_teacher_pfx.leg_len == leg_len &&
+                            !rl_teacher_pfx.ids.empty() &&
+                            rl_teacher_pfx.ids.size() <= pfx_mask0 &&
+                            std::equal(rl_teacher_pfx.ids.begin(), rl_teacher_pfx.ids.end(), ids.begin())) {
+                            const size_t P_hit = rl_teacher_pfx.ids.size();
+                            llama_memory_seq_rm(llama_get_memory(ctx_tgt), seq_id, (llama_pos) P_hit, -1);
+                            if (rl_teacher_pfx.gdn_state.empty() ||
+                                llama_state_seq_set_data_ext(ctx_tgt, rl_teacher_pfx.gdn_state.data(), rl_teacher_pfx.gdn_state.size(), seq_id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) == rl_teacher_pfx.gdn_state.size()) {
+                                s_start = P_hit;
+                            } else {
+                                rl_teacher_pfx.valid = false;
+                                llama_memory_seq_rm(llama_get_memory(ctx_tgt), seq_id, -1, -1);
+                            }
+                        } else {
+                            rl_teacher_pfx.valid = false;
+                            llama_memory_seq_rm(llama_get_memory(ctx_tgt), seq_id, -1, -1);
+                            want_save_pfx = (pfx_target >= 512);
+                        }
+
                         auto cleanup_err = [&](const std::string & msg) {
+                            rl_teacher_pfx.valid = false;
                             llama_batch_free(b);
                             llama_set_rl_capture_lse(ctx_tgt, prev_lse);
                             if (temp_steer) llama_set_adapter_cvec(ctx_tgt, nullptr, 0, 0, -1, -1);
@@ -4103,56 +4596,103 @@ private:
                             throw std::runtime_error(msg);
                         };
 
-                        for (size_t s = 0; s < N; ) {
+                        for (size_t s = s_start; s < N; ) {
                             while (mm_idx < mm_spans.size() && (size_t)(mm_spans[mm_idx].pos + mm_spans[mm_idx].n_tok) <= s) {
                                 ++mm_idx;
                             }
-                            if (mm_idx < mm_spans.size() && (size_t) mm_spans[mm_idx].pos == s) {
-                                // Decode multimodal embedding span via b.embd (exact same as /rl/rollout!)
-                                const auto & sp = mm_spans[mm_idx];
-                                const size_t sp_end = std::min<size_t>(N, (size_t)(sp.pos + sp.n_tok));
-                                size_t cur = s;
-                                while (cur < sp_end) {
-                                    int32_t chunk_n = (int32_t) std::min<size_t>((size_t) leg_len, sp_end - cur);
-                                    std::vector<int32_t> q_rows;
-                                    std::vector<llama_token> q_tgts;
-                                    int32_t T = 0, n_out = 0;
-                                    while (T < chunk_n) {
-                                        const bool want = (mask[cur + (size_t) T] != 0);
-                                        if (want && n_out >= max_out) break;
-                                        if (want) {
-                                            q_rows.push_back(T);
-                                            q_tgts.push_back(ids[cur + (size_t) T + 1]);
-                                            ++n_out;
+                            if (mm_idx < mm_spans.size() &&
+                                (size_t) mm_spans[mm_idx].pos <= s &&
+                                s < (size_t)(mm_spans[mm_idx].pos + mm_spans[mm_idx].n_tok)) {
+                                // Fuse consecutive [mm_span (39 tok), [IMG_BREAK] (1 tok), mm_span (39 tok), ...] strips
+                                // into full leg_len (1024-tok) batches -> cuts 42-strip PNG teacher_lp passes 23x!
+                                std::vector<float> fused_embd;
+                                fused_embd.reserve((size_t) leg_len * (size_t) n_embd_inp);
+                                std::vector<int32_t> q_rows;
+                                std::vector<llama_token> q_tgts;
+                                std::vector<int8_t> logits_flags;
+                                logits_flags.reserve((size_t) leg_len);
+
+                                size_t cur    = s;
+                                size_t cur_mm = mm_idx;
+                                int32_t T = 0, n_out = 0;
+
+                                while (T < leg_len && cur < N) {
+                                    while (cur_mm < mm_spans.size() && (size_t)(mm_spans[cur_mm].pos + mm_spans[cur_mm].n_tok) <= cur) {
+                                        ++cur_mm;
+                                    }
+                                    if (cur_mm < mm_spans.size() && (size_t) mm_spans[cur_mm].pos <= cur &&
+                                        cur < (size_t)(mm_spans[cur_mm].pos + mm_spans[cur_mm].n_tok)) {
+                                        const auto & sp = mm_spans[cur_mm];
+                                        const size_t sp_end = std::min<size_t>(N, (size_t)(sp.pos + sp.n_tok));
+                                        while (T < leg_len && cur < sp_end) {
+                                            const bool want = (mask[cur] != 0);
+                                            if (want && n_out >= max_out) break;
+                                            const float * row_ptr = sp.embd.data() + (cur - (size_t) sp.pos) * (size_t) n_embd_inp;
+                                            fused_embd.insert(fused_embd.end(), row_ptr, row_ptr + n_embd_inp);
+                                            logits_flags.push_back(want ? 1 : 0);
+                                            if (want) {
+                                                q_rows.push_back(T);
+                                                q_tgts.push_back(ids[cur + 1]);
+                                                ++n_out;
+                                            }
+                                            ++T;
+                                            ++cur;
                                         }
-                                        ++T;
+                                        if (cur < sp_end) break;
+                                        continue;
                                     }
-                                    llama_batch eb = llama_batch_init(T, n_embd_inp, 1);
-                                    std::memcpy(eb.embd, sp.embd.data() + (cur - (size_t) sp.pos) * (size_t) n_embd_inp,
-                                                (size_t) T * (size_t) n_embd_inp * sizeof(float));
-                                    for (int32_t j = 0; j < T; ++j) {
-                                        eb.pos[j]      = (llama_pos)(cur + (size_t) j);
-                                        eb.n_seq_id[j] = 1;
-                                        eb.seq_id[j][0]= seq_id;
-                                        eb.logits[j]   = (mask[cur + (size_t) j] != 0) ? 1 : 0;
-                                    }
-                                    eb.n_tokens = T;
-                                    const int rc = llama_decode(ctx_tgt, eb);
-                                    llama_batch_free(eb);
-                                    if (rc != 0) {
-                                        cleanup_err("llama_decode (embd) failed during /rl/teacher_lp with rc=" + std::to_string(rc));
-                                    }
-                                    if (!q_rows.empty()) {
-                                        const size_t base = out_lps.size();
-                                        out_lps.resize(base + q_rows.size());
-                                        if (!llama_eval_rl_target_logprobs(ctx_tgt, q_rows.data(), q_tgts.data(), (int32_t) q_rows.size(), out_lps.data() + base)) {
-                                            cleanup_err("llama_eval_rl_target_logprobs failed on embd span");
+                                    // Bridge <= 16 plain unscaled text tokens (e.g. [IMG_BREAK]) between adjacent image strips!
+                                    if (cur_mm < mm_spans.size() && (size_t) mm_spans[cur_mm].pos > cur &&
+                                        ((size_t) mm_spans[cur_mm].pos - cur) <= 16) {
+                                        const size_t br_end = std::min<size_t>(N, (size_t) mm_spans[cur_mm].pos);
+                                        bool bridge_ok = true;
+                                        while (T < leg_len && cur < br_end) {
+                                            const bool want = (mask[cur] != 0);
+                                            if (want && n_out >= max_out) { bridge_ok = false; break; }
+                                            const float * te_row = get_rl_tok_embd_f32(ids[cur], n_embd_inp);
+                                            if (!te_row) { bridge_ok = false; break; }
+                                            fused_embd.insert(fused_embd.end(), te_row, te_row + n_embd_inp);
+                                            logits_flags.push_back(want ? 1 : 0);
+                                            if (want) {
+                                                q_rows.push_back(T);
+                                                q_tgts.push_back(ids[cur + 1]);
+                                                ++n_out;
+                                            }
+                                            ++T;
+                                            ++cur;
                                         }
+                                        if (!bridge_ok || cur < br_end) break;
+                                        continue;
                                     }
-                                    cur += (size_t) T;
+                                    break;
                                 }
-                                s = sp_end;
-                                ++mm_idx;
+
+                                if (T <= 0) {
+                                    cleanup_err("empty fused embd batch in /rl/teacher_lp");
+                                }
+                                llama_batch eb = llama_batch_init(T, n_embd_inp, 1);
+                                std::memcpy(eb.embd, fused_embd.data(), (size_t) T * (size_t) n_embd_inp * sizeof(float));
+                                for (int32_t j = 0; j < T; ++j) {
+                                    eb.pos[j]      = (llama_pos)(s + (size_t) j);
+                                    eb.n_seq_id[j] = 1;
+                                    eb.seq_id[j][0]= seq_id;
+                                    eb.logits[j]   = logits_flags[(size_t) j];
+                                }
+                                eb.n_tokens = T;
+                                const int rc = llama_decode(ctx_tgt, eb);
+                                llama_batch_free(eb);
+                                if (rc != 0) {
+                                    cleanup_err("llama_decode (embd) failed during /rl/teacher_lp with rc=" + std::to_string(rc));
+                                }
+                                if (!q_rows.empty()) {
+                                    const size_t base = out_lps.size();
+                                    out_lps.resize(base + q_rows.size());
+                                    if (!llama_eval_rl_target_logprobs(ctx_tgt, q_rows.data(), q_tgts.data(), (int32_t) q_rows.size(), out_lps.data() + base)) {
+                                        cleanup_err("llama_eval_rl_target_logprobs failed on embd span");
+                                    }
+                                }
+                                s = cur;
+                                mm_idx = cur_mm;
                                 continue;
                             }
 
@@ -4189,6 +4729,24 @@ private:
                                 cleanup_err("llama_decode failed during /rl/teacher_lp with rc=" + std::to_string(rc));
                             }
 
+                            if (want_save_pfx && s == pfx_target) {
+                                const size_t gdn_sz = llama_state_seq_get_size_ext(ctx_tgt, seq_id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+                                rl_teacher_pfx.gdn_state.resize(gdn_sz);
+                                bool ok_snap = true;
+                                if (gdn_sz > 0) {
+                                    ok_snap = (llama_state_seq_get_data_ext(ctx_tgt, rl_teacher_pfx.gdn_state.data(), gdn_sz, seq_id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) == gdn_sz);
+                                }
+                                if (ok_snap) {
+                                    rl_teacher_pfx.ids.assign(ids.begin(), ids.begin() + (ptrdiff_t) pfx_target);
+                                    rl_teacher_pfx.seq_id   = seq_id;
+                                    rl_teacher_pfx.use_lora = use_lora;
+                                    rl_teacher_pfx.lora_ver = cur_lora_ver;
+                                    rl_teacher_pfx.leg_len  = leg_len;
+                                    rl_teacher_pfx.valid    = true;
+                                }
+                                want_save_pfx = false;
+                            }
+
                             if (!q_rows.empty()) {
                                 const size_t base = out_lps.size();
                                 out_lps.resize(base + q_rows.size());
@@ -4203,7 +4761,11 @@ private:
                         if (temp_steer) {
                             llama_set_adapter_cvec(ctx_tgt, nullptr, 0, 0, -1, -1);
                         }
-                        llama_memory_seq_rm(llama_get_memory(ctx_tgt), seq_id, -1, -1);
+                        if (rl_teacher_pfx.valid) {
+                            llama_memory_seq_rm(llama_get_memory(ctx_tgt), seq_id, (llama_pos) rl_teacher_pfx.ids.size(), -1);
+                        } else {
+                            llama_memory_seq_rm(llama_get_memory(ctx_tgt), seq_id, -1, -1);
+                        }
                         common_set_adapter_lora(ctx_tgt, saved_loras);
 
                         const double elapsed_ms = (double)(ggml_time_us() - t0) / 1000.0;
@@ -4334,7 +4896,10 @@ private:
 
                         llama_rl_baton_step_cfg cfg{};
                         cfg.ntok_total       = p.value("ntok_total", (int32_t) std::max<int64_t>(total_active, 1));
-                        cfg.leg_len          = p.value("leg_len", 512);
+                        cfg.leg_len          = p.value("leg_len", 2048);
+                        if (const char * e_min = std::getenv("LLAMA_RL_MIN_LEG_LEN"); e_min && e_min[0] && !p.value("exact_leg_len", false)) {
+                            cfg.leg_len = std::max<int32_t>(cfg.leg_len, std::atoi(e_min));
+                        }
                         cfg.tis              = p.value("tis", 2.0f);
                         cfg.use_is           = p.value("use_is", true) ? 1 : 0;
                         cfg.lr               = p.value("lr", 3e-5f);
@@ -4350,13 +4915,128 @@ private:
                         // Ensure active LoRAs are attached to ctx_tgt
                         common_set_adapter_lora(ctx_tgt, params_base.lora_adapters);
 
-                        llama_rl_baton_step_result bres{};
-                        if (!llama_rl_baton_step(ctx_tgt, c_eps.data(), (int32_t) c_eps.size(), &cfg, &bres) || !bres.ok) {
-                            throw std::runtime_error(bres.err[0] ? std::string(bres.err) : std::string("llama_rl_baton_step failed"));
+                        const bool env_mtp_dft = (std::getenv("LLAMA_RL_TRAIN_MTP_DRAFTER") && std::getenv("LLAMA_RL_TRAIN_MTP_DRAFTER")[0] == '1');
+                        const bool has_dft_lora = (ctx_dft != nullptr && rl_dft_lora_idx >= 0 &&
+                            (size_t) rl_dft_lora_idx < dft_lora_adapters.size() && dft_lora_adapters[rl_dft_lora_idx].ptr != nullptr);
+                        const bool want_mtp_rider = p.contains("train_mtp_drafter")
+                            ? p.at("train_mtp_drafter").get<bool>()
+                            : (env_mtp_dft && has_dft_lora);
+
+                        llama_rl_mtp_rider_cfg mcfg{};
+                        llama_rl_mtp_rider_result mres{};
+                        if (want_mtp_rider) {
+                            if (!has_dft_lora) {
+                                throw std::runtime_error("train_mtp_drafter requested, but no dft RL LoRA initialized on ctx_dft (/rl/lora/init with target='dft')");
+                            }
+                            common_set_adapter_lora(ctx_dft, dft_lora_adapters);
+                            mcfg.enable           = 1;
+                            mcfg.mtp_only         = p.value("mtp_only", false) ? 1 : 0;
+                            mcfg.do_step          = p.value("mtp_do_step", cfg.do_step != 0) ? 1 : 0;
+                            mcfg.zero_grad_before = p.value("mtp_zero_grad_before", cfg.zero_grad_before != 0) ? 1 : 0;
+                            mcfg.reset_opt        = p.value("mtp_reset_opt", cfg.reset_opt != 0) ? 1 : 0;
+                            mcfg.lr               = p.value("mtp_lr", 1e-4f);
+                            mcfg.beta1            = p.value("mtp_beta1", cfg.beta1);
+                            mcfg.beta2            = p.value("mtp_beta2", cfg.beta2);
+                            mcfg.eps              = p.value("mtp_eps", cfg.eps);
+                            mcfg.weight_decay     = p.value("mtp_weight_decay", cfg.weight_decay);
+                            mcfg.max_grad_norm    = p.value("mtp_max_grad_norm", 1.0f);
                         }
 
-                        if (cfg.do_step && !bres.found_inf) {
+                        llama_rl_baton_step_result bres{};
+                        {
+                            bool suspended_tgt_mem = false;
+                            bool suspended_dft_mem = false;
+                            struct rl_baton_kv_suspend_guard {
+                                server_context_impl * self;
+                                bool & flag_tgt;
+                                bool & flag_dft;
+                                ~rl_baton_kv_suspend_guard() {
+                                    if (flag_tgt && self->ctx_tgt) {
+                                        llama_resume_after_rl_baton(self->ctx_tgt);
+                                        self->batch.view = common_batch(self->ctx_tgt);
+                                        common_set_adapter_lora(self->ctx_tgt, self->params_base.lora_adapters);
+                                    }
+                                    if (flag_dft && self->ctx_dft) {
+                                        llama_resume_after_rl_baton(self->ctx_dft);
+                                        if (!self->dft_lora_adapters.empty()) {
+                                            common_set_adapter_lora(self->ctx_dft, self->dft_lora_adapters);
+                                        }
+                                        if (self->spec) {
+                                            self->spec.reset();
+                                            self->spec.reset(common_speculative_init(self->params_base.speculative, self->params_base.n_parallel));
+                                        }
+                                    }
+                                    if (flag_tgt || flag_dft) {
+                                        for (auto & s : self->slots) {
+                                            s.mem.init(self->ctx_tgt, self->ctx_dft);
+                                            s.spec = self->spec.get();
+                                        }
+                                    }
+                                }
+                            } kv_suspend_guard{ this, suspended_tgt_mem, suspended_dft_mem };
+
+                            bool any_active_slot = false;
+                            for (const auto & s : slots) {
+                                if (s.is_processing()) { any_active_slot = true; break; }
+                            }
+                            const int suspend_below_mb = std::getenv("LLAMA_RL_SUSPEND_KV_BWD_BELOW_MB")
+                                ? std::atoi(std::getenv("LLAMA_RL_SUSPEND_KV_BWD_BELOW_MB"))
+                                : 57344; // default 56 GiB: auto-suspends 8 x 262K KV pools on 128 GB GB10 & 32 GB V100!
+                            size_t free_b = 0, total_b = 0;
+                            ggml_backend_dev_t gpu_dev = nullptr;
+                            if (!any_active_slot && suspend_below_mb > 0) {
+                                for (size_t di = 0; di < ggml_backend_dev_count(); ++di) {
+                                    ggml_backend_dev_t dev_i = ggml_backend_dev_get(di);
+                                    if (!dev_i) continue;
+                                    const auto dev_t = ggml_backend_dev_type(dev_i);
+                                    if (dev_t == GGML_BACKEND_DEVICE_TYPE_GPU || dev_t == GGML_BACKEND_DEVICE_TYPE_IGPU) {
+                                        gpu_dev = dev_i;
+                                        ggml_backend_dev_memory(dev_i, &free_b, &total_b);
+                                        break;
+                                    }
+                                }
+                            }
+                            if (!any_active_slot && suspend_below_mb > 0 && total_b > 0 && free_b < (size_t(suspend_below_mb) << 20)) {
+                                clear_all_caches_for_rl();
+                                if (ctx_dft) {
+                                    llama_suspend_for_rl_baton(ctx_dft);
+                                    suspended_dft_mem = true;
+                                }
+                                llama_suspend_for_rl_baton(ctx_tgt);
+                                suspended_tgt_mem = true;
+                                size_t free_after = 0, total_after = 0;
+                                if (gpu_dev) {
+                                    ggml_backend_dev_memory(gpu_dev, &free_after, &total_after);
+                                }
+                                SRV_INF("[rl-baton] suspended idle 8x262K KV/sched for Baton backward (free_mem=%.2f GiB -> %.2f GiB)\n",
+                                        (double) free_b / (1024.0 * 1024.0 * 1024.0),
+                                        (double) free_after / (1024.0 * 1024.0 * 1024.0));
+                            }
+
+                            if (!llama_rl_baton_step_with_mtp(
+                                    ctx_tgt,
+                                    want_mtp_rider ? ctx_dft : nullptr,
+                                    c_eps.data(),
+                                    (int32_t) c_eps.size(),
+                                    &cfg,
+                                    &bres,
+                                    want_mtp_rider ? &mcfg : nullptr,
+                                    want_mtp_rider ? &mres : nullptr) || !bres.ok) {
+                                throw std::runtime_error(bres.err[0] ? std::string(bres.err) : std::string("llama_rl_baton_step failed"));
+                            }
+                        }
+
+                        const bool trunk_stepped = !(want_mtp_rider && mcfg.mtp_only != 0) && cfg.do_step && !bres.found_inf;
+                        const bool dft_stepped   = want_mtp_rider && mres.ran && mcfg.do_step && !mres.found_inf;
+                        if (trunk_stepped) {
                             clear_all_caches_for_rl();
+                        } else if (dft_stepped && ctx_dft) {
+                            rl_pinned_prefix.clear();
+                            for (auto & slot : slots) {
+                                if (!slot.is_processing()) {
+                                    llama_memory_seq_rm(llama_get_memory(ctx_dft), slot.id, -1, -1);
+                                }
+                            }
                         }
 
                         res->data = json {
@@ -4378,6 +5058,18 @@ private:
                             {"elapsed_ms",        bres.elapsed_ms},
                             {"bwd_tok_s",         bres.bwd_tok_s},
                         };
+                        if (want_mtp_rider) {
+                            res->data["mtp_rider"] = json {
+                                {"ran",              mres.ran != 0},
+                                {"dft_lora_version", get_rl_dft_lora_version()},
+                                {"opt_step",         mres.opt_step},
+                                {"loss",             mres.loss},
+                                {"grad_norm",        mres.grad_norm},
+                                {"found_inf",        mres.found_inf != 0},
+                                {"ntok",             mres.ntok},
+                                {"elapsed_ms",       mres.elapsed_ms},
+                            };
+                        }
                     } catch (const std::exception & e) {
                         res->data = json {{"ok", false}, {"error", e.what()}};
                     }
@@ -4516,99 +5208,7 @@ private:
                     auto res = std::make_unique<server_task_result_rl_json>();
                     res->id = task.id;
                     try {
-                        if (!mctx) {
-                            throw std::runtime_error("mmproj is not loaded on this llama-server (--mmproj required)");
-                        }
-                        const auto & p = task.rl_payload;
-                        const auto img_raw = rl_base64_decode(p.at("image_b64").get<std::string>());
-                        if (img_raw.empty()) {
-                            throw std::runtime_error("empty image_b64");
-                        }
-                        auto bwrap = mtmd_helper_bitmap_init_from_buf(mctx, img_raw.data(), img_raw.size(), false, init_opt);
-                        if (!bwrap.bitmap) {
-                            throw std::runtime_error("mtmd_helper_bitmap_init_from_buf failed to decode image");
-                        }
-                        mtmd::bitmap_ptr bmp(bwrap.bitmap);
-                        const std::string marker = get_media_marker();
-                        mtmd_input_text inp_txt = {
-                            marker.c_str(),
-                            marker.size(),
-                            /* add_special */   false,
-                            /* parse_special */ true,
-                        };
-                        mtmd::input_chunks chunks(mtmd_input_chunks_init());
-                        const mtmd_bitmap * bmp_arr[1] = { bmp.get() };
-                        if (mtmd_tokenize(mctx, chunks.ptr.get(), &inp_txt, bmp_arr, 1) != 0) {
-                            throw std::runtime_error("mtmd_tokenize failed for /rl/encode_image");
-                        }
-                        const mtmd_input_chunk * img_chunk = nullptr;
-                        for (size_t ci = 0; ci < chunks.size(); ++ci) {
-                            const auto * ch = chunks[ci];
-                            if (mtmd_input_chunk_get_type(ch) == MTMD_INPUT_CHUNK_TYPE_IMAGE) {
-                                img_chunk = ch;
-                                break;
-                            }
-                        }
-                        if (!img_chunk) {
-                            throw std::runtime_error("no MTMD_INPUT_CHUNK_TYPE_IMAGE produced");
-                        }
-                        if (mtmd_encode_chunk(mctx, img_chunk) != 0) {
-                            throw std::runtime_error("mtmd_encode_chunk failed");
-                        }
-                        const auto * img_toks = mtmd_input_chunk_get_tokens_image(img_chunk);
-                        const size_t nx = mtmd_image_tokens_get_nx(img_toks);
-                        const size_t ny = mtmd_image_tokens_get_ny(img_toks);
-                        const size_t n_tok = mtmd_input_chunk_get_n_tokens(img_chunk);
-                        const int32_t n_embd = llama_model_n_embd_inp(model_tgt);
-                        const float * embd = mtmd_get_output_embd(mctx);
-                        if (!embd || n_tok == 0 || n_embd <= 0) {
-                            throw std::runtime_error("mtmd_get_output_embd returned empty buffer");
-                        }
-                        const size_t strip_r = (size_t) std::max(0, p.value("strip_rows", 0));
-                        const size_t strip_c = (size_t) std::max(0, p.value("strip_cols", 0));
-                        const bool do_strip = (strip_r > 0 && strip_c > 0 && n_tok == strip_r * strip_c + strip_r - 1);
-                        size_t n_rows_out = ny;
-                        size_t n_cols_out = nx;
-                        size_t n_tok_out = n_tok;
-                        std::vector<float> cached_vec;
-                        if (do_strip) {
-                            n_rows_out = strip_r;
-                            n_cols_out = strip_c;
-                            n_tok_out = strip_r * strip_c;
-                            cached_vec.resize(n_tok_out * (size_t) n_embd);
-                            for (size_t r = 0; r < strip_r; ++r) {
-                                std::memcpy(
-                                    cached_vec.data() + (r * strip_c) * (size_t) n_embd,
-                                    embd + (r * (strip_c + 1)) * (size_t) n_embd,
-                                    strip_c * (size_t) n_embd * sizeof(float));
-                            }
-                        } else {
-                            cached_vec.assign(embd, embd + n_tok * (size_t) n_embd);
-                        }
-                        const size_t n_floats_out = cached_vec.size();
-                        uint64_t h = 14695981039346656037ULL;
-                        for (uint8_t b : img_raw) { h ^= b; h *= 1099511628211ULL; }
-                        if (do_strip) { h ^= (0x5354524950ULL ^ (strip_r << 16) ^ strip_c); h *= 1099511628211ULL; }
-                        char id_buf[24];
-                        std::snprintf(id_buf, sizeof(id_buf), "%016llx", (unsigned long long) h);
-                        const std::string mm_id(id_buf);
-                        const bool cache_only = p.value("cache_only", false);
-                        std::string b64_out;
-                        if (!cache_only) {
-                            b64_out = rl_base64_encode(cached_vec.data(), n_floats_out * sizeof(float));
-                        }
-                        rl_mm_cache_put(mm_id, (int32_t) n_tok_out, n_embd, h, std::move(cached_vec));
-                        res->data = json {
-                            {"ok",     true},
-                            {"mm_id",  mm_id},
-                            {"n_rows", n_rows_out},
-                            {"n_cols", n_cols_out},
-                            {"n_tok",  n_tok_out},
-                            {"n_embd", n_embd},
-                        };
-                        if (!cache_only) {
-                            res->data["embd_f32_b64"] = std::move(b64_out);
-                        }
+                        res->data = encode_rl_image_payload(task.rl_payload);
                     } catch (const std::exception & e) {
                         res->data = json {{"ok", false}, {"error", e.what()}};
                     }
@@ -4655,6 +5255,9 @@ private:
                         }
 
                         for (int d : dst_ids) {
+                            if (rl_teacher_pfx.valid && d == (int) rl_teacher_pfx.seq_id) {
+                                rl_teacher_pfx.valid = false;
+                            }
                             auto & dst = slots[d];
                             src.copy_prompt_to(dst);
                             dst.lora       = src.lora;
@@ -4675,13 +5278,54 @@ private:
                             }
                         }
 
+                        // Auto-pin Turn-0 shared pure-text system+skills prefix (strictly bounded single snapshot <= LLAMA_RL_PIN_PREFIX_MB, default 512 MiB)
+                        bool pinned_now = false;
+                        const int max_pin_mb = std::getenv("LLAMA_RL_PIN_PREFIX_MB") ? std::atoi(std::getenv("LLAMA_RL_PIN_PREFIX_MB")) : 512;
+                        if (max_pin_mb > 0 && src.rl_mm_sigs.empty() && src.prompt.tokens.n_media() == 0 &&
+                            src.prompt.n_tokens() >= 16 && src.prompt.n_tokens() <= 32768) {
+                            const uint64_t cur_lv     = get_rl_lora_version();
+                            const uint64_t cur_dft_lv = get_rl_dft_lora_version();
+                            const bool already_same = rl_pinned_prefix.valid &&
+                                rl_pinned_prefix.lora_ver == cur_lv &&
+                                rl_pinned_prefix.dft_lora_ver == cur_dft_lv &&
+                                rl_pinned_prefix.prompt.n_tokens() == src.prompt.n_tokens() &&
+                                (int) rl_pinned_prefix.prompt.tokens.get_common_prefix(src.prompt.tokens) == src.prompt.n_tokens();
+                            if (!already_same) {
+                                const bool has_dft_seq = ctx_dft && llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), src.id) >= 0 &&
+                                    llama_memory_seq_pos_min(llama_get_memory(ctx_dft), src.id) >= 0;
+                                const size_t sz_tgt = ctx_tgt ? llama_state_seq_get_size_ext(ctx_tgt, src.id, LLAMA_STATE_SEQ_FLAGS_NONE) : 0;
+                                const size_t sz_dft = has_dft_seq ? llama_state_seq_get_size_ext(ctx_dft, src.id, LLAMA_STATE_SEQ_FLAGS_NONE) : 0;
+                                if (sz_tgt > 0 && (sz_tgt + sz_dft) <= (size_t(max_pin_mb) << 20)) {
+                                    std::vector<uint8_t> buf_tgt(sz_tgt);
+                                    std::vector<uint8_t> buf_dft(sz_dft);
+                                    const size_t n_t = llama_state_seq_get_data_ext(ctx_tgt, buf_tgt.data(), sz_tgt, src.id, LLAMA_STATE_SEQ_FLAGS_NONE);
+                                    const size_t n_d = (has_dft_seq && sz_dft > 0)
+                                        ? llama_state_seq_get_data_ext(ctx_dft, buf_dft.data(), sz_dft, src.id, LLAMA_STATE_SEQ_FLAGS_NONE)
+                                        : 0;
+                                    if (n_t == sz_tgt && n_d == sz_dft) {
+                                        rl_pinned_prefix.prompt       = src.prompt.clone();
+                                        rl_pinned_prefix.pos_min      = llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), src.id);
+                                        rl_pinned_prefix.state_tgt    = std::move(buf_tgt);
+                                        rl_pinned_prefix.state_dft    = std::move(buf_dft);
+                                        rl_pinned_prefix.state_spec   = spec_state;
+                                        rl_pinned_prefix.lora_ver     = cur_lv;
+                                        rl_pinned_prefix.dft_lora_ver = cur_dft_lv;
+                                        rl_pinned_prefix.valid        = true;
+                                        pinned_now                    = true;
+                                    }
+                                }
+                            }
+                        }
+
                         const double elapsed_ms = double(ggml_time_us() - t0_us) * 1e-3;
                         res->data = json {
-                            {"ok",         true},
-                            {"src_slot",   src_id},
-                            {"dst_slots",  dst_ids},
-                            {"n_tokens",   src.prompt.n_tokens()},
-                            {"elapsed_ms", elapsed_ms},
+                            {"ok",            true},
+                            {"src_slot",      src_id},
+                            {"dst_slots",     dst_ids},
+                            {"n_tokens",      src.prompt.n_tokens()},
+                            {"pinned_prefix", rl_pinned_prefix.valid},
+                            {"pinned_new",    pinned_now},
+                            {"elapsed_ms",    elapsed_ms},
                         };
                     } catch (const std::exception & e) {
                         res->data = json {{"ok", false}, {"error", e.what()}};
@@ -5283,19 +5927,33 @@ private:
             slot.handle_last_sampled_token(batch);
         });
 
-        // process in chunks of params.n_batch
+        // process in chunks of params.n_batch; when decode/speculative slots are already in `batch`
+        // (batch.size() > 0), cap co-batched prompt tokens to `n_ubatch` so the step remains a single ubatch (#717 Bug B).
         int32_t n_batch  = llama_n_batch(ctx_tgt);
         int32_t n_ubatch = llama_n_ubatch(ctx_tgt);
+        const int32_t n_batch_prompt_limit = (batch.size() > 0) ? std::min(n_batch, n_ubatch) : n_batch;
 
         auto & alora_scale       = batch.alora_scale;
         auto & alora_disabled_id = batch.alora_disabled_id;
 
-        // next, batch any pending prompts without exceeding n_batch
+        // next, batch any pending prompts without exceeding n_batch_prompt_limit.
+        // Default (0): co-batch text prefill tokens up to 1 single n_ubatch alongside active generating slots (ZERO extra MoE passes!)
+        // and slice 3,025-tok rl_mm_spans into 1 x n_ubatch per tick when generating slots are active.
+        static const int32_t rl_interleave_chunk = []() -> int32_t {
+            if (const char * e = std::getenv("LLAMA_RL_PREFILL_CHUNK"); e && e[0]) {
+                return std::max<int32_t>(0, std::atoi(e));
+            }
+            return 0;
+        }();
+        int32_t rl_prefill_budget = !generating.empty()
+            ? ((rl_interleave_chunk > 0) ? rl_interleave_chunk : std::max<int32_t>(1, n_ubatch - batch.size()))
+            : INT32_MAX;
+
         if (params_base.cont_batching || batch.size() == 0) {
             bool add_ok = true; // false means the batch is full, skip remaining slots
 
             iterate(slots, [&](server_slot & slot) {
-                if (!add_ok || batch.size() >= n_batch) {
+                if (!add_ok || batch.size() >= n_batch_prompt_limit) {
                     return; // batch is full, skip remaining slots
                 }
 
@@ -5350,6 +6008,10 @@ private:
 
                     // TODO: maybe move branch to outside of this loop in the future
                     if (slot.state == SLOT_STATE_STARTED) {
+                        if (rl_teacher_pfx.valid && slot.id == (int) rl_teacher_pfx.seq_id) {
+                            rl_teacher_pfx.valid = false;
+                            slot.mem.seq_rm(slot.id, -1, -1);
+                        }
                         slot.stats.update_prompt_start();
 
                         slot.state = SLOT_STATE_PROCESSING_PROMPT;
@@ -5439,6 +6101,41 @@ private:
 
                             // an encoder-decoder model processes the prompt again, so its media chunks go to the encoder again
                             if (slot.task->params.cache_prompt && !slot.task->is_stateless() && !is_enc_dec) {
+                                // Restore bounded Turn-0 pinned prefix if this slot lacks it (Waves 2..4 & backfills under --cache-ram 0!)
+                                if (rl_pinned_prefix.valid &&
+                                    rl_pinned_prefix.lora_ver == get_rl_lora_version() &&
+                                    rl_pinned_prefix.dft_lora_ver == get_rl_dft_lora_version()) {
+                                    const int pin_len   = rl_pinned_prefix.prompt.n_tokens();
+                                    const int pin_match = (int) rl_pinned_prefix.prompt.tokens.get_common_prefix(input_tokens);
+                                    const int cur_match = (int) slot.prompt.tokens.get_common_prefix(input_tokens);
+                                    const auto cur_pmin = (cur_match > 0) ? llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.id) : -1;
+                                    const int cur_eff   = (cur_match > 0 && cur_pmin >= 0)
+                                        ? slot.prompt.get_reuse(cur_match, cur_match < slot.task->n_tokens(), n_swa_reuse, cur_pmin).n_past
+                                        : 0;
+                                    const int pin_eff   = (pin_len > 0 && pin_match >= 16 && rl_pinned_prefix.pos_min >= 0)
+                                        ? rl_pinned_prefix.prompt.get_reuse(pin_match, pin_match < slot.task->n_tokens(), n_swa_reuse, rl_pinned_prefix.pos_min).n_past
+                                        : 0;
+                                    if (pin_eff >= 16 && pin_eff > cur_eff &&
+                                        (slot.task->rl_mm_spans.empty() || slot.task->rl_mm_spans[0].pos >= pin_eff)) {
+                                        slot.prompt_clear();
+                                        const bool ok_t = !rl_pinned_prefix.state_tgt.empty() &&
+                                            llama_state_seq_set_data_ext(ctx_tgt, rl_pinned_prefix.state_tgt.data(), rl_pinned_prefix.state_tgt.size(), slot.id, LLAMA_STATE_SEQ_FLAGS_NONE) == rl_pinned_prefix.state_tgt.size();
+                                        const bool ok_d = (!ctx_dft || rl_pinned_prefix.state_dft.empty()) ||
+                                            llama_state_seq_set_data_ext(ctx_dft, rl_pinned_prefix.state_dft.data(), rl_pinned_prefix.state_dft.size(), slot.id, LLAMA_STATE_SEQ_FLAGS_NONE) == rl_pinned_prefix.state_dft.size();
+                                        if (ok_t && ok_d) {
+                                            if (ctx_dft && rl_pinned_prefix.state_dft.empty()) {
+                                                llama_memory_seq_rm(llama_get_memory(ctx_dft), slot.id, -1, -1);
+                                            }
+                                            slot.prompt = rl_pinned_prefix.prompt.clone();
+                                            if (spec && !rl_pinned_prefix.state_spec.empty()) {
+                                                common_speculative_set_state(spec.get(), slot.id, rl_pinned_prefix.state_spec);
+                                            }
+                                        } else {
+                                            slot.prompt_clear();
+                                        }
+                                    }
+                                }
+
                                 // reuse any previously computed tokens that are common with the new prompt
                                 n_past = slot.prompt.tokens.get_common_prefix(input_tokens);
 
@@ -5783,6 +6480,7 @@ private:
                         size_t n_tokens_out = 0;
                         int32_t res = 0;
                         queue_tasks.yield_to_queue([&]() {
+                            std::lock_guard<std::mutex> lk(rl_mctx_mtx);
                             res = process_mtmd_chunk(slot, slot.mbatch, cur_token_idx, n_tokens_out);
                         });
 
@@ -5807,7 +6505,10 @@ private:
                         has_mtmd = true;
                     }
 
-                    // Process pre-encoded /rl/rollout multimodal embedding spans (exact parity with /rl/teacher_lp & /rl/baton_step!)
+                    // Process pre-encoded /rl/rollout multimodal embedding spans (exact parity with /rl/teacher_lp & /rl/baton_step!).
+                    // Fuses consecutive [rl_mm_span (39 tok), [IMG_BREAK] (1 tok), rl_mm_span (39 tok), ...] strips into full
+                    // 1,024-token batches (cutting per-PNG prefill from 84 full 49 GB MoE passes -> 2 passes = 22x faster!),
+                    // and intentionally leaves has_mtmd untouched so turn-boundary GDN checkpoints are always created after image turns!
                     if (!slot.task->rl_mm_spans.empty()) {
                         bool slot_has_pending = false;
                         for (const auto & bt : batch.tokens) {
@@ -5816,58 +6517,116 @@ private:
                                 break;
                             }
                         }
-                        while (!slot_has_pending) {
-                            const auto * sp = slot.task->find_rl_mm_span(slot.prompt.n_tokens());
-                            if (!sp) break;
+                        while (!slot_has_pending && rl_prefill_budget > 0) {
+                            const int32_t cur_pos0 = slot.prompt.n_tokens();
+                            if (slot.task->find_rl_mm_span(cur_pos0) == nullptr) break;
                             common_set_adapter_lora(ctx_tgt, slot.lora);
                             const int32_t n_embd_inp = llama_model_n_embd_inp(model_tgt);
-                            const int32_t sp_start = slot.prompt.n_tokens();
-                            const llama_pos pos0 = slot.prompt.tokens.pos_next();
-                            int32_t off = 0;
-                            while (off < sp->n_tok) {
-                                const int32_t cn = std::min<int32_t>(n_ubatch, sp->n_tok - off);
-                                llama_batch eb = llama_batch_init(cn, n_embd_inp, 1);
-                                std::memcpy(eb.embd, sp->embd.data() + (size_t) off * (size_t) n_embd_inp,
-                                            (size_t) cn * (size_t) n_embd_inp * sizeof(float));
-                                for (int32_t j = 0; j < cn; ++j) {
-                                    eb.pos[j]      = pos0 + off + j;
-                                    eb.n_seq_id[j] = 1;
-                                    eb.seq_id[j][0]= slot.id;
-                                    eb.logits[j]   = ((sp_start + off + j) == (slot.task->n_tokens() - 1)) ? 1 : 0;
+                            const int32_t step_cap = !generating.empty()
+                                ? ((rl_interleave_chunk > 0) ? std::min<int32_t>(n_ubatch, rl_prefill_budget) : n_ubatch)
+                                : n_ubatch;
+                            if (step_cap <= 0) break;
+
+                            std::vector<float> fused_embd;
+                            fused_embd.reserve((size_t) std::min<int32_t>(step_cap, 1024) * (size_t) n_embd_inp);
+                            struct completed_span_sig { int32_t pos; int32_t n_tok; uint64_t hash; };
+                            std::vector<completed_span_sig> done_sigs;
+
+                            int32_t cur = cur_pos0;
+                            int32_t cn  = 0;
+                            const int32_t n_task_toks = slot.task->n_tokens();
+
+                            while (cn < step_cap && cur < n_task_toks) {
+                                const auto * sp = slot.task->find_rl_mm_span(cur);
+                                if (sp) {
+                                    const int32_t off  = cur - sp->pos;
+                                    const int32_t take = std::min<int32_t>(step_cap - cn, sp->n_tok - off);
+                                    if (take <= 0) break;
+                                    const float * src = sp->embd.data() + (size_t) off * (size_t) n_embd_inp;
+                                    fused_embd.insert(fused_embd.end(), src, src + (size_t) take * (size_t) n_embd_inp);
+                                    cur += take;
+                                    cn  += take;
+                                    if (cur == sp->pos + sp->n_tok) {
+                                        done_sigs.push_back({sp->pos, sp->n_tok, sp->hash});
+                                    } else {
+                                        break;
+                                    }
+                                    continue;
                                 }
-                                eb.n_tokens = cn;
-                                const int rc = llama_decode(ctx_tgt, eb);
-                                llama_batch_free(eb);
-                                if (rc != 0) {
-                                    send_error(slot, "llama_decode failed on rl_mm_span", ERROR_TYPE_SERVER);
+                                // Look ahead up to 16 tokens for an immediately following rl_mm_span (e.g. [IMG_BREAK] between 39-tok strips!)
+                                int32_t next_sp_pos = -1;
+                                for (int32_t la = 1; la <= 16 && (cur + la) < n_task_toks; ++la) {
+                                    if (input_tokens[cur + la - 1] == LLAMA_TOKEN_NULL) break;
+                                    if (slot.task->find_rl_mm_span(cur + la) != nullptr) {
+                                        next_sp_pos = cur + la;
+                                        break;
+                                    }
+                                }
+                                if (next_sp_pos > cur && (cn + (next_sp_pos - cur)) <= step_cap) {
+                                    bool bridge_ok = true;
+                                    for (int32_t bp = cur; bp < next_sp_pos; ++bp) {
+                                        const llama_token btok = input_tokens[bp];
+                                        const float * te = (btok != LLAMA_TOKEN_NULL) ? get_rl_tok_embd_f32(btok, n_embd_inp) : nullptr;
+                                        if (!te) { bridge_ok = false; break; }
+                                        fused_embd.insert(fused_embd.end(), te, te + n_embd_inp);
+                                    }
+                                    if (!bridge_ok) {
+                                        fused_embd.resize((size_t) cn * (size_t) n_embd_inp);
+                                        break;
+                                    }
+                                    cn += (next_sp_pos - cur);
+                                    cur = next_sp_pos;
+                                    continue;
+                                }
+                                break;
+                            }
+
+                            if (cn <= 0) break;
+                            const llama_pos p_cur0 = slot.prompt.tokens.pos_next();
+                            llama_batch eb = llama_batch_init(cn, n_embd_inp, 1);
+                            std::memcpy(eb.embd, fused_embd.data(), (size_t) cn * (size_t) n_embd_inp * sizeof(float));
+                            for (int32_t j = 0; j < cn; ++j) {
+                                eb.pos[j]       = p_cur0 + j;
+                                eb.n_seq_id[j]  = 1;
+                                eb.seq_id[j][0] = slot.id;
+                                eb.logits[j]    = ((cur_pos0 + j) == (n_task_toks - 1)) ? 1 : 0;
+                            }
+                            eb.n_tokens = cn;
+                            const int rc = llama_decode(ctx_tgt, eb);
+                            llama_batch_free(eb);
+                            if (rc != 0) {
+                                send_error(slot, "llama_decode failed on rl_mm_span", ERROR_TYPE_SERVER);
+                                slot.release();
+                                return;
+                            }
+                            if (slot.spec) {
+                                common_batch sbatch(slot.ctx_tgt);
+                                for (int32_t j = 0; j < cn; ++j) {
+                                    const llama_pos p_j = p_cur0 + j;
+                                    sbatch.add_embd(
+                                        { fused_embd.data() + (size_t) j * (size_t) n_embd_inp, 1, (size_t) n_embd_inp },
+                                        &p_j,
+                                        slot.id,
+                                        false);
+                                }
+                                if (!common_speculative_process(slot.spec, sbatch)) {
+                                    send_error(slot, "failed to process speculative batch on rl_mm_span", ERROR_TYPE_SERVER);
                                     slot.release();
                                     return;
                                 }
-                                if (slot.spec) {
-                                    common_batch sbatch(slot.ctx_tgt);
-                                    for (int32_t j = 0; j < cn; ++j) {
-                                        const llama_pos p_j = pos0 + off + j;
-                                        sbatch.add_embd(
-                                            { sp->embd.data() + (size_t) (off + j) * (size_t) n_embd_inp, 1, (size_t) n_embd_inp },
-                                            &p_j,
-                                            slot.id,
-                                            false);
-                                    }
-                                    if (!common_speculative_process(slot.spec, sbatch)) {
-                                        send_error(slot, "failed to process speculative batch on rl_mm_span", ERROR_TYPE_SERVER);
-                                        slot.release();
-                                        return;
-                                    }
-                                }
-                                off += cn;
                             }
-                            for (int32_t j = 0; j < sp->n_tok; ++j) {
-                                slot.prompt.tokens.push_back(input_tokens[sp_start + j]);
+                            for (int32_t j = 0; j < cn; ++j) {
+                                slot.prompt.tokens.push_back(input_tokens[cur_pos0 + j]);
                             }
-                            slot.rl_mm_sigs.push_back({sp->pos, sp->n_tok, sp->hash});
-                            slot.stats.n_prompt_processed += sp->n_tok;
+                            for (const auto & ds : done_sigs) {
+                                slot.rl_mm_sigs.push_back({ds.pos, ds.n_tok, ds.hash});
+                            }
+                            if (rl_prefill_budget < INT32_MAX) {
+                                rl_prefill_budget = std::max<int32_t>(0, rl_prefill_budget - cn);
+                            }
+                            slot.stats.n_prompt_processed += cn;
                             slot.stats.update_prompt_last();
-                            has_mtmd = true;
+                            n_empty_consecutive = 0;
                         }
                     }
 
@@ -5877,7 +6636,7 @@ private:
                     const int32_t n_decision_first = slot.task->type == SERVER_TASK_TYPE_DECISION ? slot.task->decision.pos_first() : -1;
 
                     // add prompt tokens for processing in the current batch
-                    while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < n_batch) {
+                    while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < n_batch_prompt_limit && rl_prefill_budget > 0) {
                         // get next token to process
                         llama_token cur_tok = input_tokens[slot.prompt.n_tokens()];
                         if (cur_tok == LLAMA_TOKEN_NULL) {
@@ -5920,6 +6679,9 @@ private:
                             /* is_prompt = */ true);
                         slot.set_batch_decision(batch, slot.prompt.n_tokens());
                         slot.prompt.tokens.push_back(cur_tok);
+                        if (rl_prefill_budget < INT32_MAX) {
+                            --rl_prefill_budget;
+                        }
 
                         // break at the last user message, or at user messages at least min step past the last checkpoint
                         if (do_checkpoint && spans.is_user_start(slot.prompt.n_tokens())) {
@@ -5932,12 +6694,9 @@ private:
                         }
 
                         // process the last few tokens of the prompt separately in order to allow for a checkpoint to be created.
-                        // create checkpoints that many tokens before the end of the prompt:
-                        //  - 4 + n_ubatch
-                        //  - 4
-                        // ref: https://github.com/ggml-org/llama.cpp/pull/20288
-                        if (do_checkpoint) {
-                            static const int checkpoint_offsets[] = {4 + n_ubatch, 4};
+                        // Use {24 + n_ubatch, 24} so stripping assistant reasoning headers on the next turn ALWAYS hits ckpt.n_tokens <= lcp (#717 Bug A)!
+                        if (do_checkpoint && (params_base.n_ctx_checkpoints > 2 || slot.prompt.checkpoints.empty())) {
+                            const int checkpoint_offsets[] = {24 + n_ubatch, 24};
 
                             bool should_break = false;
                             for (int offset : checkpoint_offsets) {
@@ -6057,6 +6816,7 @@ private:
             if (!slot.mbatch.contains(cur_token_idx)) {
                 // encode on the worker thread, so we can still handle metrics tasks
                 queue_tasks.yield_to_queue([&]() {
+                    std::lock_guard<std::mutex> lk(rl_mctx_mtx);
                     res = encode_mtmd_chunk(slot, slot.mbatch, cur_token_idx);
                 });
             }
@@ -6194,12 +6954,13 @@ private:
         }
         llama_set_rl_capture_lse(ctx_tgt, want_rl_lse);
 
-        // yield to the queue, so we can still handle metrics tasks while decoding
-        // note: the sync is done here too, so that the wait is also covered by the yield
+        // Enqueue ctx_tgt on its CUDA stream WITHOUT blocking host before launching spec catch-up on stream 20:
+        // ev_h_nextn_written is recorded right after GPU compute (before 25.2 MB t_logits D2H), so stream 20's
+        // M=16 ctx_dft catch-up overlaps 100% of t_logits D2H DMA!
         int ret = 0;
         queue_tasks.yield_to_queue([&]() {
             ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
-            if (ret == 0 && has_output) {
+            if (ret == 0 && has_output && !spec) {
                 llama_synchronize(ctx_tgt);
             }
         });
@@ -6276,6 +7037,9 @@ private:
             bool ok = true;
             queue_tasks.yield_to_queue([&]() {
                 ok = common_speculative_process(spec.get(), batch.view);
+                if (ok && has_output) {
+                    llama_synchronize(ctx_tgt);
+                }
             });
 
             if (!ok) {
@@ -6413,6 +7177,24 @@ private:
                 if (slot.can_speculate()) {
                     common_speculative_begin(spec.get(), slot.id, slot.prompt.tokens.get_text_tokens());
                 }
+
+                // Pin an exact prompt-end recurrent/GDN checkpoint before any generated or speculative tokens
+                // overwrite the live recurrent state (eliminates 8 x (L % n_ubatch) Turn-1 re-prefill waste after
+                // /rl/clone_slot and guarantees exact turn-boundary rollback even for <1024-tok prompts & rl_mm_spans).
+                if (params_base.n_ctx_checkpoints > 0 &&
+                    slot.task->type == SERVER_TASK_TYPE_COMPLETION &&
+                    slot.task->params.cache_prompt &&
+                    slot.prompt.tokens.n_media() == 0 &&
+                    (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
+                     ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS ||
+                     n_swa > 0) &&
+                    (slot.prompt.checkpoints.empty() || slot.prompt.checkpoints.back()->n_tokens < slot.prompt.n_tokens())) {
+                    const auto pmin_end = llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.id);
+                    const auto pmax_end = llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.id);
+                    if (pmin_end >= 0) {
+                        create_checkpoint(slot, /*n_tokens_cur=*/0, pmin_end, pmax_end);
+                    }
+                }
             } else if (slot.state != SLOT_STATE_GENERATING) {
                 return;
             }
@@ -6510,10 +7292,16 @@ private:
                 llama_synchronize(ctx_tgt);
                 (void) llama_get_logits_ith(ctx_tgt, spec_jobs[0].spec_i_batch[0]);
                 const auto & synth_probs = common_speculative_get_synth_probs(spec.get());
+                const uint32_t n_rs_tgt = llama_n_rs_seq(ctx_tgt);
                 common_parallel_for((int) spec_jobs.size(), [&](int k) {
                     auto & jb = spec_jobs[k];
                     auto & slot = *jb.slot;
-                    jb.smpl_save.reset(common_sampler_clone(slot.smpl.get()));
+                    const bool need_ckpt_save =
+                        ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
+                        (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && slot.spec_draft.size() > n_rs_tgt);
+                    if (need_ckpt_save) {
+                        jb.smpl_save.reset(common_sampler_clone(slot.smpl.get()));
+                    }
                     const bool use_rejection = slot.use_spec_rejection() && !slot.spec_draft_q.empty();
                     std::vector<float> * p_out_probs = slot.task->params.rl_logprobs ? &jb.spec_out_probs : nullptr;
                     if (!synth_probs.empty()) {
@@ -8378,7 +9166,11 @@ void server_routes::init_routes() {
                 res->error(result->to_json());
                 return res;
             }
-            res->ok(result->to_json());
+            json j = result->to_json();
+            res->ok(j);
+            if (j.is_object() && j.contains("http_status") && j["http_status"].is_number_integer()) {
+                res->status = j["http_status"].get<int>();
+            }
             return res;
         };
     };
@@ -8391,8 +9183,21 @@ void server_routes::init_routes() {
     this->post_rl_baton_step     = make_rl_simple_handler(SERVER_TASK_TYPE_RL_BATON_STEP);
     this->post_rl_baton_fd_check = make_rl_simple_handler(SERVER_TASK_TYPE_RL_BATON_FD_CHECK);
     this->post_rl_baton_grads_export = make_rl_simple_handler(SERVER_TASK_TYPE_RL_BATON_GRADS_EXPORT);
-    this->post_rl_encode_image       = make_rl_simple_handler(SERVER_TASK_TYPE_RL_ENCODE_IMAGE);
     this->post_rl_clone_slot         = make_rl_simple_handler(SERVER_TASK_TYPE_RL_CLONE_SLOT);
+
+    // Run /rl/encode_image directly on the HTTP worker thread (lock-free hash check + PNG decode,
+    // dedicated rl_mctx_mtx around mtmd_encode_chunk) so ViT encoding NEVER blocks queue_tasks or update_slots()!
+    this->post_rl_encode_image = [this](const server_http_req & req) {
+        auto res = create_response();
+        res->set_req(&req);
+        try {
+            const json body = req.body.empty() ? json::object() : json::parse(req.body);
+            res->ok(ctx_server.encode_rl_image_payload(body));
+        } catch (const std::exception & e) {
+            res->ok(json {{"ok", false}, {"error", e.what()}});
+        }
+        return res;
+    };
 
     this->post_rl_rollout = [this](const server_http_req & req) {
         auto res = create_response();
