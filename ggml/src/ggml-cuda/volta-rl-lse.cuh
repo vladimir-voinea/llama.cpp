@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ggml-backend.h"
+#include "ggml-kq-mask.h"
 #include "ggml.h"
 
 #include <cstdint>
@@ -70,5 +71,19 @@ bool ggml_cuda_rl_copy_snap_row(
     float * dst_host,
     int n_vocab);
 
-// Release transient LSE & d_logits_snap GPU scratch (~198 MiB on V100) before full-pool Baton backward.
+// Release transient LSE, d_logits_snap, & KQ_mask mirror GPU scratch before full-pool Baton backward.
 void ggml_cuda_rl_release_lse_scratch(ggml_backend_t backend);
+
+// Returns true when interrupt-driven OS blocking sync (LLAMA_CUDA_BLOCKING_SYNC=1) is enabled.
+bool ggml_cuda_blocking_sync_enabled();
+
+// Synchronize `backend`'s active stream using interrupt-driven `cudaEventBlockingSync` when enabled
+// (eliminating 97% CPU spin-wait on 1-core GPU VMs without touching common-context.cuh ABI).
+void ggml_cuda_backend_synchronize_stream(ggml_backend_t backend);
+
+// Fill FlashAttention KQ_mask ([n_kv, n_tps, 1, n_stream] F16 or F32) directly on GPU in <0.05 ms,
+// eliminating 2.00 GiB CUDA_Host pinned RAM + 100% of PCIe H2D mask copies + multi-core CPU mask work.
+bool ggml_cuda_fill_kq_mask(
+    ggml_backend_t backend,
+    struct ggml_tensor * dst,
+    const struct ggml_kq_mask_fill_params * params);

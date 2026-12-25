@@ -4,6 +4,7 @@
 #include "llama-cparams.h"
 
 #include <algorithm>
+#include <atomic>
 #include <bitset>
 #include <cassert>
 #include <cstdint>
@@ -196,6 +197,9 @@ public:
             seq_pos[s].clear();
             std::fill(seq_bits[s].begin(), seq_bits[s].end(), 0);
         }
+
+        max_seq_seen = 0;
+        gpu_rotate_uid();
     }
 
     void copy_seq_from(const llama_kv_cells & src, llama_seq_id seq_id_src, llama_seq_id seq_id_dst) {
@@ -206,6 +210,7 @@ public:
         if (seq_bits[seq_id_dst].empty()) {
             seq_bits[seq_id_dst].assign((pos.size() + 63) / 64, 0);
         }
+        max_seq_seen = std::max<uint32_t>(max_seq_seen, (uint32_t) seq_id_dst + 1u);
         // Fast path when src stream exclusively holds seq_id_src (always true in non-unified -np N and single-seq streams)
         if (src.seq_pos[seq_id_src].size() == src.used.size()) {
             const uint32_t hi = src.used_max_p1();
@@ -227,6 +232,7 @@ public:
                     seq[(w << 6) + (uint32_t) ctz64(b)] = dst_mask;
                 }
             }
+            gpu_rotate_uid();
             return;
         }
 
@@ -251,6 +257,7 @@ public:
                 dst_bits[i / 64] |= (1ull << (i % 64));
             }
         }
+        gpu_rotate_uid();
     }
 
     void reset_shift() {
@@ -278,6 +285,10 @@ public:
             seq_pos[s].clear();
             seq_bits[s].clear();
         }
+
+        max_seq_seen = 0;
+        gpu_word_is_dirty.assign((n + 63) / 64, 0);
+        gpu_rotate_uid();
     }
 
     bool is_empty(uint32_t i) const {
@@ -394,6 +405,8 @@ public:
                 seq_pos_add(i + j);
             }
 
+            gpu_mark_cell_dirty(idx);
+
             assert(shift[idx] == 0);
         }
     }
@@ -425,6 +438,8 @@ public:
                 seq_pos_add(idx);
             }
 
+            gpu_mark_cell_dirty(idx);
+
             assert(shift[idx] == 0);
         }
     }
@@ -442,6 +457,7 @@ public:
         shift[i] = 0;
 
         used.erase(i);
+        gpu_mark_cell_dirty(i);
     }
 
     // note: call only if the cell has seq_id
@@ -461,10 +477,12 @@ public:
             shift[i] = 0;
 
             used.erase(i);
+            gpu_mark_cell_dirty(i);
 
             return true;
         }
 
+        gpu_mark_cell_dirty(i);
         return false;
     }
 
@@ -499,6 +517,7 @@ public:
 
             seq[i].set(seq_id);
             seq_pos_inc(seq_id, i);
+            gpu_mark_cell_dirty(i);
 
             return false;
         }
@@ -512,6 +531,7 @@ public:
             shift[i] = 0;
 
             used.erase(i);
+            gpu_mark_cell_dirty(i);
 
             return true;
         }
@@ -578,6 +598,7 @@ public:
 
         seq[i].set(seq_id);
         seq_pos_inc(seq_id, i);
+        gpu_mark_cell_dirty(i);
     }
 
     // return the sequence id of this cell
@@ -753,6 +774,7 @@ public:
         pos[i] = p;
 
         used.insert(i);
+        gpu_mark_cell_dirty(i);
     }
 
     void ext_set(uint32_t i, llama_kv_cell_ext p) {
@@ -780,11 +802,13 @@ public:
             shift[i] = 0;
 
             used.erase(i);
+            gpu_mark_cell_dirty(i);
 
             return true;
         }
 
         seq_pos_add(i);
+        gpu_mark_cell_dirty(i);
 
         return false;
     }
@@ -806,6 +830,37 @@ public:
         seq_pos_add(i);
 
         has_shift = true;
+        gpu_mark_cell_dirty(i);
+    }
+
+    // GPU KQ_mask mirror metadata accessors (const; gpu_mirror_uid lazily rotates if copy-constructed)
+    uint64_t get_gpu_mirror_uid() const {
+        if (gpu_mirror_uid == 0 || gpu_uid_bound_ptr != pos.data()) {
+            gpu_rotate_uid();
+        }
+        return gpu_mirror_uid;
+    }
+
+    uint64_t                      get_gpu_mut_gen()      const { return gpu_mut_gen; }
+    uint32_t                      get_max_seq_seen()     const { return max_seq_seen; }
+    const std::vector<uint32_t> & get_gpu_dirty_words()  const { return gpu_dirty_words; }
+    const llama_pos *             pos_data()             const { return pos.data(); }
+    const uint64_t *              seq_bits_data(llama_seq_id s) const {
+        if (s < 0 || s >= LLAMA_MAX_SEQ || seq_bits[s].empty()) {
+            return nullptr;
+        }
+        return seq_bits[s].data();
+    }
+
+    void gpu_ack_synced(uint64_t synced_gen) const {
+        if (synced_gen == gpu_mut_gen) {
+            for (uint32_t w : gpu_dirty_words) {
+                if (w < gpu_word_is_dirty.size()) {
+                    gpu_word_is_dirty[w] = 0;
+                }
+            }
+            gpu_dirty_words.clear();
+        }
     }
 
 private:
@@ -853,6 +908,48 @@ private:
     // allocated on the first cell of the sequence, so the copies made by cp() never allocate it
     std::vector<uint64_t> seq_bits[LLAMA_MAX_SEQ];
 
+    uint32_t max_seq_seen = 0;
+
+    mutable uint64_t              gpu_mirror_uid    = 0;
+    mutable const llama_pos *     gpu_uid_bound_ptr = nullptr;
+    mutable uint64_t              gpu_mut_gen       = 1;
+    mutable std::vector<uint32_t> gpu_dirty_words;
+    mutable std::vector<uint8_t>  gpu_word_is_dirty;
+
+    static uint64_t next_global_gpu_uid() {
+        static std::atomic<uint64_t> s_uid{1};
+        return s_uid.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    void gpu_rotate_uid() const {
+        gpu_mirror_uid    = next_global_gpu_uid();
+        gpu_uid_bound_ptr = pos.data();
+        ++gpu_mut_gen;
+        for (uint32_t w : gpu_dirty_words) {
+            if (w < gpu_word_is_dirty.size()) {
+                gpu_word_is_dirty[w] = 0;
+            }
+        }
+        gpu_dirty_words.clear();
+    }
+
+    void gpu_mark_cell_dirty(uint32_t i) {
+        if (gpu_mirror_uid == 0 || gpu_uid_bound_ptr != pos.data()) {
+            gpu_rotate_uid();
+            return;
+        }
+        const uint32_t w = i >> 6;
+        const uint32_t nw = (uint32_t)((pos.size() + 63) / 64);
+        if (gpu_word_is_dirty.size() != nw) {
+            gpu_word_is_dirty.assign(nw, 0);
+        }
+        if (w < nw && !gpu_word_is_dirty[w]) {
+            gpu_word_is_dirty[w] = 1;
+            gpu_dirty_words.push_back(w);
+        }
+        ++gpu_mut_gen;
+    }
+
     // helper functions for updating `seq_pos` and `seq_bits`, once cell at a time:
 
     void seq_pos_dec(llama_seq_id s, uint32_t i) {
@@ -868,6 +965,10 @@ private:
 
         if (seq_bits[s].empty()) {
             seq_bits[s].assign((pos.size() + 63)/64, 0);
+        }
+
+        if ((uint32_t) s >= max_seq_seen) {
+            max_seq_seen = (uint32_t) s + 1u;
         }
 
         seq_bits[s][i/64] |= 1ull << (i%64);

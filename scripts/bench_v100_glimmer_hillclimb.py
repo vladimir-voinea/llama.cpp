@@ -402,7 +402,14 @@ def rollout_stream_timed(host: str, port: int, payload: dict[str, Any]) -> tuple
 
 
 def query_hardware_invariants(server_pid: int | None) -> dict[str, Any]:
-    out: dict[str, Any] = {"v100_mib": -1, "k620_mib": -1, "vm_rss_kb": -1, "vm_swap_kb": -1, "mem_avail_mib": -1}
+    out: dict[str, Any] = {
+        "v100_mib": -1,
+        "k620_mib": 0,
+        "k620_present": False,
+        "vm_rss_kb": -1,
+        "vm_swap_kb": -1,
+        "mem_avail_mib": -1,
+    }
     try:
         smi = subprocess.check_output(
             ["nvidia-smi", "--query-gpu=index,name,memory.used", "--format=csv,noheader,nounits"],
@@ -412,10 +419,12 @@ def query_hardware_invariants(server_pid: int | None) -> dict[str, Any]:
         for ln in smi.strip().splitlines():
             parts = [p.strip() for p in ln.split(",")]
             if len(parts) >= 3:
-                if "V100" in parts[1]:
-                    out["v100_mib"] = int(parts[2])
-                elif "K620" in parts[1]:
-                    out["k620_mib"] = int(parts[2])
+                mem_val = 0 if "n/a" in parts[2].lower() else int(float(parts[2]))
+                if "v100" in parts[1].lower():
+                    out["v100_mib"] = mem_val
+                elif "k620" in parts[1].lower():
+                    out["k620_present"] = True
+                    out["k620_mib"] = mem_val
     except Exception as e:
         out["smi_error"] = str(e)
 

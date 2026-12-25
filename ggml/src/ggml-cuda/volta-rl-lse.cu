@@ -633,7 +633,41 @@ __global__ void volta_rl_sample_rows_kernel(
 static std::mutex g_rl_lse_mutex;
 static rl_lse_scratch g_rl_lse_scratch[GGML_CUDA_MAX_DEVICES];
 
+static void rl_sync_stream_impl(int device, cudaStream_t stream) {
+    if (!ggml_cuda_blocking_sync_enabled()) {
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        return;
+    }
+    thread_local cudaEvent_t tl_ev[GGML_CUDA_MAX_DEVICES] = {};
+    if (device >= 0 && device < GGML_CUDA_MAX_DEVICES) {
+        if (tl_ev[device] == nullptr) {
+            ggml_cuda_set_device(device);
+            CUDA_CHECK(cudaEventCreateWithFlags(&tl_ev[device], cudaEventBlockingSync | cudaEventDisableTiming));
+        }
+        CUDA_CHECK(cudaEventRecord(tl_ev[device], stream));
+        CUDA_CHECK(cudaEventSynchronize(tl_ev[device]));
+    } else {
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+    }
+}
+
 } // namespace
+
+bool ggml_cuda_blocking_sync_enabled() {
+    static const bool enabled = []() {
+        const char * e1 = getenv("LLAMA_CUDA_BLOCKING_SYNC");
+        if (e1 != nullptr) return atoi(e1) != 0;
+        const char * e2 = getenv("GGML_CUDA_BLOCKING_SYNC");
+        if (e2 != nullptr) return atoi(e2) != 0;
+        return false;
+    }();
+    return enabled;
+}
+
+void ggml_cuda_backend_synchronize_stream(ggml_backend_t backend) {
+    auto * cuda_ctx = reinterpret_cast<ggml_backend_cuda_context *>(backend->context);
+    rl_sync_stream_impl(cuda_ctx->device, cuda_ctx->stream());
+}
 
 bool ggml_cuda_rl_full_vocab_lse(
     ggml_backend_t backend,
@@ -700,7 +734,7 @@ bool ggml_cuda_rl_full_vocab_lse(
     if (want_tgt) {
         CUDA_CHECK(cudaMemcpyAsync(tgt_lp_host_out, sc.d_f32_b, (size_t)n_rows * sizeof(float), cudaMemcpyDeviceToHost, stream));
     }
-    CUDA_CHECK(cudaStreamSynchronize(stream));
+    rl_sync_stream_impl(cuda_ctx->device, stream);
     return true;
 }
 
@@ -760,7 +794,7 @@ bool ggml_cuda_rl_gather_lp_pol(
     CUDA_CHECK(cudaGetLastError());
 
     CUDA_CHECK(cudaMemcpyAsync(lp_pol_host_out, sc.d_f32_b, (size_t)n_queries * sizeof(float), cudaMemcpyDeviceToHost, stream));
-    CUDA_CHECK(cudaStreamSynchronize(stream));
+    rl_sync_stream_impl(cuda_ctx->device, stream);
     return true;
 }
 
@@ -820,7 +854,7 @@ bool ggml_cuda_rl_sample_rows(
     CUDA_CHECK(cudaGetLastError());
 
     CUDA_CHECK(cudaMemcpyAsync(outs_host, sc.d_sout, (size_t)n_queries * sizeof(ggml_cuda_rl_sample_out), cudaMemcpyDeviceToHost, stream));
-    CUDA_CHECK(cudaStreamSynchronize(stream));
+    rl_sync_stream_impl(cuda_ctx->device, stream);
     return true;
 }
 
@@ -871,7 +905,685 @@ bool ggml_cuda_rl_copy_snap_row(
     }
     const float * src_row = sc.d_logits_snap + (size_t)dev_row * (size_t)n_vocab;
     CUDA_CHECK(cudaMemcpyAsync(dst_host, src_row, (size_t)n_vocab * sizeof(float), cudaMemcpyDeviceToHost, stream));
-    CUDA_CHECK(cudaStreamSynchronize(stream));
+    rl_sync_stream_impl(cuda_ctx->device, stream);
+    return true;
+}
+
+namespace {
+
+static constexpr int KQ_MIRROR_SLOTS = 16;
+static constexpr int KQ_QINFO_RING   = 64;
+static constexpr int KQ_MAX_DIRTY_INC = 512;
+
+struct kq_resolved_query_dev {
+    const int32_t  * d_pos;
+    const uint64_t * d_seq_bits;
+    int32_t          n_cells;
+    int32_t          n_words;
+    int32_t          used_hi;
+    int32_t          p1;
+    int32_t          seq_pos_min;
+    int32_t          row_slice_idx;
+};
+
+struct kv_cells_gpu_mirror {
+    uint64_t   uid        = 0;
+    uint64_t   synced_gen = 0;
+    uint64_t   last_tick  = 0;
+    uint32_t   n_cells    = 0;
+    uint32_t   n_words    = 0;
+    uint32_t   cap_seqs   = 0;
+    int32_t  * d_pos      = nullptr; // [n_words * 64]
+    uint64_t * d_seq_bits = nullptr; // [cap_seqs * n_words]
+    uint8_t  * d_stage    = nullptr;
+    size_t     stage_cap  = 0;
+
+    void release() {
+        if (d_pos)      { cudaFree(d_pos);      d_pos      = nullptr; }
+        if (d_seq_bits) { cudaFree(d_seq_bits); d_seq_bits = nullptr; }
+        if (d_stage)    { cudaFree(d_stage);    d_stage    = nullptr; }
+        uid = 0;
+        synced_gen = 0;
+        last_tick = 0;
+        n_cells = 0;
+        n_words = 0;
+        cap_seqs = 0;
+        stage_cap = 0;
+    }
+
+    bool ensure_stage(size_t nbytes) {
+        if (nbytes <= stage_cap) return true;
+        if (d_stage) { cudaFree(d_stage); d_stage = nullptr; stage_cap = 0; }
+        const size_t alloc_b = std::max<size_t>(65536, nbytes * 2);
+        if (cudaMalloc(&d_stage, alloc_b) != cudaSuccess) return false;
+        stage_cap = alloc_b;
+        return true;
+    }
+};
+
+struct kq_mask_device_state {
+    uint64_t              tick = 0;
+    kv_cells_gpu_mirror   mirrors[KQ_MIRROR_SLOTS];
+    kq_resolved_query_dev * d_qring = nullptr;
+    int                   qring_cap_per_slot = 0;
+    int                   qring_cursor = 0;
+    int32_t             * d_rows_ring[8] = {};
+    size_t                rows_ring_cap[8] = {};
+    int                   rows_ring_cursor = 0;
+    std::vector<uint8_t>  h_pack;
+    std::vector<kq_resolved_query_dev> h_qtmp;
+
+    void release_all() {
+        for (int i = 0; i < KQ_MIRROR_SLOTS; ++i) {
+            mirrors[i].release();
+        }
+        if (d_qring) {
+            cudaFree(d_qring);
+            d_qring = nullptr;
+        }
+        qring_cap_per_slot = 0;
+        qring_cursor = 0;
+        for (int i = 0; i < 8; ++i) {
+            if (d_rows_ring[i]) {
+                cudaFree(d_rows_ring[i]);
+                d_rows_ring[i] = nullptr;
+            }
+            rows_ring_cap[i] = 0;
+        }
+        rows_ring_cursor = 0;
+    }
+
+    kq_resolved_query_dev * alloc_qslot(int n_tokens) {
+        if (n_tokens > qring_cap_per_slot) {
+            const int new_cap = std::max(512, n_tokens * 2);
+            if (d_qring) { cudaFree(d_qring); d_qring = nullptr; qring_cap_per_slot = 0; }
+            if (cudaMalloc(&d_qring, (size_t)KQ_QINFO_RING * (size_t)new_cap * sizeof(kq_resolved_query_dev)) != cudaSuccess) {
+                return nullptr;
+            }
+            qring_cap_per_slot = new_cap;
+            qring_cursor = 0;
+        }
+        const int slot = qring_cursor;
+        qring_cursor = (qring_cursor + 1) & (KQ_QINFO_RING - 1);
+        return d_qring + (size_t)slot * (size_t)qring_cap_per_slot;
+    }
+
+    int32_t * alloc_rows_slot(size_t n_ints) {
+        const int slot = rows_ring_cursor;
+        rows_ring_cursor = (rows_ring_cursor + 1) & 7;
+        if (n_ints > rows_ring_cap[slot]) {
+            if (d_rows_ring[slot]) { cudaFree(d_rows_ring[slot]); d_rows_ring[slot] = nullptr; rows_ring_cap[slot] = 0; }
+            const size_t new_cap = std::max<size_t>(4096, n_ints);
+            if (cudaMalloc(&d_rows_ring[slot], new_cap * sizeof(int32_t)) != cudaSuccess) {
+                return nullptr;
+            }
+            rows_ring_cap[slot] = new_cap;
+        }
+        return d_rows_ring[slot];
+    }
+};
+
+static kq_mask_device_state g_kq_mask_state[GGML_CUDA_MAX_DEVICES];
+
+static inline uint32_t kq_next_cap_seqs(uint32_t max_seq_seen) {
+    uint32_t c = 8;
+    while (c < max_seq_seen && c < 256) c <<= 1;
+    return std::max<uint32_t>(c, max_seq_seen);
+}
+
+__global__ void scatter_dirty_kv_words_kernel(
+    int32_t        * __restrict__ d_pos,
+    uint64_t       * __restrict__ d_seq_bits,
+    uint32_t                      n_words,
+    uint32_t                      cap_seqs,
+    const uint32_t * __restrict__ d_dirty_w,
+    const int32_t  * __restrict__ d_dirty_pos,
+    const uint64_t * __restrict__ d_dirty_seq)
+{
+    const uint32_t k   = (uint32_t)blockIdx.x;
+    const uint32_t tid = (uint32_t)threadIdx.x; // 0..63
+    const uint32_t w   = d_dirty_w[k];
+    if (w >= n_words) return;
+
+    d_pos[((size_t)w << 6) + tid] = d_dirty_pos[((size_t)k << 6) + tid];
+    for (uint32_t s = tid; s < cap_seqs; s += 64u) {
+        d_seq_bits[(size_t)s * (size_t)n_words + w] = d_dirty_seq[(size_t)k * (size_t)cap_seqs + s];
+    }
+}
+
+static __device__ __forceinline__ bool dev_is_masked_swa(uint32_t n_swa, int32_t swa_type, int32_t p0, int32_t p1) {
+    switch (swa_type) {
+        case 0: // LLAMA_SWA_TYPE_NONE
+            return false;
+        case 1: // LLAMA_SWA_TYPE_STANDARD
+            return (p1 - p0) >= (int32_t)n_swa;
+        case 2: { // LLAMA_SWA_TYPE_CHUNKED (matches C++ uint32_t promotion `(p1 / n_swa) * n_swa`)
+            const int32_t pos_chunk_start = (int32_t)(((uint32_t)p1 / n_swa) * n_swa);
+            return p0 < pos_chunk_start;
+        }
+        case 3: { // LLAMA_SWA_TYPE_SYMMETRIC
+            const int32_t half_n_swa = (int32_t)n_swa / 2;
+            const int32_t pos_diff   = p1 - p0;
+            return (pos_diff < -half_n_swa) || (pos_diff > half_n_swa);
+        }
+        default:
+            return false;
+    }
+}
+
+// Fast 128-bit vectorized FP16 unified-cache dense mask fill (1 CTA of 256 threads per 64 KV columns across all query rows).
+template <bool CAUSAL, bool HAS_SWA>
+__global__ void volta_fill_kq_mask_f16_vec8_kernel(
+    uint16_t                    * __restrict__ dst_u16,
+    int64_t                                    n_kv,
+    int32_t                                    n_tokens,
+    const int32_t               * __restrict__ d_pos_shared,
+    int32_t                                    n_cells,
+    int32_t                                    n_words,
+    int32_t                                    max_used_hi,
+    const kq_resolved_query_dev * __restrict__ d_queries,
+    uint32_t                                   n_swa,
+    int32_t                                    swa_type,
+    bool                                       non_causal_swa_full)
+{
+    const int32_t word_idx = (int32_t)blockIdx.x;
+    const int32_t col0     = word_idx << 6;
+    if ((int64_t)col0 >= n_kv) return;
+
+    const int32_t tid     = (int32_t)threadIdx.x; // 0..255
+    const int32_t lane8   = tid & 7;              // 0..7 -> 8 halfs (16B uint4) per thread
+    const int32_t row_grp = tid >> 3;             // 0..31 -> 32 query rows written in parallel
+    const int32_t c_sub0  = lane8 << 3;
+    const uint4   drop_v4 = make_uint4(0xfc00fc00u, 0xfc00fc00u, 0xfc00fc00u, 0xfc00fc00u);
+
+    if (col0 >= max_used_hi || word_idx >= n_words) {
+        for (int32_t r = row_grp; r < n_tokens; r += 32) {
+            uint16_t * row_dst = dst_u16 + (uint64_t)r * (uint64_t)n_kv + col0 + c_sub0;
+            *reinterpret_cast<uint4 *>(row_dst) = drop_v4;
+        }
+        return;
+    }
+
+    __shared__ int32_t s_pos[64];
+    if (tid < 64) {
+        const int32_t c = col0 + tid;
+        s_pos[tid] = (c < n_cells) ? __ldg(&d_pos_shared[c]) : -1;
+    }
+    __syncthreads();
+
+    int32_t p0_reg[8];
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        p0_reg[k] = s_pos[c_sub0 + k];
+    }
+
+    for (int32_t r = row_grp; r < n_tokens; r += 32) {
+        uint16_t * row_dst = dst_u16 + (uint64_t)r * (uint64_t)n_kv + col0 + c_sub0;
+        const kq_resolved_query_dev q = d_queries[r];
+        if (col0 >= q.used_hi || q.d_seq_bits == nullptr) {
+            *reinterpret_cast<uint4 *>(row_dst) = drop_v4;
+            continue;
+        }
+
+        const uint64_t seq_w = __ldg(&q.d_seq_bits[word_idx]);
+        const uint32_t bits8 = (uint32_t)((seq_w >> c_sub0) & 0xffULL);
+        if (bits8 == 0u) {
+            *reinterpret_cast<uint4 *>(row_dst) = drop_v4;
+            continue;
+        }
+
+        uint32_t out_u32[4];
+#pragma unroll
+        for (int pair = 0; pair < 4; ++pair) {
+            const int k0 = pair << 1;
+            const int k1 = k0 + 1;
+
+            bool ok0 = ((col0 + c_sub0 + k0) < q.used_hi) && ((bits8 & (1u << k0)) != 0u) && (p0_reg[k0] >= 0);
+            if (CAUSAL && ok0) {
+                ok0 = (p0_reg[k0] <= q.p1);
+            }
+            if (HAS_SWA && ok0) {
+                const bool in_span0 = non_causal_swa_full && (p0_reg[k0] >= q.seq_pos_min);
+                if (!in_span0 && dev_is_masked_swa(n_swa, swa_type, p0_reg[k0], q.p1)) {
+                    ok0 = false;
+                }
+            }
+
+            bool ok1 = ((col0 + c_sub0 + k1) < q.used_hi) && ((bits8 & (1u << k1)) != 0u) && (p0_reg[k1] >= 0);
+            if (CAUSAL && ok1) {
+                ok1 = (p0_reg[k1] <= q.p1);
+            }
+            if (HAS_SWA && ok1) {
+                const bool in_span1 = non_causal_swa_full && (p0_reg[k1] >= q.seq_pos_min);
+                if (!in_span1 && dev_is_masked_swa(n_swa, swa_type, p0_reg[k1], q.p1)) {
+                    ok1 = false;
+                }
+            }
+
+            const uint32_t h0 = ok0 ? 0x0000u : 0xfc00u;
+            const uint32_t h1 = ok1 ? 0x0000u : 0xfc00u;
+            out_u32[pair] = h0 | (h1 << 16);
+        }
+        *reinterpret_cast<uint4 *>(row_dst) = make_uint4(out_u32[0], out_u32[1], out_u32[2], out_u32[3]);
+    }
+}
+
+// General fallback kernel supporting both F16 & F32, multi-stream v_cells, arbitrary n_kv, and optional kv_rows slices.
+template <bool IS_F16>
+__global__ void volta_fill_kq_mask_generic_kernel(
+    void                        * __restrict__ dst_raw,
+    int64_t                                    n_kv,
+    int32_t                                    n_tokens,
+    const kq_resolved_query_dev * __restrict__ d_queries,
+    const int32_t               * __restrict__ d_rows,
+    uint32_t                                   n_swa,
+    int32_t                                    swa_type,
+    bool                                       causal,
+    bool                                       non_causal_swa_full)
+{
+    const int64_t col = (int64_t)blockIdx.x * (int64_t)blockDim.x + (int64_t)threadIdx.x;
+    const int32_t r   = (int32_t)blockIdx.y;
+    if (col >= n_kv || r >= n_tokens) return;
+
+    const kq_resolved_query_dev q = d_queries[r];
+    bool keep = false;
+
+    if (d_rows == nullptr && col >= (int64_t)q.used_hi) {
+        keep = false;
+    } else {
+        const int32_t j = (d_rows != nullptr)
+            ? __ldg(&d_rows[(int64_t)q.row_slice_idx * n_kv + col])
+            : (int32_t)col;
+        if (j >= 0 && j < q.n_cells && q.d_seq_bits != nullptr) {
+            const uint32_t w = (uint32_t)j >> 6;
+            const uint32_t b = (uint32_t)j & 63u;
+            if (w < (uint32_t)q.n_words && ((__ldg(&q.d_seq_bits[w]) >> b) & 1ULL) != 0ULL) {
+                const int32_t p0 = __ldg(&q.d_pos[j]);
+                if (p0 >= 0) {
+                    keep = true;
+                    if (causal && p0 > q.p1) {
+                        keep = false;
+                    }
+                    if (keep && swa_type != 0) {
+                        const bool in_span = non_causal_swa_full && (p0 >= q.seq_pos_min);
+                        if (!in_span && dev_is_masked_swa(n_swa, swa_type, p0, q.p1)) {
+                            keep = false;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    const uint64_t idx = (uint64_t)r * (uint64_t)n_kv + (uint64_t)col;
+    if (IS_F16) {
+        reinterpret_cast<uint16_t *>(dst_raw)[idx] = keep ? (uint16_t)0x0000u : (uint16_t)0xfc00u;
+    } else {
+        reinterpret_cast<float *>(dst_raw)[idx] = keep ? 0.0f : -INFINITY;
+    }
+}
+
+static kv_cells_gpu_mirror * sync_stream_cells_mirror(
+    kq_mask_device_state & st,
+    const ggml_kq_mask_stream_cells & sc,
+    cudaStream_t stream)
+{
+    if (sc.cells_uid == 0 || sc.n_cells == 0 || sc.host_pos == nullptr) {
+        return nullptr;
+    }
+
+    ++st.tick;
+    kv_cells_gpu_mirror * m = nullptr;
+    for (int i = 0; i < KQ_MIRROR_SLOTS; ++i) {
+        if (st.mirrors[i].uid == sc.cells_uid) {
+            m = &st.mirrors[i];
+            break;
+        }
+    }
+
+    const uint32_t n_words       = (sc.n_cells + 63u) >> 6;
+    const uint32_t need_cap_seqs = kq_next_cap_seqs(std::max<uint32_t>(1u, sc.max_seq_seen));
+    bool need_full_sync = false;
+
+    if (m == nullptr) {
+        int victim = 0;
+        for (int i = 1; i < KQ_MIRROR_SLOTS; ++i) {
+            if (st.mirrors[i].uid == 0) { victim = i; break; }
+            if (st.mirrors[i].last_tick < st.mirrors[victim].last_tick) victim = i;
+        }
+        m = &st.mirrors[victim];
+        m->release();
+        need_full_sync = true;
+    } else if (m->n_cells != sc.n_cells) {
+        m->release();
+        need_full_sync = true;
+    }
+
+    m->last_tick = st.tick;
+
+    if (m->d_pos == nullptr) {
+        if (cudaMalloc(&m->d_pos, (size_t)n_words * 64u * sizeof(int32_t)) != cudaSuccess) {
+            m->release();
+            return nullptr;
+        }
+        m->n_cells = sc.n_cells;
+        m->n_words = n_words;
+        need_full_sync = true;
+    }
+
+    if (m->d_seq_bits == nullptr || need_cap_seqs > m->cap_seqs) {
+        uint64_t * new_seq = nullptr;
+        if (cudaMalloc(&new_seq, (size_t)need_cap_seqs * (size_t)n_words * sizeof(uint64_t)) != cudaSuccess) {
+            m->release();
+            return nullptr;
+        }
+        CUDA_CHECK(cudaMemsetAsync(new_seq, 0, (size_t)need_cap_seqs * (size_t)n_words * sizeof(uint64_t), stream));
+        if (!need_full_sync && m->d_seq_bits != nullptr && m->cap_seqs > 0) {
+            CUDA_CHECK(cudaMemcpyAsync(
+                new_seq,
+                m->d_seq_bits,
+                (size_t)m->cap_seqs * (size_t)n_words * sizeof(uint64_t),
+                cudaMemcpyDeviceToDevice,
+                stream));
+            const uint32_t used_words = (std::min<uint32_t>(sc.used_max_p1, sc.n_cells) + 63u) >> 6;
+            if (used_words > 0 && sc.seq_bits_ptrs != nullptr) {
+                for (uint32_t s = m->cap_seqs; s < sc.max_seq_seen && s < need_cap_seqs; ++s) {
+                    if (sc.seq_bits_ptrs[s] != nullptr) {
+                        CUDA_CHECK(cudaMemcpyAsync(
+                            new_seq + (size_t)s * (size_t)n_words,
+                            sc.seq_bits_ptrs[s],
+                            (size_t)used_words * sizeof(uint64_t),
+                            cudaMemcpyHostToDevice,
+                            stream));
+                    }
+                }
+            }
+        }
+        if (m->d_seq_bits) {
+            cudaFree(m->d_seq_bits);
+        }
+        m->d_seq_bits = new_seq;
+        m->cap_seqs   = need_cap_seqs;
+    }
+
+    if (need_full_sync) {
+        m->uid = sc.cells_uid;
+        CUDA_CHECK(cudaMemsetAsync(m->d_pos, 0xff, (size_t)n_words * 64u * sizeof(int32_t), stream));
+        CUDA_CHECK(cudaMemsetAsync(m->d_seq_bits, 0, (size_t)m->cap_seqs * (size_t)n_words * sizeof(uint64_t), stream));
+
+        const uint32_t used_cells = std::min<uint32_t>(sc.used_max_p1, sc.n_cells);
+        const uint32_t used_words = (used_cells + 63u) >> 6;
+        if (used_cells > 0) {
+            CUDA_CHECK(cudaMemcpyAsync(
+                m->d_pos,
+                sc.host_pos,
+                (size_t)used_cells * sizeof(int32_t),
+                cudaMemcpyHostToDevice,
+                stream));
+            if (sc.seq_bits_ptrs != nullptr) {
+                for (uint32_t s = 0; s < sc.max_seq_seen && s < m->cap_seqs; ++s) {
+                    if (sc.seq_bits_ptrs[s] != nullptr) {
+                        CUDA_CHECK(cudaMemcpyAsync(
+                            m->d_seq_bits + (size_t)s * (size_t)n_words,
+                            sc.seq_bits_ptrs[s],
+                            (size_t)used_words * sizeof(uint64_t),
+                            cudaMemcpyHostToDevice,
+                            stream));
+                    }
+                }
+            }
+        }
+        m->synced_gen = sc.mut_gen;
+        if (sc.ack_synced) {
+            sc.ack_synced(sc.ack_user_ctx, sc.mut_gen);
+        }
+        return m;
+    }
+
+    if (m->synced_gen == sc.mut_gen) {
+        return m;
+    }
+
+    if (sc.n_dirty_words == 0) {
+        m->synced_gen = sc.mut_gen;
+        return m;
+    }
+
+    if (sc.n_dirty_words <= KQ_MAX_DIRTY_INC && sc.dirty_words != nullptr) {
+        const uint32_t W          = sc.n_dirty_words;
+        const size_t   off_w      = 0;
+        const size_t   bytes_w    = ((size_t)W * sizeof(uint32_t) + 7u) & ~size_t(7u);
+        const size_t   off_pos    = off_w + bytes_w;
+        const size_t   bytes_pos  = (size_t)W * 64u * sizeof(int32_t);
+        const size_t   off_seq    = off_pos + bytes_pos;
+        const size_t   bytes_seq  = (size_t)W * (size_t)m->cap_seqs * sizeof(uint64_t);
+        const size_t   total_b    = off_seq + bytes_seq;
+
+        if (!m->ensure_stage(total_b)) {
+            return nullptr;
+        }
+        st.h_pack.resize(total_b);
+        auto * h_w   = reinterpret_cast<uint32_t *>(st.h_pack.data() + off_w);
+        auto * h_pos = reinterpret_cast<int32_t  *>(st.h_pack.data() + off_pos);
+        auto * h_seq = reinterpret_cast<uint64_t *>(st.h_pack.data() + off_seq);
+
+        for (uint32_t k = 0; k < W; ++k) {
+            const uint32_t w = sc.dirty_words[k];
+            h_w[k] = w;
+            const uint32_t c0 = w << 6;
+            int32_t * dst_p = h_pos + ((size_t)k << 6);
+            if (c0 + 64u <= sc.n_cells) {
+                memcpy(dst_p, sc.host_pos + c0, 64u * sizeof(int32_t));
+            } else {
+                for (uint32_t t = 0; t < 64u; ++t) {
+                    dst_p[t] = (c0 + t < sc.n_cells) ? sc.host_pos[c0 + t] : -1;
+                }
+            }
+            uint64_t * dst_s = h_seq + (size_t)k * (size_t)m->cap_seqs;
+            for (uint32_t s = 0; s < m->cap_seqs; ++s) {
+                dst_s[s] = (sc.seq_bits_ptrs != nullptr && s < sc.max_seq_seen && sc.seq_bits_ptrs[s] != nullptr && w < n_words)
+                    ? sc.seq_bits_ptrs[s][w]
+                    : 0ULL;
+            }
+        }
+
+        // Pageable host source <= ~60 KB is copied synchronously into the CUDA driver's command ring buffer
+        // before cudaMemcpyAsync returns, so st.h_pack can be immediately reused by SWA / subsequent ubatches.
+        CUDA_CHECK(cudaMemcpyAsync(m->d_stage, st.h_pack.data(), total_b, cudaMemcpyHostToDevice, stream));
+        scatter_dirty_kv_words_kernel<<<W, 64, 0, stream>>>(
+            m->d_pos,
+            m->d_seq_bits,
+            n_words,
+            m->cap_seqs,
+            reinterpret_cast<const uint32_t *>(m->d_stage + off_w),
+            reinterpret_cast<const int32_t  *>(m->d_stage + off_pos),
+            reinterpret_cast<const uint64_t *>(m->d_stage + off_seq));
+        CUDA_CHECK(cudaGetLastError());
+    } else {
+        uint32_t max_w = (std::min<uint32_t>(sc.used_max_p1, sc.n_cells) + 63u) >> 6;
+        if (sc.dirty_words != nullptr) {
+            for (uint32_t k = 0; k < sc.n_dirty_words; ++k) {
+                max_w = std::max<uint32_t>(max_w, sc.dirty_words[k] + 1u);
+            }
+        }
+        max_w = std::min<uint32_t>(max_w, n_words);
+        const uint32_t sync_cells = std::min<uint32_t>(sc.n_cells, max_w << 6);
+        if (sync_cells < (n_words << 6)) {
+            CUDA_CHECK(cudaMemsetAsync(
+                m->d_pos + sync_cells,
+                0xff,
+                ((size_t)(n_words << 6) - (size_t)sync_cells) * sizeof(int32_t),
+                stream));
+        }
+        if (sync_cells > 0) {
+            CUDA_CHECK(cudaMemcpyAsync(m->d_pos, sc.host_pos, (size_t)sync_cells * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+        }
+        for (uint32_t s = 0; s < m->cap_seqs; ++s) {
+            uint64_t * d_row = m->d_seq_bits + (size_t)s * (size_t)n_words;
+            if (sc.seq_bits_ptrs != nullptr && s < sc.max_seq_seen && sc.seq_bits_ptrs[s] != nullptr && max_w > 0) {
+                CUDA_CHECK(cudaMemcpyAsync(d_row, sc.seq_bits_ptrs[s], (size_t)max_w * sizeof(uint64_t), cudaMemcpyHostToDevice, stream));
+                if (max_w < n_words) {
+                    CUDA_CHECK(cudaMemsetAsync(d_row + max_w, 0, (size_t)(n_words - max_w) * sizeof(uint64_t), stream));
+                }
+            } else {
+                CUDA_CHECK(cudaMemsetAsync(d_row, 0, (size_t)n_words * sizeof(uint64_t), stream));
+            }
+        }
+    }
+
+    m->synced_gen = sc.mut_gen;
+    if (sc.ack_synced) {
+        sc.ack_synced(sc.ack_user_ctx, sc.mut_gen);
+    }
+    return m;
+}
+
+} // namespace
+
+bool ggml_cuda_fill_kq_mask(
+    ggml_backend_t backend,
+    struct ggml_tensor * dst,
+    const struct ggml_kq_mask_fill_params * params)
+{
+    if (!backend || !dst || !dst->data || !params || params->n_tokens <= 0 || params->n_kv <= 0) {
+        return false;
+    }
+    if (dst->type != GGML_TYPE_F16 && dst->type != GGML_TYPE_F32) {
+        return false;
+    }
+    if (params->n_streams_cells <= 0 || !params->streams || !params->queries) {
+        return false;
+    }
+    auto * cuda_ctx = reinterpret_cast<ggml_backend_cuda_context *>(backend->context);
+    if (!cuda_ctx || cuda_ctx->device < 0 || cuda_ctx->device >= GGML_CUDA_MAX_DEVICES) {
+        return false;
+    }
+
+    ggml_cuda_set_device(cuda_ctx->device);
+    cudaStream_t stream = cuda_ctx->stream();
+
+    std::lock_guard<std::mutex> lock(g_rl_lse_mutex);
+    auto & st = g_kq_mask_state[cuda_ctx->device];
+
+    kv_cells_gpu_mirror * stream_mirrors[256] = {};
+    if (params->n_streams_cells > 256) {
+        return false;
+    }
+    for (int32_t si = 0; si < params->n_streams_cells; ++si) {
+        if (params->streams[si].n_cells == 0) {
+            stream_mirrors[si] = nullptr;
+            continue;
+        }
+        stream_mirrors[si] = sync_stream_cells_mirror(st, params->streams[si], stream);
+        if (!stream_mirrors[si]) {
+            return false;
+        }
+    }
+
+    kq_resolved_query_dev * d_qslot = st.alloc_qslot(params->n_tokens);
+    if (!d_qslot) {
+        return false;
+    }
+
+    st.h_qtmp.resize((size_t)params->n_tokens);
+    int32_t max_used_hi = 0;
+    for (int32_t r = 0; r < params->n_tokens; ++r) {
+        const ggml_kq_mask_query_meta & qm = params->queries[r];
+        kq_resolved_query_dev qr = {};
+        qr.p1            = qm.p1;
+        qr.seq_pos_min   = qm.seq_pos_min;
+        qr.row_slice_idx = qm.row_slice_idx;
+
+        if (qm.stream_cells_idx >= 0 && qm.stream_cells_idx < params->n_streams_cells) {
+            const auto & sc = params->streams[qm.stream_cells_idx];
+            kv_cells_gpu_mirror * m = stream_mirrors[qm.stream_cells_idx];
+            if (m != nullptr) {
+                qr.d_pos   = m->d_pos;
+                qr.n_cells = (int32_t)m->n_cells;
+                qr.n_words = (int32_t)m->n_words;
+                const bool has_seq = (qm.seq_id >= 0 && (uint32_t)qm.seq_id < sc.max_seq_seen
+                                      && (uint32_t)qm.seq_id < m->cap_seqs
+                                      && sc.seq_bits_ptrs != nullptr
+                                      && sc.seq_bits_ptrs[qm.seq_id] != nullptr);
+                if (has_seq) {
+                    qr.d_seq_bits = m->d_seq_bits + (size_t)qm.seq_id * (size_t)m->n_words;
+                    qr.used_hi    = (params->host_rows == nullptr)
+                        ? (int32_t)std::min<int64_t>(params->n_kv, (int64_t)sc.used_max_p1)
+                        : (int32_t)params->n_kv;
+                } else {
+                    qr.d_seq_bits = nullptr;
+                    qr.used_hi    = 0;
+                }
+            }
+        }
+        max_used_hi = std::max<int32_t>(max_used_hi, qr.used_hi);
+        st.h_qtmp[r] = qr;
+    }
+
+    CUDA_CHECK(cudaMemcpyAsync(
+        d_qslot,
+        st.h_qtmp.data(),
+        (size_t)params->n_tokens * sizeof(kq_resolved_query_dev),
+        cudaMemcpyHostToDevice,
+        stream));
+
+    const int32_t * d_rows = nullptr;
+    if (params->host_rows != nullptr) {
+        const size_t n_row_ints = (size_t)params->n_kv * (size_t)std::max<int64_t>(1, params->n_stream_mask);
+        int32_t * d_rslot = st.alloc_rows_slot(n_row_ints);
+        if (!d_rslot) {
+            return false;
+        }
+        CUDA_CHECK(cudaMemcpyAsync(d_rslot, params->host_rows, n_row_ints * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+        d_rows = d_rslot;
+    }
+
+    const bool can_vec8_f16 = (dst->type == GGML_TYPE_F16)
+        && (d_rows == nullptr)
+        && (params->n_streams_cells == 1)
+        && (stream_mirrors[0] != nullptr)
+        && ((params->n_kv & 63) == 0)
+        && ((reinterpret_cast<uintptr_t>(dst->data) & 15u) == 0u);
+
+    const bool causal = (params->causal != 0);
+    const bool swa    = (params->swa_type != 0);
+    const bool nc_swa = (params->non_causal_swa_full != 0);
+
+    if (can_vec8_f16) {
+        const uint32_t grid_words = (uint32_t)(params->n_kv >> 6);
+        auto * dst_u16 = reinterpret_cast<uint16_t *>(dst->data);
+        const kv_cells_gpu_mirror * m0 = stream_mirrors[0];
+        if (causal && !swa) {
+            volta_fill_kq_mask_f16_vec8_kernel<true, false><<<grid_words, 256, 0, stream>>>(
+                dst_u16, params->n_kv, params->n_tokens, m0->d_pos, (int32_t)m0->n_cells, (int32_t)m0->n_words,
+                max_used_hi, d_qslot, params->n_swa, params->swa_type, nc_swa);
+        } else if (causal && swa) {
+            volta_fill_kq_mask_f16_vec8_kernel<true, true><<<grid_words, 256, 0, stream>>>(
+                dst_u16, params->n_kv, params->n_tokens, m0->d_pos, (int32_t)m0->n_cells, (int32_t)m0->n_words,
+                max_used_hi, d_qslot, params->n_swa, params->swa_type, nc_swa);
+        } else if (!causal && swa) {
+            volta_fill_kq_mask_f16_vec8_kernel<false, true><<<grid_words, 256, 0, stream>>>(
+                dst_u16, params->n_kv, params->n_tokens, m0->d_pos, (int32_t)m0->n_cells, (int32_t)m0->n_words,
+                max_used_hi, d_qslot, params->n_swa, params->swa_type, nc_swa);
+        } else {
+            volta_fill_kq_mask_f16_vec8_kernel<false, false><<<grid_words, 256, 0, stream>>>(
+                dst_u16, params->n_kv, params->n_tokens, m0->d_pos, (int32_t)m0->n_cells, (int32_t)m0->n_words,
+                max_used_hi, d_qslot, params->n_swa, params->swa_type, nc_swa);
+        }
+    } else {
+        const dim3 block(256, 1, 1);
+        const dim3 grid((uint32_t)((params->n_kv + 255) / 256), (uint32_t)params->n_tokens, 1);
+        if (dst->type == GGML_TYPE_F16) {
+            volta_fill_kq_mask_generic_kernel<true><<<grid, block, 0, stream>>>(
+                dst->data, params->n_kv, params->n_tokens, d_qslot, d_rows,
+                params->n_swa, params->swa_type, causal, nc_swa);
+        } else {
+            volta_fill_kq_mask_generic_kernel<false><<<grid, block, 0, stream>>>(
+                dst->data, params->n_kv, params->n_tokens, d_qslot, d_rows,
+                params->n_swa, params->swa_type, causal, nc_swa);
+        }
+    }
+    CUDA_CHECK(cudaGetLastError());
     return true;
 }
 
@@ -896,4 +1608,5 @@ void ggml_cuda_rl_release_lse_scratch(ggml_backend_t backend) {
     sc.snap_src = nullptr;
     sc.snap_rows = 0;
     sc.snap_vocab = 0;
+    g_kq_mask_state[cuda_ctx->device].release_all();
 }

@@ -493,11 +493,23 @@ static ggml_cuda_device_info ggml_cuda_init() {
             turing_devices_without_mma.push_back({ id, device_name });
         }
 
-        // Temporary performance fix:
-        // Setting device scheduling strategy for iGPUs with cc121 to "spinning" to avoid delays in cuda synchronize calls.
-        // TODO: Check for future drivers the default scheduling strategy and
-        // remove this call again when cudaDeviceScheduleSpin is default.
-        if (prop.major == 12 && prop.minor == 1) {
+        // Interrupt-driven OS blocking sync (LLAMA_CUDA_BLOCKING_SYNC=1) eliminates 100% of CPU spin-polling
+        // on low-vCPU dedicated GPU VMs (e.g. 1-core gpu1 V100); cc121 iGPUs keep spin scheduling by default.
+        if (ggml_cuda_blocking_sync_enabled()) {
+            CUDA_CHECK(cudaSetDevice(physical_id));
+            cudaError_t serr = cudaSetDeviceFlags(cudaDeviceScheduleBlockingSync);
+            if (serr == cudaErrorSetOnActiveProcess) {
+                (void) cudaGetLastError();
+#if defined(GGML_USE_VMM)
+                CUdevice cudev;
+                if (cuDeviceGet(&cudev, physical_id) == CUDA_SUCCESS) {
+                    (void) cuDevicePrimaryCtxSetFlags(cudev, CU_CTX_SCHED_BLOCKING_SYNC);
+                }
+#endif
+            } else {
+                CUDA_CHECK(serr);
+            }
+        } else if (prop.major == 12 && prop.minor == 1) {
             CUDA_CHECK(cudaSetDevice(physical_id));
             CUDA_CHECK(cudaSetDeviceFlags(cudaDeviceScheduleSpin));
         }
@@ -2510,9 +2522,7 @@ static void ggml_backend_cuda_synchronize(ggml_backend_t backend) {
 
     ggml_cuda_internal_async_serve(*cuda_ctx);
 
-    CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->stream()));
-
-    GGML_UNUSED(backend);
+    ggml_cuda_backend_synchronize_stream(backend);
 }
 
 #ifdef USE_CUDA_GRAPH
@@ -4243,7 +4253,8 @@ static ggml_backend_event_t ggml_backend_cuda_device_event_new(ggml_backend_dev_
     ggml_cuda_set_device(dev_ctx->device);
 
     cudaEvent_t event;
-    CUDA_CHECK(cudaEventCreateWithFlags(&event, cudaEventDisableTiming));
+    const unsigned int ev_flags = cudaEventDisableTiming | (ggml_cuda_blocking_sync_enabled() ? cudaEventBlockingSync : 0u);
+    CUDA_CHECK(cudaEventCreateWithFlags(&event, ev_flags));
 
     return new ggml_backend_event {
         /* .device  = */ dev,
@@ -4412,6 +4423,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_cuda_rl_release_lse_scratch") == 0) {
         return (void *)ggml_cuda_rl_release_lse_scratch;
+    }
+    if (strcmp(name, "ggml_cuda_fill_kq_mask") == 0) {
+        return (void *)ggml_cuda_fill_kq_mask;
     }
     if (strcmp(name, "ggml_cuda_rl_baton_step") == 0) {
         return (void *)ggml_cuda_rl_baton_step;

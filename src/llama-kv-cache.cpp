@@ -1,5 +1,6 @@
 #include "llama-kv-cache.h"
 
+#include "ggml-kq-mask.h"
 #include "llama-impl.h"
 #include "llama-io.h"
 #include "llama-model.h"
@@ -2225,8 +2226,6 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const 
         const int64_t n_kv     = dst->ne[0];
         const int64_t n_stream = dst->ne[3]; // num streams in the current ubatch
 
-        GGML_ASSERT(ggml_backend_buffer_is_host(dst->buffer));
-
         if (rows) {
             GGML_ASSERT(attn_mask.rows->ne[0] == n_kv && attn_mask.rows->ne[1] == n_stream);
         }
@@ -2244,6 +2243,111 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const 
         if (!causal_attn && hparams.non_causal_type == LLAMA_NON_CAUSAL_TYPE_DENSE_ONLY) {
             causal_attn = swa_type != LLAMA_SWA_TYPE_NONE;
         }
+
+        if (!ggml_backend_buffer_is_host(dst->buffer)) {
+            GGML_ASSERT(attn_mask.gpu_backend != nullptr);
+            GGML_ASSERT(!hparams.use_alibi && !ubatch->is_pos_2d());
+
+            auto * dev = ggml_backend_get_device(attn_mask.gpu_backend);
+            auto * reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+            auto fn_fill = reg
+                ? reinterpret_cast<ggml_cuda_fill_kq_mask_fn_t>(ggml_backend_reg_get_proc_address(reg, "ggml_cuda_fill_kq_mask"))
+                : nullptr;
+            GGML_ASSERT(fn_fill != nullptr);
+
+            llama_pos seq_pos_min[LLAMA_MAX_SEQ];
+            std::fill(seq_pos_min, seq_pos_min + LLAMA_MAX_SEQ, INT32_MAX);
+
+            uint32_t seq_first[LLAMA_MAX_SEQ];
+            std::fill(seq_first, seq_first + LLAMA_MAX_SEQ, ubatch->n_tokens);
+
+            for (uint32_t i = 0; i < ubatch->n_tokens; ++i) {
+                const llama_seq_id seq_id = ubatch->seq_id[i][0];
+                seq_pos_min[seq_id] = std::min(seq_pos_min[seq_id], ubatch->pos[i]);
+                seq_first[seq_id]   = std::min(seq_first[seq_id],   i);
+            }
+
+            thread_local std::vector<ggml_kq_mask_stream_cells> tl_streams;
+            thread_local std::vector<const uint64_t *>          tl_seq_ptrs;
+            thread_local std::vector<ggml_kq_mask_query_meta>   tl_queries;
+
+            const size_t n_vcells = v_cells.size();
+            tl_streams.resize(n_vcells);
+
+            size_t total_seq_ptrs = 0;
+            for (size_t st_i = 0; st_i < n_vcells; ++st_i) {
+                total_seq_ptrs += v_cells[st_i].get_max_seq_seen();
+            }
+            tl_seq_ptrs.resize(total_seq_ptrs);
+
+            size_t ptr_off = 0;
+            for (size_t st_i = 0; st_i < n_vcells; ++st_i) {
+                const auto & c = v_cells[st_i];
+                const uint32_t mseq = c.get_max_seq_seen();
+                const uint64_t ** sptrs = mseq > 0 ? &tl_seq_ptrs[ptr_off] : nullptr;
+                for (uint32_t s = 0; s < mseq; ++s) {
+                    sptrs[s] = c.seq_bits_data((llama_seq_id) s);
+                }
+                ptr_off += mseq;
+
+                const auto & dw = c.get_gpu_dirty_words();
+                ggml_kq_mask_stream_cells sc = {};
+                sc.cells_uid     = c.get_gpu_mirror_uid();
+                sc.mut_gen       = c.get_gpu_mut_gen();
+                sc.n_cells       = c.size();
+                sc.used_max_p1   = c.used_max_p1();
+                sc.max_seq_seen  = mseq;
+                sc.n_dirty_words = (uint32_t) dw.size();
+                sc.dirty_words   = dw.empty() ? nullptr : dw.data();
+                sc.host_pos      = c.pos_data();
+                sc.seq_bits_ptrs = sptrs;
+                sc.ack_synced    = [](void * uctx, uint64_t gen) {
+                    static_cast<const llama_kv_cells *>(uctx)->gpu_ack_synced(gen);
+                };
+                sc.ack_user_ctx  = const_cast<llama_kv_cells *>(&c);
+                tl_streams[st_i] = sc;
+            }
+
+            tl_queries.resize(n_tokens);
+            for (uint32_t r = 0; r < n_tokens; ++r) {
+                const llama_seq_id seq_id = ubatch->seq_id[r][0];
+                const uint32_t iq = attn_mask.block_uniform ? seq_first[seq_id] : r;
+                ggml_kq_mask_query_meta qm = {};
+                qm.stream_cells_idx = (int32_t) seq_to_stream[seq_id];
+                qm.seq_id           = (int32_t) seq_id;
+                qm.p1               = (int32_t) ubatch->pos[iq];
+                qm.seq_pos_min      = (int32_t) seq_pos_min[seq_id];
+                qm.row_slice_idx    = (int32_t) (r / (uint32_t) n_tps);
+                tl_queries[r]       = qm;
+            }
+
+            int32_t swa_code = 0;
+            switch (swa_type) {
+                case LLAMA_SWA_TYPE_NONE:      swa_code = 0; break;
+                case LLAMA_SWA_TYPE_STANDARD:  swa_code = 1; break;
+                case LLAMA_SWA_TYPE_CHUNKED:   swa_code = 2; break;
+                case LLAMA_SWA_TYPE_SYMMETRIC: swa_code = 3; break;
+            }
+
+            ggml_kq_mask_fill_params fparams = {};
+            fparams.streams             = tl_streams.data();
+            fparams.n_streams_cells     = (int32_t) n_vcells;
+            fparams.queries             = tl_queries.data();
+            fparams.n_tokens            = (int32_t) n_tokens;
+            fparams.n_kv                = n_kv;
+            fparams.n_stream_mask       = n_stream;
+            fparams.host_rows           = rows;
+            fparams.n_swa               = n_swa;
+            fparams.swa_type            = swa_code;
+            fparams.causal              = causal_attn ? 1 : 0;
+            fparams.non_causal_swa_full = (!causal_attn && hparams.non_causal_type == LLAMA_NON_CAUSAL_TYPE_SWA_FULL) ? 1 : 0;
+
+            const bool ok = fn_fill(attn_mask.gpu_backend, dst, &fparams);
+            GGML_ASSERT(ok && "ggml_cuda_fill_kq_mask failed");
+            return;
+        }
+
+        GGML_ASSERT(ggml_backend_buffer_is_host(dst->buffer));
 
         //const int64_t t_start = ggml_time_us();
 
@@ -3575,6 +3679,28 @@ void llama_kv_cache_context::set_input_kpool(ggml_tensor * pool_idxs, ggml_tenso
 
 void llama_kv_cache_context::set_input_relative_pos(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent) const {
     kv->set_input_relative_pos(dst, ubatch, extent);
+}
+
+bool llama_kv_cache::all_layers_on_device(ggml_backend_dev_t dev) const {
+    if (!dev || layers.empty() || !kv_file_layers.empty()) {
+        return false;
+    }
+    for (const auto & layer : layers) {
+        if (!layer.k || !layer.k->buffer) {
+            return false;
+        }
+        if (ggml_backend_buft_get_device(ggml_backend_buffer_get_type(layer.k->buffer)) != dev) {
+            return false;
+        }
+        if (layer.v && layer.v->buffer && ggml_backend_buft_get_device(ggml_backend_buffer_get_type(layer.v->buffer)) != dev) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool llama_kv_cache_context::all_layers_on_device(ggml_backend_dev_t dev) const {
+    return kv && kv->all_layers_on_device(dev);
 }
 
 void llama_kv_cache_context::get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, std::vector<llama_token> & res) const {

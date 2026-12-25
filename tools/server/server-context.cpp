@@ -35,6 +35,9 @@
 #include <random>
 #include <utility>
 #include <fstream>
+#if defined(__GLIBC__)
+#include <malloc.h>
+#endif
 
 // fix problem with std::min and std::max
 #if defined(_WIN32)
@@ -1166,6 +1169,31 @@ public:
     std::mutex rl_mm_cache_mtx;
     std::unordered_map<std::string, rl_mm_cache_entry> rl_mm_cache;
     std::deque<std::string> rl_mm_cache_lru;
+    size_t rl_mm_cache_bytes = 0;
+
+    static size_t detect_rl_mm_cache_max_bytes() {
+        const char * e_mb = std::getenv("LLAMA_RL_MM_CACHE_MAX_MB");
+        if (e_mb && std::atoi(e_mb) > 0) {
+            return (size_t) std::atoi(e_mb) * (1024ULL * 1024ULL);
+        }
+        // Auto-cap to 2,048 MiB on <16 GiB host-RAM VMs (e.g. 10.95 GiB gpu1) and 16,384 MiB on larger hosts.
+        size_t mem_total_kb = 0;
+        std::ifstream f("/proc/meminfo");
+        std::string key;
+        size_t val = 0;
+        while (f >> key >> val) {
+            if (key == "MemTotal:") {
+                mem_total_kb = val;
+                break;
+            }
+            std::string rest;
+            std::getline(f, rest);
+        }
+        if (mem_total_kb > 0 && mem_total_kb < (16ULL * 1024ULL * 1024ULL)) {
+            return 2048ULL * 1024ULL * 1024ULL;
+        }
+        return 16384ULL * 1024ULL * 1024ULL;
+    }
 
     void rl_mm_cache_put(const std::string & id, int32_t n_tok, int32_t n_embd, int32_t n_rows, int32_t n_cols, uint64_t hash, std::vector<float> && vec) {
         static const size_t max_entries = []() -> size_t {
@@ -1173,21 +1201,57 @@ public:
             if (e && std::atoi(e) > 0) return (size_t) std::atoi(e);
             return 4096;
         }();
-        std::lock_guard<std::mutex> lk(rl_mm_cache_mtx);
-        if (rl_mm_cache.find(id) == rl_mm_cache.end()) {
+        static const size_t max_bytes = detect_rl_mm_cache_max_bytes();
+        const size_t entry_bytes = vec.size() * sizeof(float);
+        bool evicted_any = false;
+        {
+            std::lock_guard<std::mutex> lk(rl_mm_cache_mtx);
+            auto it_existing = rl_mm_cache.find(id);
+            if (it_existing != rl_mm_cache.end()) {
+                const size_t old_b = it_existing->second.embd ? it_existing->second.embd->size() * sizeof(float) : 0;
+                rl_mm_cache_bytes = (rl_mm_cache_bytes >= old_b) ? (rl_mm_cache_bytes - old_b) : 0;
+                auto it_q = std::find(rl_mm_cache_lru.begin(), rl_mm_cache_lru.end(), id);
+                if (it_q != rl_mm_cache_lru.end()) {
+                    rl_mm_cache_lru.erase(it_q);
+                }
+            }
             rl_mm_cache_lru.push_back(id);
-            while (rl_mm_cache_lru.size() > max_entries) {
-                rl_mm_cache.erase(rl_mm_cache_lru.front());
+            rl_mm_cache[id] = rl_mm_cache_entry { n_tok, n_embd, n_rows, n_cols, hash, std::make_shared<std::vector<float>>(std::move(vec)) };
+            rl_mm_cache_bytes += entry_bytes;
+
+            while (rl_mm_cache_lru.size() > 1 &&
+                   (rl_mm_cache_lru.size() > max_entries || rl_mm_cache_bytes > max_bytes)) {
+                const std::string & ev_id = rl_mm_cache_lru.front();
+                auto it_ev = rl_mm_cache.find(ev_id);
+                if (it_ev != rl_mm_cache.end()) {
+                    const size_t ev_b = it_ev->second.embd ? it_ev->second.embd->size() * sizeof(float) : 0;
+                    rl_mm_cache_bytes = (rl_mm_cache_bytes >= ev_b) ? (rl_mm_cache_bytes - ev_b) : 0;
+                    rl_mm_cache.erase(it_ev);
+                    evicted_any = true;
+                }
                 rl_mm_cache_lru.pop_front();
             }
         }
-        rl_mm_cache[id] = rl_mm_cache_entry { n_tok, n_embd, n_rows, n_cols, hash, std::make_shared<std::vector<float>>(std::move(vec)) };
+#if defined(__GLIBC__)
+        if (evicted_any) {
+            malloc_trim(0);
+        }
+#else
+        (void) evicted_any;
+#endif
     }
 
     bool rl_mm_cache_get(const std::string & id, rl_mm_cache_entry & out) {
         std::lock_guard<std::mutex> lk(rl_mm_cache_mtx);
         auto it = rl_mm_cache.find(id);
         if (it == rl_mm_cache.end()) return false;
+        if (!rl_mm_cache_lru.empty() && rl_mm_cache_lru.back() != id) {
+            auto it_q = std::find(rl_mm_cache_lru.begin(), rl_mm_cache_lru.end(), id);
+            if (it_q != rl_mm_cache_lru.end()) {
+                rl_mm_cache_lru.erase(it_q);
+                rl_mm_cache_lru.push_back(id);
+            }
+        }
         out = it->second;
         return true;
     }
@@ -1279,11 +1343,20 @@ private:
         for (auto & slot : slots) {
             if (!slot.is_processing()) {
                 slot.prompt_clear();
+                slot.preempt_checkpoints.clear();
+                slot.preempt_tokens.clear();
+                slot.preempt_tokens.shrink_to_fit();
+                slot.spec_ckpt.clear();
             }
         }
         if (prompt_cache) {
             prompt_cache->states.clear();
         }
+#if defined(__GLIBC__)
+        // Immediately return freed PARTIAL_ONLY SWA checkpoint pages (~2.5-3.8 GiB) to the OS
+        // before /rl/baton_step allocates 546 MiB h_grad_saved on tight-RAM VMs (#735).
+        malloc_trim(0);
+#endif
     }
 
     server_metrics metrics;
