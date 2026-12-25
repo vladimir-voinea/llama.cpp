@@ -3,6 +3,7 @@
 #include "volta-rl-bwd-ops.cuh"
 #include "volta-rl-bwd-fattn.cuh"
 #include "mmq-volta-q4k.cuh"
+#include "mm.cuh"
 #include "common.cuh"
 #include "ggml-backend-impl.h"
 
@@ -10,6 +11,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <cublas_v2.h>
 #include <cuda_fp16.h>
@@ -185,18 +187,21 @@ __global__ void volta_bt_gate_mul_fwd_kernel(
     if (y_f16) y_f16[i] = __float2half_rn(y);
 }
 
-// SwiGLU forward: y = silu(g) * u (writes FP16 for ffn_down input)
+// SwiGLU forward: y = silu(g) * u (writes FP16 for LoRA/bwd and optional FP32 for exact MMQ ffn_down)
 __global__ void volta_bt_swiglu_fwd_kernel(
     const float * __restrict__ g,
     const float * __restrict__ u,
-    half * __restrict__ y_f16,
+    half  * __restrict__ y_f16,
+    float * __restrict__ y_f32,
     int64_t N)
 {
     const int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= N) return;
-    const float gv = g[i];
-    const float s = 1.0f / (1.0f + expf(-gv));
-    y_f16[i] = __float2half_rn(gv * s * u[i]);
+    const float gv  = g[i];
+    const float s   = 1.0f / (1.0f + expf(-gv));
+    const float val = gv * s * u[i];
+    if (y_f16) y_f16[i] = __float2half_rn(val);
+    if (y_f32) y_f32[i] = val;
 }
 
 __global__ void volta_bt_add_f32_kernel(
@@ -224,6 +229,70 @@ __global__ void volta_bt_f16_to_f32_kernel(const half * __restrict__ src, float 
     if (i < N) dst[i] = __half2float(src[i]);
 }
 
+// Symmetric orthogonal Fast Walsh-Hadamard Transform matching ggml/src/ggml-cuda/fwht.cu bit-for-bit
+// (n_rot_k = 128 on Q/K, n_rot_v = 64 on V/attn_out for quantized Q4_1 Global KV layers).
+template <int N, typename TOut>
+__launch_bounds__(128)
+__global__ void volta_bt_fwht_kernel(const float * src, TOut * dst, int64_t n_rows, float scale) {
+    constexpr int warp_size = 32;
+    constexpr int el_w = N / warp_size;
+    const int64_t r = (int64_t)blockIdx.x * blockDim.y + threadIdx.y;
+    if (r >= n_rows) return;
+
+    const float * sr = src + r * N;
+    TOut * dr = dst + r * N;
+    const int lane = threadIdx.x;
+
+    float reg[el_w];
+    #pragma unroll
+    for (int i = 0; i < el_w; ++i) {
+        reg[i] = sr[i * warp_size + lane] * scale;
+    }
+
+    #pragma unroll
+    for (int h = 1; h < warp_size; h *= 2) {
+        #pragma unroll
+        for (int j = 0; j < el_w; ++j) {
+            const float val  = reg[j];
+            const float val2 = __shfl_xor_sync(0xffffffffu, val, h, warp_size);
+            reg[j] = (lane & h) == 0 ? (val + val2) : (val2 - val);
+        }
+    }
+
+    #pragma unroll
+    for (int h = warp_size; h < N; h *= 2) {
+        const int step = h / warp_size;
+        #pragma unroll
+        for (int j = 0; j < el_w; j += 2 * step) {
+            #pragma unroll
+            for (int k = 0; k < step; ++k) {
+                const float x = reg[j + k];
+                const float y = reg[j + k + step];
+                reg[j + k]        = x + y;
+                reg[j + k + step] = x - y;
+            }
+        }
+    }
+
+    #pragma unroll
+    for (int i = 0; i < el_w; ++i) {
+        if constexpr (std::is_same_v<TOut, half>) {
+            dr[i * warp_size + lane] = __float2half_rn(reg[i]);
+        } else {
+            dr[i * warp_size + lane] = reg[i];
+        }
+    }
+}
+
+template <int N, typename TOut>
+static inline void volta_bt_launch_fwht(const float * src, TOut * dst, int64_t n_rows, cudaStream_t stream) {
+    if (n_rows <= 0) return;
+    const dim3 block(32, 4, 1);
+    const dim3 grid((unsigned int)((n_rows + 3) / 4), 1, 1);
+    const float scale = 1.0f / std::sqrt((float)N);
+    volta_bt_fwht_kernel<N, TOut><<<grid, block, 0, stream>>>(src, dst, n_rows, scale);
+}
+
 // ===========================================================================
 // cuBLAS LoRA Helpers (exact CUBLAS_COMPUTE_32F with FP16 inputs -> FP32 out)
 // ===========================================================================
@@ -234,8 +303,35 @@ static inline void cublas_check(cublasStatus_t st, const char * msg) {
     }
 }
 
+// VB_DEBUG_SYNC=1 -> synchronize + check after every Baton stage to pinpoint the first faulting kernel.
+static int vb_debug_sync() {
+    static int v = -1;
+    if (v < 0) {
+        const char * e = std::getenv("VB_DEBUG_SYNC");
+        v = (e && e[0] == '1') ? 1 : 0;
+    }
+    return v;
+}
+
+static inline bool vb_check(cudaStream_t s, const char * stage, int il) {
+    cudaError_t e = cudaGetLastError();
+    if (e == cudaSuccess && vb_debug_sync()) {
+        e = cudaStreamSynchronize(s);
+        if (e == cudaSuccess) e = cudaGetLastError();
+    }
+    if (e != cudaSuccess) {
+        static int n_reported = 0;
+        if (n_reported++ < 32) {
+            fprintf(stderr, "[baton-check] CUDA error '%s' at stage=%s layer=%d\n", cudaGetErrorString(e), stage, il);
+        }
+        return false;
+    }
+    return true;
+}
+
 // Y[T, M] += scale * (X_h[T, K] @ A[r, K]^T) @ B[M, r]^T
-// Uses batch-size-invariant volta_rl_exact_f16_mm (bit-exact match with llama.cpp mm.cu under VOLTA_RL_EXACT_K=1!)
+// On Volta (sm_70): uses batch-size-invariant volta_rl_exact_f16_mm matching mm.cu under VOLTA_RL_EXACT_K=1.
+// On Ampere/Hopper/Blackwell (cc >= 800, e.g. sm_120 G4): uses cuBLAS FP16->FP32 Tensor Cores matching llama-server.
 static void lora_fwd_add(
     cublasHandle_t handle,
     const half * X_h,
@@ -243,14 +339,38 @@ static void lora_fwd_add(
     float * Y_f32,
     float * tmp_ha_f32, half * out_ha_h,
     int T, int M, int K, int r, float scale,
+    bool use_cublas,
     cudaStream_t stream)
 {
-    (void)handle;
     if (!A_h || !B_h || r <= 0 || scale == 0.0f) return;
+    const int64_t nr = (int64_t)T * r;
+    if (use_cublas) {
+        const float one = 1.0f, zero = 0.0f;
+        cublas_check(cublasGemmEx(
+            handle, CUBLAS_OP_T, CUBLAS_OP_N,
+            r, T, K,
+            &one,
+            A_h, CUDA_R_16F, K,
+            X_h, CUDA_R_16F, K,
+            &zero,
+            tmp_ha_f32, CUDA_R_32F, r,
+            CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP), "lora_fwd_Ha");
+        volta_bt_f32_to_f16_kernel<<<(int)((nr + 255) / 256), 256, 0, stream>>>(tmp_ha_f32, out_ha_h, nr);
+        cublas_check(cublasGemmEx(
+            handle, CUBLAS_OP_T, CUBLAS_OP_N,
+            M, T, r,
+            &scale,
+            B_h,      CUDA_R_16F, r,
+            out_ha_h, CUDA_R_16F, r,
+            &one,
+            Y_f32,    CUDA_R_32F, M,
+            CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP), "lora_fwd_add");
+        return;
+    }
+    (void)handle;
     // 1. tmp_ha_f32[T, r] = X_h[T, K] @ A_h[r, K]^T
     volta_rl_exact_f16_mm(A_h, X_h, true, tmp_ha_f32, r, T, K, 1.0f, 0.0f, stream);
     // Cast tmp_ha_f32 -> out_ha_h
-    const int64_t nr = (int64_t)T * r;
     volta_bt_f32_to_f16_kernel<<<(int)((nr + 255) / 256), 256, 0, stream>>>(tmp_ha_f32, out_ha_h, nr);
     // 2. Y_f32[T, M] += scale * out_ha_h[T, r] @ B_h[M, r]^T
     volta_rl_exact_f16_mm(B_h, out_ha_h, true, Y_f32, M, T, r, scale, 1.0f, stream);
@@ -267,6 +387,8 @@ static void linear_lora_bwd(
     const half * dY_h,
     float * dX_f32,
     float * ws_q4k,
+    half * w_f16_buf,
+    size_t w_f16_buf_elems,
     const half * A_h, const half * B_h,
     float * grad_A_f32, float * grad_B_f32,
     float * tmp_ha_f32, half * tmp_ha_h,
@@ -276,9 +398,14 @@ static void linear_lora_bwd(
     cudaStream_t stream)
 {
     // 1. Base Q4_K backward dX (zero weight duplication!)
-    volta_q4k_bwd_dx_f16(
-        reinterpret_cast<const volta_tile_q4k_r32 *>(W_q4k),
-        dY_h, dX_f32, ws_q4k, T, M, K, add_to_dx, stream);
+    if (w_f16_buf != nullptr) {
+        sm80_q4k_bwd_dx_f16(
+            handle, W_q4k, dY_h, dX_f32, w_f16_buf, w_f16_buf_elems, T, M, K, add_to_dx, stream);
+    } else {
+        volta_q4k_bwd_dx_f16(
+            reinterpret_cast<const volta_tile_q4k_r32 *>(W_q4k),
+            dY_h, dX_f32, ws_q4k, T, M, K, add_to_dx, stream);
+    }
 
     if (!A_h || !B_h || r <= 0 || scale == 0.0f) return;
 
@@ -380,6 +507,9 @@ struct VoltaBatonTrainer {
     uint64_t opt_step    = 0;
     float    loss_scale  = 1024.0f;
     int32_t  good_steps  = 0;
+    std::vector<float> h_grad_saved;
+    std::vector<float> h_m_saved;
+    std::vector<float> h_v_saved;
 
     // 53-layer residual checkpoints [n_layer + 1, max_leg, D] FP16 (344 MiB at leg=512)
     half * d_h_ckpt = nullptr;
@@ -404,8 +534,27 @@ struct VoltaBatonTrainer {
     // (LM-head runs before layer 51 backward -> share raw_logits/d_raw_unit with FFN scratch!)
     size_t scratch_bytes = 0;
     char * d_scratch = nullptr;
-    float * d_q4k_ws = nullptr; // 64 MiB Split-M workspace
+    float * d_q4k_ws = nullptr; // 64 MiB Split-M workspace (Volta sm_70)
     size_t  q4k_ws_floats = 0;
+    bool    is_volta_sm70 = true;
+    half  * d_w_f16_buf = nullptr; // 267 MiB chunked Q4_K -> FP16 scratch (cc >= 800 only, 0 B on V100!)
+    size_t  w_f16_buf_elems = 0;
+    // token_embd lives in a CPU buffer in llama.cpp; mmap'd pageable host memory is NOT GPU-accessible
+    // (pinned CUDA_Host is, via UVA). Resolve once to a device-accessible pointer (copy if needed).
+    const void * tok_embd_key = nullptr;
+    const void * tok_embd_dev = nullptr;
+    void       * d_tok_embd_copy = nullptr;
+    ggml_backend_cuda_context * cuda_ctx = nullptr;
+    bool         force_fp16_fwd = false;
+
+    // Auto-sized selective FFN activation cache on >40 GiB GPUs (e.g. 98 GiB Colab G4 / 128 GiB GB10):
+    // Caches FFN gate [T, I] FP16 + FFN up [T, I] FP16 + FFN down [T, D] FP32 for 0..n_layer layers,
+    // skipping 82.7% of layer forward-recompute GEMMs during backward_layer while preserving >=5 GiB free VRAM!
+    int n_ffn_cache_layers = 0;
+    int ffn_cache_leg_cap  = 0;
+    std::vector<half *>  d_ffn_gate_cache;
+    std::vector<half *>  d_ffn_up_cache;
+    std::vector<float *> d_ffn_down_cache;
 
     // Small token/index staging buffers on device
     int32_t * d_ids  = nullptr;
@@ -497,7 +646,125 @@ struct VoltaBatonTrainer {
         synced_lora_version = 0;
     }
 
+    void release_ffn_cache() {
+        for (auto * p : d_ffn_gate_cache) if (p) cudaFree(p);
+        for (auto * p : d_ffn_up_cache)   if (p) cudaFree(p);
+        for (auto * p : d_ffn_down_cache) if (p) cudaFree(p);
+        d_ffn_gate_cache.clear();
+        d_ffn_up_cache.clear();
+        d_ffn_down_cache.clear();
+        n_ffn_cache_layers = 0;
+        ffn_cache_leg_cap  = 0;
+    }
+
+    bool use_mmq_fwd() const {
+        static const bool env_fp16 = []() {
+            const char * e = std::getenv("VB_SM80_FP16_FWD");
+            return e && e[0] == '1';
+        }();
+        return !is_volta_sm70 && !force_fp16_fwd && !env_fp16 && cuda_ctx != nullptr;
+    }
+
+    void ensure_ffn_cache() {
+        if (is_volta_sm70 || force_fp16_fwd || n_layer <= 0 || max_leg <= 0) return;
+        static const bool env_off = []() {
+            const char * e = std::getenv("VB_FFN_CACHE");
+            return e && e[0] == '0';
+        }();
+        if (env_off) return;
+        if (n_ffn_cache_layers == n_layer && ffn_cache_leg_cap >= max_leg) return;
+
+        size_t free_b = 0, total_b = 0;
+        if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess || total_b <= (40ULL << 30)) return;
+
+        const size_t reserve_b   = 5ULL << 30; // strictly preserve >= 5 GiB free VRAM
+        const size_t bytes_gate  = (size_t)max_leg * (size_t)I * sizeof(half);
+        const size_t bytes_up    = (size_t)max_leg * (size_t)I * sizeof(half);
+        const size_t bytes_down  = (size_t)max_leg * (size_t)D * sizeof(float);
+        const size_t per_layer_b = bytes_gate + bytes_up + bytes_down;
+
+        const size_t cur_cache_b = (size_t)n_ffn_cache_layers *
+            ((size_t)ffn_cache_leg_cap * ((size_t)I * 4 + (size_t)D * 4));
+        const size_t eff_free_b = free_b + cur_cache_b;
+        if (eff_free_b <= reserve_b + per_layer_b) return;
+
+        const int target_layers = (int)std::min<size_t>((size_t)n_layer, (eff_free_b - reserve_b) / per_layer_b);
+        if (target_layers <= n_ffn_cache_layers && ffn_cache_leg_cap >= max_leg) return;
+
+        release_ffn_cache();
+        d_ffn_gate_cache.assign(target_layers, nullptr);
+        d_ffn_up_cache.assign(target_layers, nullptr);
+        d_ffn_down_cache.assign(target_layers, nullptr);
+        int ok_layers = 0;
+        for (int il = 0; il < target_layers; ++il) {
+            if (cudaMalloc(&d_ffn_gate_cache[il], bytes_gate) != cudaSuccess ||
+                cudaMalloc(&d_ffn_up_cache[il],   bytes_up)   != cudaSuccess ||
+                cudaMalloc(&d_ffn_down_cache[il], bytes_down) != cudaSuccess) {
+                (void)cudaGetLastError();
+                if (d_ffn_gate_cache[il]) { cudaFree(d_ffn_gate_cache[il]); d_ffn_gate_cache[il] = nullptr; }
+                if (d_ffn_up_cache[il])   { cudaFree(d_ffn_up_cache[il]);   d_ffn_up_cache[il]   = nullptr; }
+                if (d_ffn_down_cache[il]) { cudaFree(d_ffn_down_cache[il]); d_ffn_down_cache[il] = nullptr; }
+                break;
+            }
+            ++ok_layers;
+        }
+        d_ffn_gate_cache.resize(ok_layers);
+        d_ffn_up_cache.resize(ok_layers);
+        d_ffn_down_cache.resize(ok_layers);
+        n_ffn_cache_layers = ok_layers;
+        ffn_cache_leg_cap  = (ok_layers > 0) ? max_leg : 0;
+        if (ok_layers > 0) {
+            fprintf(stderr, "[baton] FFN activation cache enabled: %d/%d layers (%.2f GiB, leg_cap=%d)\n",
+                    ok_layers, n_layer, (double)((size_t)ok_layers * per_layer_b) / (1024.0 * 1024.0 * 1024.0), max_leg);
+        }
+    }
+
+    void release_volta_scratch_keep_grads() {
+        release_ffn_cache();
+        release_kv();
+        release_prefix();
+        if (d_h_ckpt)    { cudaFree(d_h_ckpt);    d_h_ckpt    = nullptr; }
+        if (d_scratch)   { cudaFree(d_scratch);   d_scratch   = nullptr; }
+        if (d_q4k_ws)    { cudaFree(d_q4k_ws);    d_q4k_ws    = nullptr; }
+        if (d_w_f16_buf) { cudaFree(d_w_f16_buf); d_w_f16_buf = nullptr; w_f16_buf_elems = 0; }
+        if (d_ids)       { cudaFree(d_ids);       d_ids       = nullptr; }
+        if (d_pos)       { cudaFree(d_pos);       d_pos       = nullptr; }
+        if (d_tgt)       { cudaFree(d_tgt);       d_tgt       = nullptr; }
+        if (d_mask)      { cudaFree(d_mask);      d_mask      = nullptr; }
+        if (d_lp)        { cudaFree(d_lp);        d_lp        = nullptr; }
+        if (d_row_scale) { cudaFree(d_row_scale); d_row_scale = nullptr; }
+        max_leg = 0;
+    }
+
+    void release_volta_all_vram_keep_host_state(cudaStream_t stream) {
+        const size_t n = (total_lora_elems > 0) ? (size_t)total_lora_elems : 0;
+        if (n > 0 && d_grad) {
+            h_grad_saved.resize(n);
+            cudaMemcpyAsync(h_grad_saved.data(), d_grad, n * sizeof(float), cudaMemcpyDeviceToHost, stream);
+        }
+        if (n > 0 && d_m && d_v) {
+            h_m_saved.resize(n);
+            h_v_saved.resize(n);
+            cudaMemcpyAsync(h_m_saved.data(), d_m, n * sizeof(float), cudaMemcpyDeviceToHost, stream);
+            cudaMemcpyAsync(h_v_saved.data(), d_v, n * sizeof(float), cudaMemcpyDeviceToHost, stream);
+        }
+        cudaStreamSynchronize(stream);
+        const uint64_t saved_ver  = synced_lora_version;
+        const int64_t  saved_tot  = total_lora_elems;
+        const uint64_t saved_step = opt_step;
+        const float    saved_ls   = loss_scale;
+        const int32_t  saved_gs   = good_steps;
+        release_all();
+        max_leg             = 0;
+        synced_lora_version = saved_ver;
+        total_lora_elems    = saved_tot;
+        opt_step            = saved_step;
+        loss_scale          = saved_ls;
+        good_steps          = saved_gs;
+    }
+
     void release_all() {
+        release_ffn_cache();
         release_kv();
         release_prefix();
         release_opt();
@@ -506,6 +773,9 @@ struct VoltaBatonTrainer {
         if (d_h_ckpt) cudaFree(d_h_ckpt);
         if (d_scratch) cudaFree(d_scratch);
         if (d_q4k_ws) cudaFree(d_q4k_ws);
+        if (d_w_f16_buf) cudaFree(d_w_f16_buf);
+        if (d_tok_embd_copy) cudaFree(d_tok_embd_copy);
+        d_tok_embd_copy = nullptr; tok_embd_key = nullptr; tok_embd_dev = nullptr;
         if (d_ids) cudaFree(d_ids);
         if (d_pos) cudaFree(d_pos);
         if (d_tgt) cudaFree(d_tgt);
@@ -515,11 +785,18 @@ struct VoltaBatonTrainer {
         if (cublas) cublasDestroy(cublas);
         d_gnorm_sq = nullptr; d_found_inf = nullptr; d_h_ckpt = nullptr;
         d_scratch = nullptr; d_q4k_ws = nullptr;
+        d_w_f16_buf = nullptr; w_f16_buf_elems = 0;
         d_ids = d_pos = d_tgt = nullptr; d_mask = nullptr;
         d_lp = d_row_scale = nullptr; cublas = nullptr;
     }
 
     bool ensure_init(const volta_baton_model_desc & m, int leg_len, cudaStream_t stream, std::string & err) {
+        cudaGetDevice(&device);
+        {
+            cudaDeviceProp prop{};
+            cudaGetDeviceProperties(&prop, device);
+            is_volta_sm70 = (prop.major == 7 && prop.minor == 0);
+        }
         if (!cublas) {
             if (cublasCreate(&cublas) != CUBLAS_STATUS_SUCCESS) {
                 err = "cublasCreate failed"; return false;
@@ -528,11 +805,50 @@ struct VoltaBatonTrainer {
         }
         cublasSetStream(cublas, stream);
 
+        if (tok_embd_key != m.tok_embd_q4k) {
+            if (d_tok_embd_copy) { cudaFree(d_tok_embd_copy); d_tok_embd_copy = nullptr; }
+            tok_embd_key = m.tok_embd_q4k;
+            tok_embd_dev = m.tok_embd_q4k;
+            cudaPointerAttributes attr{};
+            const cudaError_t pe = cudaPointerGetAttributes(&attr, m.tok_embd_q4k);
+            (void)cudaGetLastError();
+            const bool is_dev = (pe == cudaSuccess) &&
+                (attr.type == cudaMemoryTypeDevice || attr.type == cudaMemoryTypeManaged);
+            const bool is_pinned = (pe == cudaSuccess) && attr.type == cudaMemoryTypeHost && attr.devicePointer != nullptr;
+            if (is_pinned) {
+                tok_embd_dev = attr.devicePointer;
+            } else if (!is_dev) {
+                const size_t bytes = (size_t)m.V * (size_t)(m.D / 256) * 144ull;
+                if (cudaMalloc(&d_tok_embd_copy, bytes) != cudaSuccess) {
+                    (void)cudaGetLastError();
+                    err = "OOM device copy of host-pageable token_embd";
+                    return false;
+                }
+                if (cudaMemcpy(d_tok_embd_copy, m.tok_embd_q4k, bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
+                    err = "cudaMemcpy token_embd host->device failed";
+                    return false;
+                }
+                tok_embd_dev = d_tok_embd_copy;
+                fprintf(stderr, "[baton] token_embd is host-pageable -> made %.1f MiB device copy\n", bytes / 1048576.0);
+            }
+            {
+                cudaPointerAttributes oa{};
+                const cudaError_t oe = cudaPointerGetAttributes(&oa, m.output_w_q4k);
+                (void)cudaGetLastError();
+                if (oe != cudaSuccess || (oa.type != cudaMemoryTypeDevice && oa.type != cudaMemoryTypeManaged)) {
+                    err = "output.weight is not in GPU memory (run llama-server with full -ngl offload)";
+                    return false;
+                }
+            }
+        }
+
         if (n_layer != m.n_layer || D != m.D || I != m.I || V != m.V || max_leg < leg_len) {
+            release_ffn_cache();
             // (Re)allocate scratchpad & checkpoints
             if (d_h_ckpt) { cudaFree(d_h_ckpt); d_h_ckpt = nullptr; }
             if (d_scratch) { cudaFree(d_scratch); d_scratch = nullptr; }
             if (d_q4k_ws) { cudaFree(d_q4k_ws); d_q4k_ws = nullptr; }
+            if (d_w_f16_buf) { cudaFree(d_w_f16_buf); d_w_f16_buf = nullptr; w_f16_buf_elems = 0; }
             if (d_ids) { cudaFree(d_ids); cudaFree(d_pos); cudaFree(d_tgt); cudaFree(d_mask); cudaFree(d_lp); cudaFree(d_row_scale); }
 
             n_layer = m.n_layer; D = m.D; I = m.I; H = m.H; H_kv = m.H_kv; Hd = m.Hd; V = m.V; n_swa = m.n_swa;
@@ -650,9 +966,14 @@ struct VoltaBatonTrainer {
             s_dha_f32 = ptr_f(o_dha_f32); s_dha_h = ptr_h(o_dha_h);
             s_lm_raw = ptr_f(o_lm_raw); s_lm_du = ptr_h(o_lm_du); s_lm_dh_u = ptr_f(o_lm_dhu);
 
-            // Split-M workspace (64 MiB max)
-            q4k_ws_floats = 16ull * 1024ull * 1024ull;
-            if (cudaMalloc(&d_q4k_ws, q4k_ws_floats * sizeof(float)) != cudaSuccess) { err = "OOM d_q4k_ws"; return false; }
+            // Split-M workspace (64 MiB on Volta sm_70) vs chunked Q4_K->FP16 scratch (267 MiB on cc >= 800)
+            if (is_volta_sm70) {
+                q4k_ws_floats = 16ull * 1024ull * 1024ull;
+                if (cudaMalloc(&d_q4k_ws, q4k_ws_floats * sizeof(float)) != cudaSuccess) { err = "OOM d_q4k_ws"; return false; }
+            } else {
+                w_f16_buf_elems = std::max<size_t>((size_t)I * (size_t)D, 140ull * 1024ull * 1024ull);
+                if (cudaMalloc(&d_w_f16_buf, w_f16_buf_elems * sizeof(half)) != cudaSuccess) { err = "OOM d_w_f16_buf"; return false; }
+            }
 
             if (!d_gnorm_sq && cudaMalloc(&d_gnorm_sq, sizeof(float)) != cudaSuccess) { err = "OOM d_gnorm_sq"; return false; }
             if (!d_found_inf && cudaMalloc(&d_found_inf, sizeof(int32_t)) != cudaSuccess) { err = "OOM d_found_inf"; return false; }
@@ -682,7 +1003,16 @@ struct VoltaBatonTrainer {
                     }
                 }
             }
+            const bool same_lora = (synced_lora_version == m.lora_version && (int64_t)tot == total_lora_elems);
+            if (!same_lora) {
+                h_grad_saved.clear();
+                h_m_saved.clear();
+                h_v_saved.clear();
+            }
             if ((int64_t)tot != total_lora_elems || d_master == nullptr) {
+                const uint64_t prev_step = opt_step;
+                const float    prev_ls   = loss_scale;
+                const int32_t  prev_gs   = good_steps;
                 release_opt();
                 total_lora_elems = (int64_t)tot;
                 if (tot > 0) {
@@ -694,11 +1024,21 @@ struct VoltaBatonTrainer {
                         err = "OOM FP32 LoRA master/grad buffers";
                         return false;
                     }
-                    cudaMemsetAsync(d_grad, 0, bytes, stream);
+                    if (same_lora && h_grad_saved.size() == tot) {
+                        cudaMemcpyAsync(d_grad, h_grad_saved.data(), bytes, cudaMemcpyHostToDevice, stream);
+                    } else {
+                        cudaMemsetAsync(d_grad, 0, bytes, stream);
+                    }
                 }
-                opt_step = 0;
-                loss_scale = 1024.0f;
-                good_steps = 0;
+                if (same_lora) {
+                    opt_step   = prev_step;
+                    loss_scale = prev_ls;
+                    good_steps = prev_gs;
+                } else {
+                    opt_step   = 0;
+                    loss_scale = 1024.0f;
+                    good_steps = 0;
+                }
             }
             params_a = std::move(na);
             params_b = std::move(nb);
@@ -736,8 +1076,13 @@ struct VoltaBatonTrainer {
             err = "OOM FP32 AdamW d_v";
             return false;
         }
-        cudaMemsetAsync(d_m, 0, bytes, stream);
-        cudaMemsetAsync(d_v, 0, bytes, stream);
+        if (h_m_saved.size() == (size_t)total_lora_elems && h_v_saved.size() == (size_t)total_lora_elems) {
+            cudaMemcpyAsync(d_m, h_m_saved.data(), bytes, cudaMemcpyHostToDevice, stream);
+            cudaMemcpyAsync(d_v, h_v_saved.data(), bytes, cudaMemcpyHostToDevice, stream);
+        } else {
+            cudaMemsetAsync(d_m, 0, bytes, stream);
+            cudaMemsetAsync(d_v, 0, bytes, stream);
+        }
         return true;
     }
 
@@ -760,15 +1105,27 @@ struct VoltaBatonTrainer {
         const int want_q4 = m.global_kv_q4_1 ? 1 : 0;
         if (want_g <= kv_cap_global && want_s <= kv_cap_swa && kv_global_q4_1 == want_q4) return true;
         release_kv();
-        d_k_cache.resize(n_layer, nullptr);
-        d_v_cache.resize(n_layer, nullptr);
-        for (int il = 0; il < n_layer; ++il) {
-            const bool swa = m.layers[il].is_swa != 0;
-            const int cap = swa ? want_s : want_g;
-            const size_t bytes = (size_t)cap * kv_tok_bytes(swa, want_q4 != 0);
-            if (cudaMalloc(&d_k_cache[il], bytes) != cudaSuccess ||
-                cudaMalloc(&d_v_cache[il], bytes) != cudaSuccess) {
-                release_kv();
+        auto try_alloc_kv = [&]() -> bool {
+            d_k_cache.assign(n_layer, nullptr);
+            d_v_cache.assign(n_layer, nullptr);
+            for (int il = 0; il < n_layer; ++il) {
+                const bool swa = m.layers[il].is_swa != 0;
+                const int cap = swa ? want_s : want_g;
+                const size_t bytes = (size_t)cap * kv_tok_bytes(swa, want_q4 != 0);
+                if (cudaMalloc(&d_k_cache[il], bytes) != cudaSuccess ||
+                    cudaMalloc(&d_v_cache[il], bytes) != cudaSuccess) {
+                    (void)cudaGetLastError();
+                    release_kv();
+                    return false;
+                }
+            }
+            return true;
+        };
+        if (!try_alloc_kv()) {
+            if (n_ffn_cache_layers > 0) {
+                release_ffn_cache();
+            }
+            if (!try_alloc_kv()) {
                 err = "OOM Baton KV cache (global=" + std::to_string(want_g) + ", swa=" + std::to_string(want_s) + ")";
                 return false;
             }
@@ -808,7 +1165,8 @@ struct VoltaBatonTrainer {
     void forward_layer(
         const volta_baton_model_desc & m, int il, int T, int s_pos, int swa_base,
         const float * h_in, float * h_out,
-        bool write_kv, bool save_lse, cudaStream_t stream)
+        bool write_kv, bool save_lse, cudaStream_t stream,
+        bool save_ffn_cache = false, bool attn_only = false)
     {
         const auto & L = m.layers[il];
         const int Q_dim  = H * Hd;
@@ -816,33 +1174,49 @@ struct VoltaBatonTrainer {
         const float kq_scale = 1.0f / std::sqrt((float)Hd);
         const int window = L.is_swa ? m.n_swa : 0;
         const int kv_s   = L.is_swa ? (s_pos - swa_base) : s_pos;
+        const bool mmq_fwd = use_mmq_fwd();
 
         // 1. pre-attention RMSNorm (eps=1e-5) -> s_x_norm, s_x_norm_h
         volta_bt_rmsnorm_fwd_kernel<<<T, 256, 0, stream>>>(h_in, L.attn_norm, s_x_norm, s_x_norm_h, T, D, m.rms_eps);
 
-        // 2. Q, K, V, gate projections (exact-K Q4_K + LoRA)
-        auto run_proj = [&](int p, const half * xh, float * y32, int M_out, int K_in) {
-            ggml_cuda_volta_q4k_fwd_exact_k_f16(L.w_q4k[p], xh, y32, M_out, T, K_in, stream);
+        // 2. Q, K, V, gate projections (Volta exact-K Q4_K vs sm_80+ exact MMQ Q4_KxQ8_1 / FP16 TC + LoRA)
+        auto run_proj = [&](int p, const float * xf32, const half * xh, float * y32, int M_out, int K_in) {
+            if (is_volta_sm70) {
+                ggml_cuda_volta_q4k_fwd_exact_k_f16(L.w_q4k[p], xh, y32, M_out, T, K_in, stream);
+            } else if (mmq_fwd) {
+                ggml_cuda_mmq_q4k_fwd_f32(*cuda_ctx, L.w_q4k[p], xf32, y32, M_out, T, K_in, stream);
+            } else {
+                sm80_q4k_fwd_f16(cublas, L.w_q4k[p], xh, y32, d_w_f16_buf, w_f16_buf_elems, M_out, T, K_in, stream);
+            }
             lora_fwd_add(cublas, xh,
                          reinterpret_cast<const half *>(L.lora_a[p]),
                          reinterpret_cast<const half *>(L.lora_b[p]),
-                         y32, s_ha_f32, s_ha_h, T, M_out, K_in, L.lora_r[p], L.lora_scale[p], stream);
+                         y32, s_ha_f32, s_ha_h, T, M_out, K_in, L.lora_r[p], L.lora_scale[p], !is_volta_sm70, stream);
         };
-        run_proj(VB_PROJ_Q,    s_x_norm_h, s_q_pre,    Q_dim,  D);
-        run_proj(VB_PROJ_K,    s_x_norm_h, s_k_pre,    KV_dim, D);
-        run_proj(VB_PROJ_V,    s_x_norm_h, s_v_pre,    KV_dim, D);
-        run_proj(VB_PROJ_GATE, s_x_norm_h, s_gate_pre, Q_dim,  D);
+        run_proj(VB_PROJ_Q,    s_x_norm, s_x_norm_h, s_q_pre,    Q_dim,  D);
+        vb_check(stream, "fwd_proj_q", il);
+        run_proj(VB_PROJ_K,    s_x_norm, s_x_norm_h, s_k_pre,    KV_dim, D);
+        run_proj(VB_PROJ_V,    s_x_norm, s_x_norm_h, s_v_pre,    KV_dim, D);
+        run_proj(VB_PROJ_GATE, s_x_norm, s_x_norm_h, s_gate_pre, Q_dim,  D);
+        vb_check(stream, "fwd_proj_kvg", il);
 
         // 3. Per-head QK-RMSNorm + RoPE-NORM (39 SWA) / NoPE (13 Global) -> FP16 (+ FP32 K for Q4_1 Global KV!)
         const bool use_q4_kv = (!L.is_swa && m.global_kv_q4_1 != 0);
         {
             const int blk_q = (T * H + 7) / 8;
-            volta_bt_qk_rmsnorm_rope_fwd_hd128_kernel<<<blk_q, 256, 0, stream>>>(
-                s_q_pre, L.attn_q_norm, d_pos, s_q_h, nullptr, T, H, m.rms_eps, m.rope_theta, L.apply_rope != 0);
+            if (use_q4_kv) {
+                // Match llama-server's n_rot_k = 128 FWHT rotation on Q before FP16 rounding
+                volta_bt_qk_rmsnorm_rope_fwd_hd128_kernel<<<blk_q, 256, 0, stream>>>(
+                    s_q_pre, L.attn_q_norm, d_pos, nullptr, s_d_q, T, H, m.rms_eps, m.rope_theta, L.apply_rope != 0);
+                volta_bt_launch_fwht<128, half>(s_d_q, s_q_h, (int64_t)T * H, stream);
+            } else {
+                volta_bt_qk_rmsnorm_rope_fwd_hd128_kernel<<<blk_q, 256, 0, stream>>>(
+                    s_q_pre, L.attn_q_norm, d_pos, s_q_h, nullptr, T, H, m.rms_eps, m.rope_theta, L.apply_rope != 0);
+            }
             const int blk_k = (T * H_kv + 7) / 8;
             // Reuse s_d_k as temporary FP32 K_norm buffer during forward when writing Q4_1 Global KV!
             volta_bt_qk_rmsnorm_rope_fwd_hd128_kernel<<<blk_k, 256, 0, stream>>>(
-                s_k_pre, L.attn_k_norm, d_pos, s_k_h, (use_q4_kv && write_kv) ? s_d_k : nullptr,
+                s_k_pre, L.attn_k_norm, d_pos, use_q4_kv ? nullptr : s_k_h, (use_q4_kv && write_kv) ? s_d_k : nullptr,
                 T, H_kv, m.rms_eps, m.rope_theta, L.apply_rope != 0);
             if (!use_q4_kv) {
                 const int64_t nkv = (int64_t)T * KV_dim;
@@ -858,13 +1232,16 @@ struct VoltaBatonTrainer {
             if (write_kv) {
                 const int64_t blk_off = (int64_t)kv_s * blks_per_tok;
                 const int64_t n_blks  = (int64_t)T    * blks_per_tok;
-                volta_quantize_f32_to_q4_1(s_d_k,   k_q4 + blk_off, n_blks, stream);
-                volta_quantize_f32_to_q4_1(s_v_pre, v_q4 + blk_off, n_blks, stream);
+                volta_bt_launch_fwht<128, float>(s_d_k,   s_d_k, (int64_t)T * H_kv, stream);
+                volta_bt_launch_fwht<64,  float>(s_v_pre, s_d_v, (int64_t)T * H_kv * (Hd / 64), stream);
+                volta_quantize_f32_to_q4_1(s_d_k, k_q4 + blk_off, n_blks, stream);
+                volta_quantize_f32_to_q4_1(s_d_v, v_q4 + blk_off, n_blks, stream);
             }
-            // 4. FlashAttention forward over on-the-fly Q4_1 Global KV (saving exact LSE for STE backward)
+            // 4. FlashAttention forward over Hadamard-rotated Q4_1 Global KV (saving exact LSE for STE backward) + inverse V rotation
             volta_fattn_q4_1_fwd_lse(
                 s_q_h, k_q4, v_q4,
                 s_attn_o, s_lse, T, kv_s + T, kv_s, H, H_kv, 0, kq_scale, stream);
+            volta_bt_launch_fwht<64, float>(s_attn_o, s_attn_o, (int64_t)T * H * (Hd / 64), stream);
         } else {
             if (write_kv) {
                 const size_t kv_bytes = (size_t)T * KV_dim * sizeof(half);
@@ -878,6 +1255,7 @@ struct VoltaBatonTrainer {
                 s_attn_o, s_lse, T, kv_s + T, kv_s, H, H_kv, window, kq_scale, stream);
         }
         (void)save_lse;
+        vb_check(stream, L.is_swa ? "fwd_fattn_swa" : "fwd_fattn_global", il);
 
         // 5. Output gate: sigmoid(gate_pre) * attn_o -> s_attn_gated_h
         {
@@ -887,7 +1265,7 @@ struct VoltaBatonTrainer {
         }
 
         // 6. o_proj -> post_attention_norm (1e-8!) -> + residual -> s_ffn_inp
-        run_proj(VB_PROJ_O, s_attn_gated_h, s_o_proj, D, Q_dim);
+        run_proj(VB_PROJ_O, s_attn_gated, s_attn_gated_h, s_o_proj, D, Q_dim);
         volta_bt_rmsnorm_fwd_kernel<<<T, 256, 0, stream>>>(
             s_o_proj, L.attn_post_norm, s_post_attn, nullptr, T, D, m.post_norm_eps);
         {
@@ -895,17 +1273,28 @@ struct VoltaBatonTrainer {
             volta_bt_add_f32_kernel<<<(int)((nd + 255) / 256), 256, 0, stream>>>(
                 s_post_attn, h_in, nullptr, s_ffn_inp, T, D);
         }
+        if (attn_only) {
+            return;
+        }
 
         // 7. pre-FFN RMSNorm (1e-5) -> gate, up -> SwiGLU -> down -> post_ffw_norm (1e-8!) -> + residual (+ cvec) -> h_out
         volta_bt_rmsnorm_fwd_kernel<<<T, 256, 0, stream>>>(
             s_ffn_inp, L.ffn_norm, s_ffn_norm, s_ffn_norm_h, T, D, m.rms_eps);
-        run_proj(VB_PROJ_FFN_GATE, s_ffn_norm_h, s_ffn_gate, I, D);
-        run_proj(VB_PROJ_FFN_UP,   s_ffn_norm_h, s_ffn_up,   I, D);
+        run_proj(VB_PROJ_FFN_GATE, s_ffn_norm, s_ffn_norm_h, s_ffn_gate, I, D);
+        run_proj(VB_PROJ_FFN_UP,   s_ffn_norm, s_ffn_norm_h, s_ffn_up,   I, D);
         {
             const int64_t ni = (int64_t)T * I;
-            volta_bt_swiglu_fwd_kernel<<<(int)((ni + 255) / 256), 256, 0, stream>>>(s_ffn_gate, s_ffn_up, s_ffn_act_h, ni);
+            // s_df_gate is unused during forward_layer -> holds exact unrounded FP32 SwiGLU for MMQ ffn_down!
+            volta_bt_swiglu_fwd_kernel<<<(int)((ni + 255) / 256), 256, 0, stream>>>(
+                s_ffn_gate, s_ffn_up, s_ffn_act_h, mmq_fwd ? s_df_gate : nullptr, ni);
         }
-        run_proj(VB_PROJ_FFN_DOWN, s_ffn_act_h, s_ffn_down, D, I);
+        run_proj(VB_PROJ_FFN_DOWN, mmq_fwd ? s_df_gate : nullptr, s_ffn_act_h, s_ffn_down, D, I);
+        if (save_ffn_cache && il < n_ffn_cache_layers && d_ffn_down_cache[il] != nullptr) {
+            const int64_t ni = (int64_t)T * I;
+            volta_bt_f32_to_f16_kernel<<<(int)((ni + 255) / 256), 256, 0, stream>>>(s_ffn_gate, d_ffn_gate_cache[il], ni);
+            volta_bt_f32_to_f16_kernel<<<(int)((ni + 255) / 256), 256, 0, stream>>>(s_ffn_up,   d_ffn_up_cache[il],   ni);
+            cudaMemcpyAsync(d_ffn_down_cache[il], s_ffn_down, (size_t)T * (size_t)D * sizeof(float), cudaMemcpyDeviceToDevice, stream);
+        }
         volta_bt_rmsnorm_fwd_kernel<<<T, 256, 0, stream>>>(
             s_ffn_down, L.ffn_post_norm, s_post_ffn, nullptr, T, D, m.post_norm_eps);
         {
@@ -928,8 +1317,22 @@ struct VoltaBatonTrainer {
         const int window = L.is_swa ? m.n_swa : 0;
         const int kv_s   = L.is_swa ? (s_pos - swa_base) : s_pos;
 
-        // 0. Recompute layer il forward (KV is already in d_k_cache/d_v_cache -> write_kv=false)
-        forward_layer(m, il, T, s_pos, swa_base, h_in, s_h_next, false, true, stream);
+        // 0. Recompute layer il forward (KV is already in d_k_cache/d_v_cache -> write_kv=false).
+        //    When selective FFN cache holds this layer, skip all 3 huge FFN GEMMs (82.7% of layer weights)!
+        const bool has_ffn_cached = (!force_fp16_fwd && il < n_ffn_cache_layers && d_ffn_down_cache[il] != nullptr);
+        const float * ffn_down_for_norm = s_ffn_down;
+        if (has_ffn_cached) {
+            forward_layer(m, il, T, s_pos, swa_base, h_in, s_h_next, false, true, stream, false, true);
+            volta_bt_rmsnorm_fwd_kernel<<<T, 256, 0, stream>>>(
+                s_ffn_inp, L.ffn_norm, s_ffn_norm, s_ffn_norm_h, T, D, m.rms_eps);
+            const int64_t ni = (int64_t)T * I;
+            volta_bt_f16_to_f32_kernel<<<(int)((ni + 255) / 256), 256, 0, stream>>>(d_ffn_gate_cache[il], s_ffn_gate, ni);
+            volta_bt_f16_to_f32_kernel<<<(int)((ni + 255) / 256), 256, 0, stream>>>(d_ffn_up_cache[il],   s_ffn_up,   ni);
+            volta_bt_swiglu_fwd_kernel<<<(int)((ni + 255) / 256), 256, 0, stream>>>(s_ffn_gate, s_ffn_up, s_ffn_act_h, nullptr, ni);
+            ffn_down_for_norm = d_ffn_down_cache[il];
+        } else {
+            forward_layer(m, il, T, s_pos, swa_base, h_in, s_h_next, false, true, stream, false, false);
+        }
 
         auto grad_A = [&](int p) -> float * {
             const auto & st = params_a[il * VB_PROJ_COUNT + p];
@@ -942,7 +1345,7 @@ struct VoltaBatonTrainer {
 
         // 1. post_ffw_norm backward (eps = 1e-8): dH_out -> s_d_norm_tmp (= d_ffn_down)
         volta_rmsnorm_bwd_f32(
-            s_ffn_down, L.ffn_post_norm, dH_out, nullptr,
+            ffn_down_for_norm, L.ffn_post_norm, dH_out, nullptr,
             s_d_norm_tmp, nullptr, T, D, m.post_norm_eps, stream);
         {
             const int64_t nd = (int64_t)T * D;
@@ -952,6 +1355,7 @@ struct VoltaBatonTrainer {
         // 2. ffn_down backward: d_ffn_down -> d_swiglu (stored in s_df_gate as temp) + LoRA dA/dB
         linear_lora_bwd(
             cublas, L.w_q4k[VB_PROJ_FFN_DOWN], s_ffn_act_h, s_d_f16_D, s_df_gate, d_q4k_ws,
+            d_w_f16_buf, w_f16_buf_elems,
             reinterpret_cast<const half *>(L.lora_a[VB_PROJ_FFN_DOWN]),
             reinterpret_cast<const half *>(L.lora_b[VB_PROJ_FFN_DOWN]),
             grad_A(VB_PROJ_FFN_DOWN), grad_B(VB_PROJ_FFN_DOWN),
@@ -967,6 +1371,7 @@ struct VoltaBatonTrainer {
             volta_bt_f32_to_f16_kernel<<<(int)((ni + 255) / 256), 256, 0, stream>>>(s_df_gate, s_d_f16_I, ni);
             linear_lora_bwd(
                 cublas, L.w_q4k[VB_PROJ_FFN_GATE], s_ffn_norm_h, s_d_f16_I, s_d_norm_tmp, d_q4k_ws,
+                d_w_f16_buf, w_f16_buf_elems,
                 reinterpret_cast<const half *>(L.lora_a[VB_PROJ_FFN_GATE]),
                 reinterpret_cast<const half *>(L.lora_b[VB_PROJ_FFN_GATE]),
                 grad_A(VB_PROJ_FFN_GATE), grad_B(VB_PROJ_FFN_GATE),
@@ -977,6 +1382,7 @@ struct VoltaBatonTrainer {
             volta_bt_f32_to_f16_kernel<<<(int)((ni + 255) / 256), 256, 0, stream>>>(s_df_up, s_d_f16_I, ni);
             linear_lora_bwd(
                 cublas, L.w_q4k[VB_PROJ_FFN_UP], s_ffn_norm_h, s_d_f16_I, s_d_norm_tmp, d_q4k_ws,
+                d_w_f16_buf, w_f16_buf_elems,
                 reinterpret_cast<const half *>(L.lora_a[VB_PROJ_FFN_UP]),
                 reinterpret_cast<const half *>(L.lora_b[VB_PROJ_FFN_UP]),
                 grad_A(VB_PROJ_FFN_UP), grad_B(VB_PROJ_FFN_UP),
@@ -1002,6 +1408,7 @@ struct VoltaBatonTrainer {
         // 6. o_proj backward: d_o_proj -> s_d_attn_o (= d_attn_gated) + LoRA dA/dB
         linear_lora_bwd(
             cublas, L.w_q4k[VB_PROJ_O], s_attn_gated_h, s_d_f16_D, s_d_attn_o, d_q4k_ws,
+            d_w_f16_buf, w_f16_buf_elems,
             reinterpret_cast<const half *>(L.lora_a[VB_PROJ_O]),
             reinterpret_cast<const half *>(L.lora_b[VB_PROJ_O]),
             grad_A(VB_PROJ_O), grad_B(VB_PROJ_O),
@@ -1014,10 +1421,13 @@ struct VoltaBatonTrainer {
 
         // 8. FlashAttention backward: dQ over full prefix [0, kv_s+T); dK_leg, dV_leg over [s_pos, s_pos+T)
         //    On Global Q4_1 layers: exact on-the-fly Q4_1 dQ + exact STE dK_leg/dV_leg w.r.t. (K_leg_hat, V_leg_hat)!
+        vb_check(stream, "bwd_ffn_oproj", il);
         volta_fattn_bwd_prep_d(s_attn_o, s_d_attn_o, s_D_vec, T, H, stream);
         if (!L.is_swa && m.global_kv_q4_1 != 0) {
             auto * k_q4 = reinterpret_cast<const volta_block_q4_1 *>(d_k_cache[il]);
             auto * v_q4 = reinterpret_cast<const volta_block_q4_1 *>(d_v_cache[il]);
+            // Rotate dO into V-Hadamard space (H_64^T = H_64; orthogonal so D_vec = <O, dO> is invariant)
+            volta_bt_launch_fwht<64, float>(s_d_attn_o, s_d_attn_o, (int64_t)T * H * (Hd / 64), stream);
             volta_fattn_q4_1_bwd_dq(
                 s_q_h, k_q4, v_q4,
                 s_d_attn_o, s_lse, s_D_vec, s_d_q,
@@ -1032,6 +1442,10 @@ struct VoltaBatonTrainer {
                 s_q_h, s_k_h, s_v_h,
                 s_d_attn_o, s_lse, s_D_vec, s_d_k, s_d_v,
                 T, s_pos, H, H_kv, 0, kq_scale, stream);
+            // Adjoint Hadamard rotations back to un-rotated Q, K, V spaces
+            volta_bt_launch_fwht<128, float>(s_d_q, s_d_q, (int64_t)T * H, stream);
+            volta_bt_launch_fwht<128, float>(s_d_k, s_d_k, (int64_t)T * H_kv, stream);
+            volta_bt_launch_fwht<64,  float>(s_d_v, s_d_v, (int64_t)T * H_kv * (Hd / 64), stream);
         } else {
             volta_fattn_f16_bwd_dq(
                 s_q_h, d_k_cache[il], d_v_cache[il],
@@ -1044,6 +1458,7 @@ struct VoltaBatonTrainer {
         }
 
         // 9. QK-RMSNorm + RoPE-NORM / NoPE backward -> s_d_q_pre, s_d_k_pre
+        vb_check(stream, L.is_swa ? "bwd_fattn_swa" : "bwd_fattn_global", il);
         volta_qk_rmsnorm_rope_bwd_f32(
             s_q_pre, L.attn_q_norm, s_d_q, d_pos, s_d_q_pre, nullptr,
             T, H, Hd, m.rms_eps, m.rope_theta, L.apply_rope != 0, stream);
@@ -1059,6 +1474,7 @@ struct VoltaBatonTrainer {
             volta_bt_f32_to_f16_kernel<<<(int)((nq + 255) / 256), 256, 0, stream>>>(s_d_q_pre, s_d_f16_Q, nq);
             linear_lora_bwd(
                 cublas, L.w_q4k[VB_PROJ_Q], s_x_norm_h, s_d_f16_Q, s_d_norm_tmp, d_q4k_ws,
+                d_w_f16_buf, w_f16_buf_elems,
                 reinterpret_cast<const half *>(L.lora_a[VB_PROJ_Q]),
                 reinterpret_cast<const half *>(L.lora_b[VB_PROJ_Q]),
                 grad_A(VB_PROJ_Q), grad_B(VB_PROJ_Q),
@@ -1069,6 +1485,7 @@ struct VoltaBatonTrainer {
             volta_bt_f32_to_f16_kernel<<<(int)((nkv + 255) / 256), 256, 0, stream>>>(s_d_k_pre, s_d_f16_KV, nkv);
             linear_lora_bwd(
                 cublas, L.w_q4k[VB_PROJ_K], s_x_norm_h, s_d_f16_KV, s_d_norm_tmp, d_q4k_ws,
+                d_w_f16_buf, w_f16_buf_elems,
                 reinterpret_cast<const half *>(L.lora_a[VB_PROJ_K]),
                 reinterpret_cast<const half *>(L.lora_b[VB_PROJ_K]),
                 grad_A(VB_PROJ_K), grad_B(VB_PROJ_K),
@@ -1079,6 +1496,7 @@ struct VoltaBatonTrainer {
             volta_bt_f32_to_f16_kernel<<<(int)((nkv + 255) / 256), 256, 0, stream>>>(s_d_v, s_d_f16_KV, nkv);
             linear_lora_bwd(
                 cublas, L.w_q4k[VB_PROJ_V], s_x_norm_h, s_d_f16_KV, s_d_norm_tmp, d_q4k_ws,
+                d_w_f16_buf, w_f16_buf_elems,
                 reinterpret_cast<const half *>(L.lora_a[VB_PROJ_V]),
                 reinterpret_cast<const half *>(L.lora_b[VB_PROJ_V]),
                 grad_A(VB_PROJ_V), grad_B(VB_PROJ_V),
@@ -1089,6 +1507,7 @@ struct VoltaBatonTrainer {
             volta_bt_f32_to_f16_kernel<<<(int)((nq + 255) / 256), 256, 0, stream>>>(s_d_gate_pre, s_d_f16_Q, nq);
             linear_lora_bwd(
                 cublas, L.w_q4k[VB_PROJ_GATE], s_x_norm_h, s_d_f16_Q, s_d_norm_tmp, d_q4k_ws,
+                d_w_f16_buf, w_f16_buf_elems,
                 reinterpret_cast<const half *>(L.lora_a[VB_PROJ_GATE]),
                 reinterpret_cast<const half *>(L.lora_b[VB_PROJ_GATE]),
                 grad_A(VB_PROJ_GATE), grad_B(VB_PROJ_GATE),
@@ -1101,6 +1520,7 @@ struct VoltaBatonTrainer {
         volta_rmsnorm_bwd_f32(
             h_in, L.attn_norm, s_d_norm_tmp, s_d_ffn_inp,
             dH_in, nullptr, T, D, m.rms_eps, stream);
+        vb_check(stream, "bwd_layer_done", il);
     }
 
     // Load leg inputs [s_pos, s_pos + T) -> embed + optional mm_spans + embd_norm -> s_h_cur
@@ -1116,7 +1536,8 @@ struct VoltaBatonTrainer {
 
         const int nb_row = D / 256;
         volta_bt_embed_q4k_kernel<<<dim3(nb_row, T, 1), 256, 0, stream>>>(
-            reinterpret_cast<const block_q4_K *>(m.tok_embd_q4k), d_ids, s_h_next, T, D, nb_row);
+            reinterpret_cast<const block_q4_K *>(tok_embd_dev ? tok_embd_dev : m.tok_embd_q4k), d_ids, s_h_next, T, D, nb_row);
+        vb_check(stream, "embed_q4k", -1);
 
         // Optional vision mm_spans override (pre-embd_norm, matching muse-glimmer.cpp!)
         for (int mi = 0; mi < ep.n_mm_spans; ++mi) {
@@ -1160,6 +1581,9 @@ struct VoltaBatonTrainer {
         const int N = ep.seq_len - 1;
         if (N <= 0) return true;
         if (!ensure_kv_cap(m, N, err)) return false;
+        if (do_backward) {
+            ensure_ffn_cache();
+        }
 
         // Unpack per-position lp_pol, lp_smp, adv arrays of length N
         std::vector<float> lpp_full(N, 0.0f), lps_full(N, 0.0f), adv_full(N, 0.0f);
@@ -1278,13 +1702,13 @@ struct VoltaBatonTrainer {
                 continue;
             }
 
-            // Active assistant leg -> forward saving H_ckpt[0..n_layer] (FP16) & populating KV
+            // Active assistant leg -> forward saving H_ckpt[0..n_layer] (FP16) & populating KV (+ selective FFN cache)
             const size_t ckpt_stride = (size_t)max_leg * D;
             const int64_t nTD = (int64_t)T * D;
             for (int il = 0; il < n_layer; ++il) {
                 volta_bt_f32_to_f16_kernel<<<(int)((nTD + 255) / 256), 256, 0, stream>>>(
                     s_h_cur, d_h_ckpt + (size_t)il * ckpt_stride, nTD);
-                forward_layer(m, il, T, s, swa_base, s_h_cur, s_h_next, true, false, stream);
+                forward_layer(m, il, T, s, swa_base, s_h_cur, s_h_next, true, false, stream, do_backward, false);
                 std::swap(s_h_cur, s_h_next);
             }
             // Save final pre-norm residual (layer n_layer output) into H_ckpt[n_layer]
@@ -1300,12 +1724,22 @@ struct VoltaBatonTrainer {
             cudaMemsetAsync(s_dh_next, 0, (size_t)T * D * sizeof(float), stream);
             std::vector<float> h_lp_leg(T, 0.0f);
             std::vector<float> h_row_scale(T, 0.0f);
+            const bool mmq_lm = use_mmq_fwd();
 
             for (int c0 = 0; c0 < T; c0 += LM_CHUNK) {
                 const int C = std::min(LM_CHUNK, T - c0);
-                // 1. raw_logits[C, V] = s_x_norm_h[c0..c0+C) @ output_w^T (exact-K Q4_K!)
-                ggml_cuda_volta_q4k_fwd_exact_k_f16(
-                    m.output_w_q4k, s_x_norm_h + (int64_t)c0 * D, s_lm_raw, V, C, D, stream);
+                // 1. raw_logits[C, V] = s_x_norm[c0..c0+C) @ output_w^T
+                if (is_volta_sm70) {
+                    ggml_cuda_volta_q4k_fwd_exact_k_f16(
+                        m.output_w_q4k, s_x_norm_h + (int64_t)c0 * D, s_lm_raw, V, C, D, stream);
+                } else if (mmq_lm) {
+                    ggml_cuda_mmq_q4k_fwd_f32(
+                        *cuda_ctx, m.output_w_q4k, s_x_norm + (int64_t)c0 * D, s_lm_raw, V, C, D, stream);
+                } else {
+                    sm80_q4k_fwd_f16(
+                        cublas, m.output_w_q4k, s_x_norm_h + (int64_t)c0 * D, s_lm_raw,
+                        d_w_f16_buf, w_f16_buf_elems, V, C, D, stream);
+                }
                 // 2. Unit-Jacobian softcap TIS backward + exact lp[C]
                 cudaMemcpyAsync(d_tgt, ep.ids + s + c0 + 1, C * sizeof(int32_t), cudaMemcpyHostToDevice, stream);
                 cudaMemcpyAsync(d_mask, ep.train_mask + s + c0, C * sizeof(uint8_t), cudaMemcpyHostToDevice, stream);
@@ -1352,9 +1786,15 @@ struct VoltaBatonTrainer {
 
                 if (do_backward) {
                     // 3. d_h_unit[C, D] = s_lm_du[C, V] @ output_w[V, D] (zero weight duplication!)
-                    volta_q4k_bwd_dx_f16(
-                        reinterpret_cast<const volta_tile_q4k_r32 *>(m.output_w_q4k),
-                        s_lm_du, s_lm_dh_u, d_q4k_ws, C, V, D, false, stream);
+                    if (is_volta_sm70) {
+                        volta_q4k_bwd_dx_f16(
+                            reinterpret_cast<const volta_tile_q4k_r32 *>(m.output_w_q4k),
+                            s_lm_du, s_lm_dh_u, d_q4k_ws, C, V, D, false, stream);
+                    } else {
+                        sm80_q4k_bwd_dx_f16(
+                            cublas, m.output_w_q4k, s_lm_du, s_lm_dh_u,
+                            d_w_f16_buf, w_f16_buf_elems, C, V, D, false, stream);
+                    }
                     // 4. Multiply row-wise by (d_lp * loss_scale) in FP32 -> s_dh_next[c0..c0+C, D]
                     cudaMemcpyAsync(d_row_scale, h_row_scale.data() + c0, C * sizeof(float), cudaMemcpyHostToDevice, stream);
                     volta_scale_rows_f32(s_lm_dh_u, d_row_scale, s_dh_next + (int64_t)c0 * D, C, D, stream);
@@ -1488,6 +1928,8 @@ bool ggml_cuda_rl_baton_step(
 
     const auto t0 = std::chrono::steady_clock::now();
     auto & tr = get_baton_trainer();
+    tr.cuda_ctx       = ctx;
+    tr.force_fp16_fwd = false;
     const int leg_len = (cfg->leg_len > 0) ? cfg->leg_len : 512;
 
     std::string err;
@@ -1500,6 +1942,8 @@ bool ggml_cuda_rl_baton_step(
         const size_t bytes = (size_t)tr.total_lora_elems * sizeof(float);
         if (tr.d_m) cudaMemsetAsync(tr.d_m, 0, bytes, stream);
         if (tr.d_v) cudaMemsetAsync(tr.d_v, 0, bytes, stream);
+        tr.h_m_saved.clear();
+        tr.h_v_saved.clear();
         tr.opt_step = 0;
         tr.loss_scale = 1024.0f;
         tr.good_steps = 0;
@@ -1508,8 +1952,18 @@ bool ggml_cuda_rl_baton_step(
         snprintf(out->err, sizeof(out->err), "%s", err.c_str());
         return false;
     }
+    {
+        int max_ep_n = 0;
+        for (int i = 0; i < n_episodes; ++i) max_ep_n = std::max(max_ep_n, episodes[i].seq_len - 1);
+        if (max_ep_n > 0 && !tr.ensure_kv_cap(*model, max_ep_n, err)) {
+            snprintf(out->err, sizeof(out->err), "%s", err.c_str());
+            return false;
+        }
+        tr.ensure_ffn_cache();
+    }
     if (cfg->zero_grad_before && tr.total_lora_elems > 0) {
         cudaMemsetAsync(tr.d_grad, 0, (size_t)tr.total_lora_elems * sizeof(float), stream);
+        tr.h_grad_saved.clear();
     }
 
     double loss_accum = 0.0, kl_k1_sum = 0.0, kl_k3_sum = 0.0, kl_max = 0.0;
@@ -1536,6 +1990,11 @@ bool ggml_cuda_rl_baton_step(
 
     if (cfg->do_step && !found_inf) {
         tr.synced_lora_version = model->lora_version + 1;
+    }
+    if (tr.is_volta_sm70) {
+        // Spill d_grad (546 MiB) + optional AdamW moments to host RAM and release 100% of Baton GPU VRAM
+        // (0.00 MiB left on V100!) so ctx_tgt can immediately resume its full 8 x 262,144 unified KV pool!
+        tr.release_volta_all_vram_keep_host_state(stream);
     }
 
     const double elapsed_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
@@ -1582,6 +2041,9 @@ bool ggml_cuda_rl_baton_fd_check(
     cudaStream_t stream = ctx->stream();
 
     auto & tr = get_baton_trainer();
+    tr.cuda_ctx       = ctx;
+    tr.force_fp16_fwd = true;
+    struct FdResetGuard { VoltaBatonTrainer & t; ~FdResetGuard() { t.force_fp16_fwd = false; } } fd_guard{tr};
     if (leg_len <= 0) leg_len = 512;
     if (fd_eps <= 0.0f) fd_eps = 2e-2f;
 
@@ -1685,9 +2147,13 @@ bool ggml_cuda_rl_baton_fd_check(
 
     // Zero grads & restore loss_scale
     cudaMemsetAsync(tr.d_grad, 0, (size_t)tr.total_lora_elems * sizeof(float), stream);
+    tr.h_grad_saved.clear();
     tr.loss_scale = saved_ls;
     tr.cached_prefix_len = 0;
     cudaStreamSynchronize(stream);
+    if (tr.is_volta_sm70) {
+        tr.release_volta_all_vram_keep_host_state(stream);
+    }
 
     out->max_rel_err = max_rel;
     out->ok = 1;
@@ -1708,21 +2174,30 @@ bool ggml_cuda_volta_rl_baton_copy_grad(
     cudaStream_t stream = ctx->stream();
 
     auto & tr = get_baton_trainer();
-    if (!tr.d_grad || tr.total_lora_elems <= 0) return false;
+    const bool has_gpu_grad  = (tr.d_grad != nullptr && tr.total_lora_elems > 0);
+    const bool has_host_grad = (!has_gpu_grad && !tr.h_grad_saved.empty() && (int64_t)tr.h_grad_saved.size() == tr.total_lora_elems);
+    if (!has_gpu_grad && !has_host_grad) return false;
 
     auto try_copy = [&](const std::vector<LoraParamState> & lst) -> bool {
         for (const auto & st : lst) {
             if (st.f16_ptr == f16_ptr && st.n_elems == numel) {
-                if (cudaMemcpyAsync(
-                        dst_host_f32,
-                        tr.d_grad + st.offset,
-                        (size_t)numel * sizeof(float),
-                        cudaMemcpyDeviceToHost,
-                        stream) != cudaSuccess) {
-                    return false;
-                }
-                if (cudaStreamSynchronize(stream) != cudaSuccess) {
-                    return false;
+                if (has_gpu_grad) {
+                    if (cudaMemcpyAsync(
+                            dst_host_f32,
+                            tr.d_grad + st.offset,
+                            (size_t)numel * sizeof(float),
+                            cudaMemcpyDeviceToHost,
+                            stream) != cudaSuccess) {
+                        return false;
+                    }
+                    if (cudaStreamSynchronize(stream) != cudaSuccess) {
+                        return false;
+                    }
+                } else {
+                    if (st.offset + (size_t)numel > tr.h_grad_saved.size()) {
+                        return false;
+                    }
+                    std::memcpy(dst_host_f32, tr.h_grad_saved.data() + st.offset, (size_t)numel * sizeof(float));
                 }
                 const float inv_ls = (tr.loss_scale > 0.0f) ? (1.0f / tr.loss_scale) : 1.0f;
                 if (inv_ls != 1.0f) {

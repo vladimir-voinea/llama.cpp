@@ -677,8 +677,8 @@ struct common_sampler * common_sampler_clone(common_sampler * gsmpl) {
         /* .rbudget = */ llama_sampler_clone(gsmpl->rbudget),
         /* .chain   = */ llama_sampler_clone(gsmpl->chain),
         /* .prev    = */ gsmpl->prev,
-        /* .cur     = */ gsmpl->cur,
-        /* .cur_p   = */ gsmpl->cur_p,
+        /* .cur     = */ (gsmpl->cur.size() <= 1024) ? gsmpl->cur : std::vector<llama_token_data>{},
+        /* .cur_p   = */ (gsmpl->cur.size() <= 1024) ? gsmpl->cur_p : llama_token_data_array{ nullptr, 0, -1, false },
         /* .rng     = */ gsmpl->rng,
     };
 }
@@ -697,9 +697,13 @@ void common_sampler_copy(const common_sampler * src, common_sampler * dst) {
 
     dst->params     = src->params;
     dst->prev       = src->prev;
-    dst->cur        = src->cur;
-    dst->cur_p      = src->cur_p;
-    dst->cur_p.data = src->cur_p.data ? dst->cur.data() : nullptr; // re-point to dst's buffer
+    if (src->cur.size() <= 1024) {
+        dst->cur        = src->cur;
+        dst->cur_p      = src->cur_p;
+        dst->cur_p.data = src->cur_p.data ? dst->cur.data() : nullptr; // re-point to dst's buffer
+    } else {
+        dst->cur_p      = { nullptr, 0, -1, false };
+    }
     dst->rng        = src->rng;
     dst->t_total_us = src->t_total_us;
 }
@@ -883,11 +887,15 @@ std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sample
         const llama_token id = common_sampler_sample(gsmpl, ctx, idxs[i], grammar_first);
 
         if (out_probs) {
-            const auto * cur_p = common_sampler_get_candidates(gsmpl, true);
+            const auto * cur_p = common_sampler_get_candidates(gsmpl, false);
             float p_id = 0.0f;
             if (cur_p) {
-                for (size_t k = 0; k < cur_p->size; ++k) {
-                    if (cur_p->data[k].id == id) { p_id = cur_p->data[k].p; break; }
+                if (cur_p->selected >= 0 && (size_t) cur_p->selected < cur_p->size && cur_p->data[cur_p->selected].id == id) {
+                    p_id = cur_p->data[cur_p->selected].p;
+                } else {
+                    for (size_t k = 0; k < cur_p->size; ++k) {
+                        if (cur_p->data[k].id == id) { p_id = cur_p->data[k].p; break; }
+                    }
                 }
             }
             out_probs->push_back(p_id);
@@ -908,11 +916,15 @@ std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sample
         const llama_token id = common_sampler_sample(gsmpl, ctx, idxs[i], grammar_first);
 
         if (out_probs) {
-            const auto * cur_p = common_sampler_get_candidates(gsmpl, true);
+            const auto * cur_p = common_sampler_get_candidates(gsmpl, false);
             float p_id = 0.0f;
             if (cur_p) {
-                for (size_t k = 0; k < cur_p->size; ++k) {
-                    if (cur_p->data[k].id == id) { p_id = cur_p->data[k].p; break; }
+                if (cur_p->selected >= 0 && (size_t) cur_p->selected < cur_p->size && cur_p->data[cur_p->selected].id == id) {
+                    p_id = cur_p->data[cur_p->selected].p;
+                } else {
+                    for (size_t k = 0; k < cur_p->size; ++k) {
+                        if (cur_p->data[k].id == id) { p_id = cur_p->data[k].p; break; }
+                    }
                 }
             }
             out_probs->push_back(p_id);
@@ -1046,11 +1058,15 @@ std::vector<llama_token> common_sampler_sample_and_accept_n_rejection(struct com
         const llama_token id = common_sampler_sample(gsmpl, ctx, idxs[i], grammar_first);
 
         if (out_probs) {
-            const auto * cur_p = common_sampler_get_candidates(gsmpl, true);
+            const auto * cur_p = common_sampler_get_candidates(gsmpl, false);
             float p_id = 0.0f;
             if (cur_p) {
-                for (size_t k = 0; k < cur_p->size; ++k) {
-                    if (cur_p->data[k].id == id) { p_id = cur_p->data[k].p; break; }
+                if (cur_p->selected >= 0 && (size_t) cur_p->selected < cur_p->size && cur_p->data[cur_p->selected].id == id) {
+                    p_id = cur_p->data[cur_p->selected].p;
+                } else {
+                    for (size_t k = 0; k < cur_p->size; ++k) {
+                        if (cur_p->data[k].id == id) { p_id = cur_p->data[k].p; break; }
+                    }
                 }
             }
             out_probs->push_back(p_id);
@@ -1071,6 +1087,83 @@ std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sample
     }
 
     return common_sampler_sample_and_accept_n(gsmpl, ctx, idxs, draft, grammar_first);
+}
+
+bool common_sampler_get_gpu_fast_params(const struct common_sampler * gsmpl, llama_rl_gpu_sample_req * req_out, bool * out_has_dist) {
+    if (!gsmpl || !gsmpl->chain) {
+        return false;
+    }
+    if (gsmpl->grmr || gsmpl->rbudget || gsmpl->params.n_probs > 0 || gsmpl->params.backend_sampling ||
+            gsmpl->params.mirostat != 0 || gsmpl->params.dynatemp_range > 0.0f) {
+        return false;
+    }
+
+    llama_rl_gpu_sample_req req = {};
+    req.dev_row     = -1;
+    req.top_k       = gsmpl->params.top_k;
+    req.min_keep    = gsmpl->params.min_keep;
+    req.stage_order = 0;
+    req.temp        = gsmpl->params.temp;
+    req.top_p       = gsmpl->params.top_p;
+    req.min_p       = gsmpl->params.min_p;
+    req.u_rand      = 0.0;
+
+    bool has_dist   = false;
+    bool has_greedy = false;
+    int  n_stages   = 0;
+
+    const int32_t n_chain = llama_sampler_chain_n(gsmpl->chain);
+    for (int32_t i = 0; i < n_chain; ++i) {
+        auto * s = llama_sampler_chain_get(gsmpl->chain, i);
+        if (!s) continue;
+        const char * nm = llama_sampler_name(s);
+        if (!nm || nm[0] == '?') {
+            continue; // empty / disabled sampler
+        }
+        if (std::strcmp(nm, "top-k") == 0) {
+            if (req.top_k > 4096 || n_stages >= 4) return false;
+            req.stage_order |= (1 << (n_stages * 4));
+            ++n_stages;
+        } else if (std::strcmp(nm, "top-p") == 0) {
+            if (n_stages >= 4) return false;
+            req.stage_order |= (2 << (n_stages * 4));
+            ++n_stages;
+        } else if (std::strcmp(nm, "min-p") == 0) {
+            if (n_stages >= 4) return false;
+            req.stage_order |= (3 << (n_stages * 4));
+            ++n_stages;
+        } else if (std::strcmp(nm, "temp-ext") == 0 || std::strcmp(nm, "temp") == 0) {
+            if (n_stages >= 4) return false;
+            req.stage_order |= (4 << (n_stages * 4));
+            ++n_stages;
+        } else if (std::strcmp(nm, "dist") == 0) {
+            has_dist = true;
+        } else if (std::strcmp(nm, "greedy") == 0) {
+            has_greedy = true;
+        } else {
+            return false;
+        }
+    }
+
+    if (!has_dist && !has_greedy) {
+        return false;
+    }
+    if (has_dist && !llama_sampler_dist_peek_uniforms(gsmpl->chain, 0, nullptr)) {
+        return false;
+    }
+    if (req_out)      *req_out      = req;
+    if (out_has_dist) *out_has_dist = has_dist;
+    return true;
+}
+
+bool common_sampler_gpu_peek_uniforms(const struct common_sampler * gsmpl, int32_t n, double * out_u) {
+    if (!gsmpl || !gsmpl->chain) return false;
+    return llama_sampler_dist_peek_uniforms(gsmpl->chain, n, out_u);
+}
+
+bool common_sampler_gpu_commit_draws(struct common_sampler * gsmpl, int32_t n) {
+    if (!gsmpl || !gsmpl->chain) return false;
+    return llama_sampler_dist_advance(gsmpl->chain, n);
 }
 
 uint32_t common_sampler_get_seed(const struct common_sampler * gsmpl) {

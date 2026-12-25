@@ -1,5 +1,6 @@
 #include "ggml-backend-impl.h"
 #include "mmq-volta-q4k.cuh"
+#include "fattn-volta-q4_1.cuh"
 #include "convert.cuh"
 
 #include <atomic>
@@ -64,7 +65,7 @@ struct volta_b16_cache_t {
     half * buf = nullptr;
     size_t cap = 0;
     half * small_buf = nullptr; // fixed never-freed buffer for CUDA-graph-safe N<=64 sharing
-    static constexpr size_t SMALL_CAP = 64ull * 12288ull;
+    static constexpr size_t SMALL_CAP = 64ull * 33280ull;
     const ggml_tensor * last_src1 = nullptr;
     const void * last_data = nullptr;
     size_t last_bytes = 0;
@@ -80,6 +81,7 @@ void ggml_cuda_volta_q4k_reset_b16_cache(int device) {
         g_b16_cache[device].last_data = nullptr;
         g_b16_cache[device].last_bytes = 0;
     }
+    ggml_cuda_volta_fattn_q4_1_reset_mask_cache(device);
 }
 
 void ggml_cuda_volta_q4k_invalidate_b16_ptr(int device, const void * dst_data) {
@@ -89,6 +91,19 @@ void ggml_cuda_volta_q4k_invalidate_b16_ptr(int device, const void * dst_data) {
         g_b16_cache[device].last_data = nullptr;
         g_b16_cache[device].last_bytes = 0;
     }
+}
+
+const half * ggml_cuda_volta_q4k_lookup_small_b16(int device, const void * src1_tensor, const void * src1_data, int N, int K) {
+    if (device < 0 || device >= GGML_CUDA_MAX_DEVICES || src1_tensor == nullptr || src1_data == nullptr) {
+        return nullptr;
+    }
+    const volta_b16_cache_t & cache = g_b16_cache[device];
+    if (cache.last_is_small && cache.small_buf != nullptr &&
+            cache.last_src1 == src1_tensor && cache.last_data == src1_data &&
+            cache.last_N == N && cache.last_K == K) {
+        return cache.small_buf;
+    }
+    return nullptr;
 }
 
 bool ggml_cuda_volta_bf16_is_f16(const void * ptr) {
@@ -2238,6 +2253,169 @@ volta_q4k_prefill_v3_256x128x32_kernel(
 #endif
 }
 
+template <int USE_SPLIT_K>
+__global__ void __launch_bounds__(256, 1)
+volta_q4k_v3_256x64x32_kernel(
+    const tile_q4k_r32 * __restrict__ A,
+    const half * __restrict__ B,
+    float * __restrict__ C,
+    int M, int N, int K, int nb_row, int n_sb_per_split)
+{
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == GGML_CUDA_CC_VOLTA
+    const int split_id = USE_SPLIT_K ? blockIdx.z : 0;
+    const int sb_start = USE_SPLIT_K ? (split_id * n_sb_per_split) : 0;
+    const int sb_end   = USE_SPLIT_K ? min(nb_row, sb_start + n_sb_per_split) : nb_row;
+    if (sb_start >= sb_end) return;
+
+    extern __shared__ uint8_t smem_dyn[];
+    auto As = reinterpret_cast<uint4 (*)[8][4][32]>(smem_dyn);
+    auto Bs = reinterpret_cast<half2 (*)[64][20]>(smem_dyn + 2 * 8 * 4 * 32 * sizeof(uint4));
+
+    const int tid = threadIdx.x, lane = tid & 31, warp_id = tid >> 5;
+    const int mt = warp_id;
+    const int m_tile_load = blockIdx.x * 8 + mt;
+    const bool valid_m_load = (m_tile_load < (M / 32));
+    const tile_q4k_r32 * tbase_mt = A + (int64_t)m_tile_load * nb_row;
+    const int b_row_lane = ((lane >> 4) * 4) + (lane & 3);
+    const int n_block = blockIdx.y * 64;
+    const int n_valid = max(0, min(64, N - n_block));
+
+    const int b_nl = tid >> 2, b_kf = tid & 3, b_kc = b_kf * 4, b_kh = b_kf * 8;
+    if (b_nl >= n_valid) {
+        *reinterpret_cast<uint4 *>(&Bs[0][b_nl][b_kc]) = make_uint4(0,0,0,0);
+        *reinterpret_cast<uint4 *>(&Bs[1][b_nl][b_kc]) = make_uint4(0,0,0,0);
+    }
+    auto load_B_u4 = [&](int sb, int il, int sub, uint4 & b0) {
+        const int kb = sb * QK_K + il * 64 + sub * 32 + b_kh;
+        if (b_nl < n_valid) b0 = __ldg(reinterpret_cast<const uint4 *>(B + (int64_t)(n_block + b_nl) * K + kb));
+    };
+    auto store_B_u4 = [&](int stage, const uint4 & b0) {
+        if (b_nl < n_valid) *reinterpret_cast<uint4 *>(&Bs[stage][b_nl][b_kc]) = b0;
+    };
+    auto store_A = [&](int stage, int shift, half2 dv, half2 nmv, uint4 q0, uint4 q1) {
+        if (!valid_m_load) {
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) As[stage][mt][k][lane] = make_uint4(0,0,0,0);
+            return;
+        }
+        half2 a[4];
+        volta_q4k_unpack_u64_a4(q0.x, q0.y, shift, dv, nmv, a); As[stage][mt][0][lane] = *reinterpret_cast<const uint4 *>(a);
+        volta_q4k_unpack_u64_a4(q0.z, q0.w, shift, dv, nmv, a); As[stage][mt][1][lane] = *reinterpret_cast<const uint4 *>(a);
+        volta_q4k_unpack_u64_a4(q1.x, q1.y, shift, dv, nmv, a); As[stage][mt][2][lane] = *reinterpret_cast<const uint4 *>(a);
+        volta_q4k_unpack_u64_a4(q1.z, q1.w, shift, dv, nmv, a); As[stage][mt][3][lane] = *reinterpret_cast<const uint4 *>(a);
+    };
+
+    const int wm = warp_id >> 1, wn = warp_id & 1;
+    float acc[2][4][8];
+    #pragma unroll
+    for (int m = 0; m < 2; ++m)
+        #pragma unroll
+        for (int j = 0; j < 4; ++j)
+            #pragma unroll
+            for (int l = 0; l < 8; ++l) acc[m][j][l] = 0.0f;
+
+    auto compute_kslice = [&](int stage, int ks) {
+        half2 a0[4], a1[4];
+        *reinterpret_cast<uint4 *>(a0) = As[stage][wm * 2 + 0][ks][lane];
+        *reinterpret_cast<uint4 *>(a1) = As[stage][wm * 2 + 1][ks][lane];
+        const int kb = ks * 4;
+        half2 b_cur[4], b_nxt[4];
+        *reinterpret_cast<uint4 *>(b_cur) = *reinterpret_cast<const uint4 *>(&Bs[stage][wn * 32 + b_row_lane][kb]);
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            if (j < 3) *reinterpret_cast<uint4 *>(b_nxt) = *reinterpret_cast<const uint4 *>(&Bs[stage][wn * 32 + (j + 1) * 8 + b_row_lane][kb]);
+            volta_mma_m8n8k4_k8(acc[0][j], a0, b_cur);
+            volta_mma_m8n8k4_k8(acc[1][j], a1, b_cur);
+            if (j < 3) {
+                #pragma unroll
+                for (int t = 0; t < 4; ++t) b_cur[t] = b_nxt[t];
+            }
+        }
+    };
+
+    uint4 bv0 = make_uint4(0,0,0,0);
+    uint4 hdr_cur = make_uint4(0,0,0,0), q0_cur = make_uint4(0,0,0,0), q1_cur = make_uint4(0,0,0,0);
+    load_B_u4(sb_start, 0, 0, bv0);
+    if (valid_m_load) {
+        hdr_cur = __ldg(&tbase_mt[sb_start].hdr[lane]);
+        q0_cur  = __ldg(&tbase_mt[sb_start].q[0][0][lane]);
+        q1_cur  = __ldg(&tbase_mt[sb_start].q[0][1][lane]);
+    }
+    store_B_u4(0, bv0);
+    {
+        half2 dm = *reinterpret_cast<const half2 *>(&hdr_cur.x);
+        uint8_t sl, ml, sh, mh; volta_q4k_get_scale_min_reg<0>(hdr_cur, sl, ml, sh, mh);
+        store_A(0, 0, __float2half2_rn(__half2float(__low2half(dm)) * sl),
+                      __float2half2_rn(-__half2float(__high2half(dm)) * ml), q0_cur, q1_cur);
+    }
+    __syncthreads();
+
+    for (int sb = sb_start; sb < sb_end; ++sb) {
+        const half2 dm = *reinterpret_cast<const half2 *>(&hdr_cur.x);
+        const float dall = __half2float(__low2half(dm)), dmin = __half2float(__high2half(dm));
+        const bool has_next_sb = (sb + 1 < sb_end);
+        uint4 hdr_next = hdr_cur;
+        auto do_il = [&](auto IL_tag) {
+            constexpr int il = decltype(IL_tag)::value;
+            uint8_t sl, ml, sh, mh; volta_q4k_get_scale_min_reg<il>(hdr_cur, sl, ml, sh, mh);
+            const half2 dh = __float2half2_rn(dall * sh), nmh = __float2half2_rn(-dmin * mh);
+            load_B_u4(sb, il, 1, bv0);
+            compute_kslice(0, 0); compute_kslice(0, 1);
+            store_B_u4(1, bv0);
+            compute_kslice(0, 2); compute_kslice(0, 3);
+            store_A(1, 4, dh, nmh, q0_cur, q1_cur);
+            __syncthreads();
+            const bool has_next = (il < 3) || has_next_sb;
+            if (has_next) {
+                const int nsb = (il < 3) ? sb : (sb + 1), nil = (il + 1) & 3;
+                load_B_u4(nsb, nil, 0, bv0);
+                if (valid_m_load) {
+                    if (il == 3) hdr_next = __ldg(&tbase_mt[nsb].hdr[lane]);
+                    q0_cur = __ldg(&tbase_mt[nsb].q[nil][0][lane]);
+                    q1_cur = __ldg(&tbase_mt[nsb].q[nil][1][lane]);
+                }
+            }
+            compute_kslice(1, 0); compute_kslice(1, 1);
+            if (has_next) store_B_u4(0, bv0);
+            compute_kslice(1, 2); compute_kslice(1, 3);
+            if (has_next) {
+                const int nil = (il + 1) & 3;
+                float d_n = dall, m_n = dmin; uint4 h_n = hdr_cur;
+                if (il == 3) {
+                    half2 dmn = *reinterpret_cast<const half2 *>(&hdr_next.x);
+                    d_n = __half2float(__low2half(dmn)); m_n = __half2float(__high2half(dmn)); h_n = hdr_next;
+                }
+                uint8_t sln, mln, shn, mhn; volta_q4k_get_scale_min_reg<nil>(h_n, sln, mln, shn, mhn);
+                store_A(0, 0, __float2half2_rn(d_n * sln), __float2half2_rn(-m_n * mln), q0_cur, q1_cur);
+                __syncthreads();
+            }
+        };
+        do_il(std::integral_constant<int,0>{});
+        do_il(std::integral_constant<int,1>{});
+        do_il(std::integral_constant<int,2>{});
+        do_il(std::integral_constant<int,3>{});
+        if (has_next_sb) hdr_cur = hdr_next;
+    }
+
+    float * out_base = USE_SPLIT_K ? (C + (int64_t)split_id * N * M) : C;
+    const int i_base = (((lane & 15) >> 2) * 8) + ((lane >> 4) * 4) + (lane & 1), j_base = (lane & 2);
+    #pragma unroll
+    for (int m_sub = 0; m_sub < 2; ++m_sub) {
+        const int row_off = (blockIdx.x * 8 + wm * 2 + m_sub) * 32;
+        #pragma unroll
+        for (int j = 0; j < 4; ++j)
+            #pragma unroll
+            for (int l = 0; l < 8; ++l) {
+                const int m = row_off + i_base + (l & 2);
+                const int n = n_block + wn * 32 + j * 8 + j_base + (l & 5);
+                if (m < M && n < N) out_base[(int64_t)n * M + m] = acc[m_sub][j][l];
+            }
+    }
+#else
+    GGML_UNUSED_VARS(A, B, C, M, N, K, nb_row, n_sb_per_split);
+#endif
+}
+
 static inline bool volta_q4k_prefill_v3_enabled() {
     static int en = -1;
     if (en < 0) {
@@ -2256,6 +2434,10 @@ static inline void set_prefill_smem_carveout(int dev) {
         CUDA_CHECK(cudaFuncSetAttribute(volta_q4k_prefill_128x128_v2_kernel<half,  2, 1>, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared));
         CUDA_CHECK(cudaFuncSetAttribute(volta_q4k_prefill_v3_128x64x32_kernel<3, 0>, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared));
         CUDA_CHECK(cudaFuncSetAttribute(volta_q4k_prefill_v3_128x64x32_kernel<3, 1>, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared));
+        CUDA_CHECK(cudaFuncSetAttribute(volta_q4k_v3_256x64x32_kernel<0>, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared));
+        CUDA_CHECK(cudaFuncSetAttribute(volta_q4k_v3_256x64x32_kernel<1>, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared));
+        CUDA_CHECK(cudaFuncSetAttribute(volta_q4k_v3_256x64x32_kernel<0>, cudaFuncAttributeMaxDynamicSharedMemorySize, 43008));
+        CUDA_CHECK(cudaFuncSetAttribute(volta_q4k_v3_256x64x32_kernel<1>, cudaFuncAttributeMaxDynamicSharedMemorySize, 43008));
         CUDA_CHECK(cudaFuncSetAttribute(volta_q4k_prefill_v3_256x128x32_kernel<0>, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared));
         CUDA_CHECK(cudaFuncSetAttribute(volta_q4k_prefill_v3_256x128x32_kernel<1>, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared));
         CUDA_CHECK(cudaFuncSetAttribute(volta_q4k_prefill_v3_256x128x32_kernel<0>, cudaFuncAttributeMaxDynamicSharedMemorySize, 53248));
@@ -2608,15 +2790,7 @@ static void dispatch_volta_q4k_repacked(
     uint32_t * sem = get_sk_sem(ctx.device, stream);
 
     const bool exact_k = volta_rl_exact_k_enabled();
-    if (N == 1) {
-        if constexpr (std::is_same_v<BType, half>) {
-            if (exact_k) {
-                set_bk128_smem_carveout(ctx.device);
-                volta_q4k_repacked_hmma_bk128_kernel<1, 8, 0><<<dim3(gm, 1), 128, 0, stream>>>(
-                    dAR, dB, dC, M, N, K, nb_row, nb_row);
-                return;
-            }
-        }
+    if (N == 1 && !std::is_same_v<BType, half>) {
         const int actual_sk = exact_k ? 1 : pick_sk_v2(gm, 1, nb_row, M, N, 640, sp);
         if (actual_sk == 1) {
             volta_q4k_repacked_dp4a_gemv_kernel<BType, 4, 0><<<gm, 128, 0, stream>>>(
@@ -2717,12 +2891,43 @@ static void dispatch_volta_q4k_repacked(
             launch_hmma(std::integral_constant<int,4>{}, std::integral_constant<int,1>{}, std::integral_constant<int,4>{},
                         std::integral_constant<int,4>{}, std::integral_constant<int,1>{}, std::true_type{}, 1, 320, hmma_fused_ok);
         }
-    } else if (N <= 48) {
-        launch_hmma(std::integral_constant<int,4>{}, std::integral_constant<int,2>{}, std::integral_constant<int,3>{},
-                    std::integral_constant<int,2>{}, std::integral_constant<int,0>{}, std::false_type{}, 1, 160, hmma_fused_ok);
     } else if (N <= 64) {
-        launch_hmma(std::integral_constant<int,4>{}, std::integral_constant<int,2>{}, std::integral_constant<int,4>{},
-                    std::integral_constant<int,2>{}, std::integral_constant<int,0>{}, std::false_type{}, 1, 160, false);
+        static const int n64_mode = []() {
+            const char * e = std::getenv("VOLTA_Q4K_N64_MODE");
+            return e ? std::atoi(e) : 0;
+        }();
+        if constexpr (std::is_same_v<BType, half>) {
+            if (n64_mode == 1 && (M % 32) == 0) {
+                set_prefill_smem_carveout(ctx.device);
+                int best_sp = nb_row;
+                const int best_sk = exact_k ? 1 : pick_sk_v2(gm, 1, nb_row, M, N, 240, best_sp);
+                if (best_sk == 1) {
+                    volta_q4k_prefill_v3_128x64x32_kernel<3, 0><<<dim3(gm, 1), 128, 0, stream>>>(
+                        dAR, dB, dC, M, N, K, nb_row, nb_row);
+                } else {
+                    ggml_cuda_pool_alloc<float> ws(ctx.pool(), (size_t)best_sk * tot);
+                    volta_q4k_prefill_v3_128x64x32_kernel<3, 1><<<dim3(gm, 1, best_sk), 128, 0, stream>>>(
+                        dAR, dB, ws.get(), M, N, K, nb_row, best_sp);
+                    launch_volta_q4k_reduce_sk(ws.get(), dC, tot, best_sk, stream);
+                }
+                return;
+            }
+        }
+        if (n64_mode == 2) {
+            if (N <= 48) {
+                launch_hmma(std::integral_constant<int,4>{}, std::integral_constant<int,2>{}, std::integral_constant<int,3>{},
+                            std::integral_constant<int,2>{}, std::integral_constant<int,1>{}, std::true_type{}, 1, 160, hmma_fused_ok);
+            } else {
+                launch_hmma(std::integral_constant<int,4>{}, std::integral_constant<int,2>{}, std::integral_constant<int,4>{},
+                            std::integral_constant<int,2>{}, std::integral_constant<int,1>{}, std::true_type{}, 1, 160, false);
+            }
+        } else if (N <= 48) {
+            launch_hmma(std::integral_constant<int,4>{}, std::integral_constant<int,2>{}, std::integral_constant<int,3>{},
+                        std::integral_constant<int,2>{}, std::integral_constant<int,0>{}, std::false_type{}, 1, 160, hmma_fused_ok);
+        } else {
+            launch_hmma(std::integral_constant<int,4>{}, std::integral_constant<int,2>{}, std::integral_constant<int,4>{},
+                        std::integral_constant<int,2>{}, std::integral_constant<int,0>{}, std::false_type{}, 1, 160, false);
+        }
     } else {
         set_prefill_smem_carveout(ctx.device);
         auto pick_sk_p = [&](int gm_p, int gn_p, int slots, int & out_sp) -> int {
@@ -2993,7 +3198,7 @@ void ggml_cuda_mul_mat_volta_q4k(
         const tile_q4k_r32 * dAR = reinterpret_cast<const tile_q4k_r32 *>(src0->data);
         if (src1->type == GGML_TYPE_F16) {
             dispatch_volta_q4k_repacked<half>(ctx, src1, dAR, reinterpret_cast<const half *>(src1->data), dC, M, N, K, nb_row, stream);
-        } else if (N >= (volta_rl_exact_k_enabled() ? 1 : 2) && N <= 64 && (K & 7) == 0) {
+        } else if (N >= 1 && N <= 64 && (K & 7) == 0) {
             ggml_cuda_pool_alloc<half> b_half;
             const half * dBh = volta_q4k_get_small_b16(ctx, src1, N, K, stream, b_half);
             dispatch_volta_q4k_repacked<half>(ctx, src1, dAR, dBh, dC, M, N, K, nb_row, stream);
@@ -3402,7 +3607,12 @@ static void dispatch_volta_q4k_swiglu(
 {
     const int gm = M / 64;
     if (N == 1) {
-        volta_q4k_repacked_dp4a_swiglu_kernel<BType><<<gm, 128, 0, stream>>>(dG, dU, dB, dC, M, K, nb_row);
+        if constexpr (std::is_same_v<BType, half>) {
+            set_bk128_smem_carveout(ggml_cuda_get_device());
+            volta_q4k_repacked_hmma_swiglu_bk128_kernel<1, 8><<<dim3(gm, 1), 128, 0, stream>>>(dG, dU, dB, dC, M, N, K, nb_row);
+        } else {
+            volta_q4k_repacked_dp4a_swiglu_kernel<BType><<<gm, 128, 0, stream>>>(dG, dU, dB, dC, M, K, nb_row);
+        }
     } else if (N <= 8) {
         if constexpr (std::is_same_v<BType, half>) {
             set_bk128_smem_carveout(ggml_cuda_get_device());
@@ -3554,7 +3764,7 @@ bool ggml_cuda_mul_mat_volta_q4k_swiglu(
     float * dC = reinterpret_cast<float *>(dst->data);
     if (src1->type == GGML_TYPE_F16) {
         dispatch_volta_q4k_swiglu<half>(dG, dU, reinterpret_cast<const half *>(src1->data), dC, M, N, K, nb_row, stream);
-    } else if (N >= 2 && N <= 64 && (K & 7) == 0) {
+    } else if (N >= 1 && N <= 64 && (K & 7) == 0) {
         ggml_cuda_pool_alloc<half> b_half;
         const half * dBh = volta_q4k_get_small_b16(ctx, src1, N, K, stream, b_half);
         dispatch_volta_q4k_swiglu<half>(dG, dU, dBh, dC, M, N, K, nb_row, stream);
@@ -3620,6 +3830,12 @@ bool ggml_cuda_volta_q4k_ensure_repacked(
     if (!backend || !src0) return false;
     auto * ctx = reinterpret_cast<ggml_backend_cuda_context *>(backend->context);
     cudaSetDevice(ctx->device);
+    const int cc = ggml_cuda_info().devices[ctx->device].cc;
+    if (cc != GGML_CUDA_CC_VOLTA) {
+        // On Ampere/Hopper/Blackwell (cc >= 800, e.g. sm_120 G4): NEVER repack in-place!
+        // Keep raw GGML block_q4_K intact for native sm_120 MMQ forward + sm80_q4k_* Baton backward.
+        return (src0->type == GGML_TYPE_Q4_K && (src0->ne[0] % QK_K) == 0);
+    }
     return ensure_repacked(*ctx, src0, ctx->stream());
 }
 

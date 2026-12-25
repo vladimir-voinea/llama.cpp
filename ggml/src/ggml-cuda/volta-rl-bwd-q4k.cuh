@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cublas_v2.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
@@ -39,6 +40,35 @@ void volta_q4k_bwd_dx_f32(
     const float * dY,
     float * dX,
     float * workspace,
+    int T, int M, int K,
+    bool add_to_out,
+    cudaStream_t stream);
+
+// ---------------------------------------------------------------------------
+// Ampere / Hopper / Blackwell (cc >= 800, e.g. sm_120 G4) Raw block_q4_K
+// High-Throughput Tensor-Core Forward & Backward (Zero Weight Repack!)
+//
+// Operates directly on standard GGML block_q4_K weights (leaving native sm_120
+// MMQ forward untouched) via chunked on-the-fly Q4_K -> FP16 dequant into a
+// single reused scratch buffer + cuBLAS FP16->FP32 Tensor-Core GEMM.
+// ---------------------------------------------------------------------------
+void sm80_q4k_fwd_f16(
+    cublasHandle_t handle,
+    const void * W_q4k_raw,
+    const half * X_f16,
+    float * Y_f32,
+    half * W_f16_buf,
+    size_t W_f16_buf_elems,
+    int M, int T, int K,
+    cudaStream_t stream);
+
+void sm80_q4k_bwd_dx_f16(
+    cublasHandle_t handle,
+    const void * W_q4k_raw,
+    const half * dY_f16,
+    float * dX_f32,
+    half * W_f16_buf,
+    size_t W_f16_buf_elems,
     int T, int M, int K,
     bool add_to_out,
     cudaStream_t stream);

@@ -1228,6 +1228,35 @@ extern "C" {
             int32_t n_queries,
             float * lp_out);
 
+    // GPU-resident batch RL sampler (eliminates 50+ MB full-vocab logit PCIe D2H + CPU sort)
+    typedef struct llama_rl_gpu_sample_req {
+        int32_t dev_row;
+        int32_t top_k;
+        int32_t min_keep;
+        int32_t stage_order; // 4-bit opcodes: 1=top_k, 2=top_p, 3=min_p, 4=temp
+        float   temp;
+        float   top_p;
+        float   min_p;
+        float   pad0;
+        double  u_rand;
+    } llama_rl_gpu_sample_req;
+
+    typedef struct llama_rl_gpu_sample_out {
+        int32_t tok_id;
+        int32_t overflow;
+        float   lp_pol;
+        float   prob_smp;
+    } llama_rl_gpu_sample_out;
+
+    LLAMA_API void llama_set_rl_skip_host_logits(struct llama_context * ctx, bool enable);
+    LLAMA_API bool llama_get_rl_skip_host_logits(const struct llama_context * ctx);
+    LLAMA_API bool llama_eval_rl_gpu_sample(
+            struct llama_context * ctx,
+            const int32_t * batch_idxs,
+            const llama_rl_gpu_sample_req * reqs,
+            int32_t n_queries,
+            llama_rl_gpu_sample_out * outs);
+
     // M3: Native C++/CUDA 52-Layer Baton-Chunked RL Backward Engine
     struct llama_rl_baton_mm_span {
         int32_t       pos;
@@ -1320,6 +1349,11 @@ extern "C" {
             int32_t * out_n_tensors,
             char * err_buf,
             size_t err_cap);
+
+    // Transiently release / re-reserve idle target KV memory + scheduler compute buffers around Baton backward
+    // on <=32 GB GPUs running full 8 x 262,144 unified KV pools (keeping model & LoRA weights resident in VRAM).
+    LLAMA_API void llama_suspend_for_rl_baton(struct llama_context * ctx);
+    LLAMA_API void llama_resume_after_rl_baton(struct llama_context * ctx);
 
     // Get all output token embeddings.
     // when pooling_type == LLAMA_POOLING_TYPE_NONE or when using a generative model,
@@ -1676,6 +1710,8 @@ extern "C" {
 
     /// seed == LLAMA_DEFAULT_SEED to use a random seed.
     LLAMA_API struct llama_sampler * llama_sampler_init_dist(uint32_t seed);
+    LLAMA_API bool                   llama_sampler_dist_peek_uniforms(const struct llama_sampler * chain_or_dist, int32_t n, double * out_u);
+    LLAMA_API bool                   llama_sampler_dist_advance      (      struct llama_sampler * chain_or_dist, int32_t n);
 
     /// @details Top-K sampling described in academic paper "The Curious Case of Neural Text Degeneration" https://arxiv.org/abs/1904.09751
     /// Setting k <= 0 makes this a noop

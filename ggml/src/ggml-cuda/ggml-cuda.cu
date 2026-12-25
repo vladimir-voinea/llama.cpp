@@ -2904,6 +2904,9 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 }
 
                 if (nodes_to_skip != 0) {
+                    for (int j = i; j <= i + nodes_to_skip; ++j) {
+                        ggml_cuda_volta_q4k_invalidate_b16_ptr(cuda_ctx->device, cgraph->nodes[j]->data);
+                    }
 #ifdef GGML_CUDA_DEBUG
                     const int last_fused = i + nodes_to_skip;
                     GGML_LOG_INFO("nodes_fused: %d, first: %s (%s), last: %s (%s)\n",
@@ -4397,6 +4400,18 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_cuda_rl_gather_lp_pol") == 0) {
         return (void *)ggml_cuda_rl_gather_lp_pol;
+    }
+    if (strcmp(name, "ggml_cuda_rl_sample_rows") == 0) {
+        return (void *)ggml_cuda_rl_sample_rows;
+    }
+    if (strcmp(name, "ggml_cuda_rl_has_logits_snap") == 0) {
+        return (void *)ggml_cuda_rl_has_logits_snap;
+    }
+    if (strcmp(name, "ggml_cuda_rl_copy_snap_row") == 0) {
+        return (void *)ggml_cuda_rl_copy_snap_row;
+    }
+    if (strcmp(name, "ggml_cuda_rl_release_lse_scratch") == 0) {
+        return (void *)ggml_cuda_rl_release_lse_scratch;
     }
     if (strcmp(name, "ggml_cuda_rl_baton_step") == 0) {
         return (void *)ggml_cuda_rl_baton_step;

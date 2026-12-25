@@ -1158,6 +1158,8 @@ public:
     struct rl_mm_cache_entry {
         int32_t  n_tok  = 0;
         int32_t  n_embd = 0;
+        int32_t  n_rows = 0;
+        int32_t  n_cols = 0;
         uint64_t hash   = 0;
         std::shared_ptr<const std::vector<float>> embd;
     };
@@ -1165,16 +1167,21 @@ public:
     std::unordered_map<std::string, rl_mm_cache_entry> rl_mm_cache;
     std::deque<std::string> rl_mm_cache_lru;
 
-    void rl_mm_cache_put(const std::string & id, int32_t n_tok, int32_t n_embd, uint64_t hash, std::vector<float> && vec) {
+    void rl_mm_cache_put(const std::string & id, int32_t n_tok, int32_t n_embd, int32_t n_rows, int32_t n_cols, uint64_t hash, std::vector<float> && vec) {
+        static const size_t max_entries = []() -> size_t {
+            const char * e = std::getenv("LLAMA_RL_MM_CACHE_MAX");
+            if (e && std::atoi(e) > 0) return (size_t) std::atoi(e);
+            return 4096;
+        }();
         std::lock_guard<std::mutex> lk(rl_mm_cache_mtx);
         if (rl_mm_cache.find(id) == rl_mm_cache.end()) {
             rl_mm_cache_lru.push_back(id);
-            while (rl_mm_cache_lru.size() > 512) {
+            while (rl_mm_cache_lru.size() > max_entries) {
                 rl_mm_cache.erase(rl_mm_cache_lru.front());
                 rl_mm_cache_lru.pop_front();
             }
         }
-        rl_mm_cache[id] = rl_mm_cache_entry { n_tok, n_embd, hash, std::make_shared<std::vector<float>>(std::move(vec)) };
+        rl_mm_cache[id] = rl_mm_cache_entry { n_tok, n_embd, n_rows, n_cols, hash, std::make_shared<std::vector<float>>(std::move(vec)) };
     }
 
     bool rl_mm_cache_get(const std::string & id, rl_mm_cache_entry & out) {
@@ -3678,6 +3685,7 @@ private:
 
                         slot->prompt.clear();
                         slot->prompt.tokens = std::move(restored);
+                        slot->prompt.lora   = slot->lora;
                     } catch (const std::exception & err) {
                         slot->prompt_clear();
                         send_error(task, std::string("Unable to restore slot: ") + err.what(), ERROR_TYPE_INVALID_REQUEST);
@@ -4012,10 +4020,40 @@ private:
                         const int32_t leg_req = p.value("leg_len", 512);
                         const int32_t leg_len = std::max<int32_t>(1, std::min<int32_t>(leg_req, (int32_t) llama_n_ubatch(ctx_tgt)));
 
-                        // Select clean sequence 0 (clear slot 0 cache so KV cells are pristine)
-                        const llama_seq_id seq_id = 0;
-                        if (!slots.empty()) {
-                            slots[0].prompt_clear();
+                        // Guard against concurrent rollout slot interference & active slot-0 KV/GDN wipe:
+                        // refuse with HTTP 409 if any rollout slot is actively generating (unless explicitly
+                        // overridden), and ALWAYS pick an idle slot rather than blindly clearing slots[0].
+                        bool any_slot_active = false;
+                        int  idle_slot_idx   = -1;
+                        for (size_t si = 0; si < slots.size(); ++si) {
+                            if (slots[si].is_processing()) {
+                                any_slot_active = true;
+                            } else if (idle_slot_idx < 0) {
+                                idle_slot_idx = (int) si;
+                            }
+                        }
+                        if (any_slot_active && !p.value("allow_concurrent_with_active_slots", false)) {
+                            res->data = json {
+                                {"ok",          false},
+                                {"http_status", 409},
+                                {"error",       "refusing /rl/teacher_lp while rollout slots are actively generating"},
+                            };
+                            queue_results.send(std::move(res));
+                            break;
+                        }
+                        if (!slots.empty() && idle_slot_idx < 0) {
+                            res->data = json {
+                                {"ok",          false},
+                                {"http_status", 409},
+                                {"error",       "no idle slot available for /rl/teacher_lp"},
+                            };
+                            queue_results.send(std::move(res));
+                            break;
+                        }
+
+                        const llama_seq_id seq_id = (idle_slot_idx >= 0) ? (llama_seq_id) slots[idle_slot_idx].id : 0;
+                        if (idle_slot_idx >= 0) {
+                            slots[idle_slot_idx].prompt_clear();
                         }
                         llama_memory_seq_rm(llama_get_memory(ctx_tgt), seq_id, -1, -1);
 
@@ -4351,8 +4389,81 @@ private:
                         common_set_adapter_lora(ctx_tgt, params_base.lora_adapters);
 
                         llama_rl_baton_step_result bres{};
-                        if (!llama_rl_baton_step(ctx_tgt, c_eps.data(), (int32_t) c_eps.size(), &cfg, &bres) || !bres.ok) {
-                            throw std::runtime_error(bres.err[0] ? std::string(bres.err) : std::string("llama_rl_baton_step failed"));
+                        {
+                            // On <=32 GB GPUs running full 8 x 262K unified KV (-c 2097152 -> ~1.15 GiB free VRAM),
+                            // transiently suspend idle ctx_dft + ctx_tgt KV/sched (~12.1 GiB -> ~13.2 GiB free HBM2,
+                            // keeping all model & LoRA weights resident in VRAM!) during Baton backward and resume cleanly on exit.
+                            bool suspended_spec_dft = false;
+                            bool suspended_tgt_mem  = false;
+                            struct baton_vram_resume_guard {
+                                server_context_impl * self;
+                                bool & flag_tgt;
+                                bool & flag_dft;
+                                ~baton_vram_resume_guard() {
+                                    if (flag_tgt) {
+                                        llama_resume_after_rl_baton(self->ctx_tgt);
+                                        self->batch.view = common_batch(self->ctx_tgt);
+                                    }
+                                    if (flag_dft) {
+                                        self->ctx_dft = self->spec_init->resume_context();
+                                        self->params_base.speculative.draft.ctx_dft = self->ctx_dft;
+                                        if (self->ctx_dft) {
+                                            self->spec.reset(common_speculative_init(self->params_base.speculative, self->params_base.n_parallel));
+                                        }
+                                    }
+                                    if (flag_tgt || flag_dft) {
+                                        for (auto & s : self->slots) {
+                                            s.ctx_dft = self->ctx_dft;
+                                            s.mem.init(self->ctx_tgt, self->ctx_dft);
+                                            s.spec = self->spec.get();
+                                        }
+                                    }
+                                }
+                            } vram_guard{ this, suspended_tgt_mem, suspended_spec_dft };
+
+                            bool any_active_slot = false;
+                            for (const auto & s : slots) {
+                                if (s.is_processing()) { any_active_slot = true; break; }
+                            }
+                            size_t free_b = 0, total_b = 0;
+                            ggml_backend_dev_t gpu_dev = nullptr;
+                            if (!any_active_slot) {
+                                for (size_t di = 0; di < ggml_backend_dev_count(); ++di) {
+                                    ggml_backend_dev_t dev_i = ggml_backend_dev_get(di);
+                                    if (dev_i && ggml_backend_dev_type(dev_i) == GGML_BACKEND_DEVICE_TYPE_GPU) {
+                                        gpu_dev = dev_i;
+                                        ggml_backend_dev_memory(dev_i, &free_b, &total_b);
+                                        break;
+                                    }
+                                }
+                            }
+                            if (!any_active_slot && total_b > 0 && free_b < (5120ULL << 20)) {
+                                clear_all_caches_for_rl();
+                                if (spec_init && spec && ctx_dft) {
+                                    spec.reset();
+                                    spec_init->suspend_context();
+                                    ctx_dft = nullptr;
+                                    params_base.speculative.draft.ctx_dft = nullptr;
+                                    suspended_spec_dft = true;
+                                }
+                                llama_suspend_for_rl_baton(ctx_tgt);
+                                suspended_tgt_mem = true;
+                                for (auto & s : slots) {
+                                    s.ctx_dft = nullptr;
+                                    s.spec    = nullptr;
+                                }
+                                size_t free_after = 0, total_after = 0;
+                                if (gpu_dev) {
+                                    ggml_backend_dev_memory(gpu_dev, &free_after, &total_after);
+                                }
+                                SRV_INF("[rl-baton] suspended idle KV/sched for Baton backward (free_vram=%.2f GiB -> %.2f GiB)\n",
+                                        (double) free_b / (1024.0 * 1024.0 * 1024.0),
+                                        (double) free_after / (1024.0 * 1024.0 * 1024.0));
+                            }
+
+                            if (!llama_rl_baton_step(ctx_tgt, c_eps.data(), (int32_t) c_eps.size(), &cfg, &bres) || !bres.ok) {
+                                throw std::runtime_error(bres.err[0] ? std::string(bres.err) : std::string("llama_rl_baton_step failed"));
+                            }
                         }
 
                         if (cfg.do_step && !bres.found_inf) {
@@ -4524,6 +4635,37 @@ private:
                         if (img_raw.empty()) {
                             throw std::runtime_error("empty image_b64");
                         }
+                        const size_t strip_r_req = (size_t) std::max(0, p.value("strip_rows", 0));
+                        const size_t strip_c_req = (size_t) std::max(0, p.value("strip_cols", 0));
+                        const bool cache_only_req = p.value("cache_only", false);
+                        {
+                            uint64_t h_probe = 14695981039346656037ULL;
+                            for (uint8_t b : img_raw) { h_probe ^= b; h_probe *= 1099511628211ULL; }
+                            if (strip_r_req > 0 && strip_c_req > 0) {
+                                h_probe ^= (0x5354524950ULL ^ (strip_r_req << 16) ^ strip_c_req);
+                                h_probe *= 1099511628211ULL;
+                            }
+                            char id_probe[24];
+                            std::snprintf(id_probe, sizeof(id_probe), "%016llx", (unsigned long long) h_probe);
+                            const std::string mm_id_probe(id_probe);
+                            rl_mm_cache_entry hit_ent;
+                            if (rl_mm_cache_get(mm_id_probe, hit_ent) && hit_ent.embd && !hit_ent.embd->empty()) {
+                                res->data = json {
+                                    {"ok",         true},
+                                    {"mm_id",      mm_id_probe},
+                                    {"n_rows",     hit_ent.n_rows},
+                                    {"n_cols",     hit_ent.n_cols},
+                                    {"n_tok",      hit_ent.n_tok},
+                                    {"n_embd",     hit_ent.n_embd},
+                                    {"cache_hit",  true},
+                                };
+                                if (!cache_only_req) {
+                                    res->data["embd_f32_b64"] = rl_base64_encode(hit_ent.embd->data(), hit_ent.embd->size() * sizeof(float));
+                                }
+                                queue_results.send(std::move(res));
+                                break;
+                            }
+                        }
                         auto bwrap = mtmd_helper_bitmap_init_from_buf(mctx, img_raw.data(), img_raw.size(), false, init_opt);
                         if (!bwrap.bitmap) {
                             throw std::runtime_error("mtmd_helper_bitmap_init_from_buf failed to decode image");
@@ -4597,7 +4739,7 @@ private:
                         if (!cache_only) {
                             b64_out = rl_base64_encode(cached_vec.data(), n_floats_out * sizeof(float));
                         }
-                        rl_mm_cache_put(mm_id, (int32_t) n_tok_out, n_embd, h, std::move(cached_vec));
+                        rl_mm_cache_put(mm_id, (int32_t) n_tok_out, n_embd, (int32_t) n_rows_out, (int32_t) n_cols_out, h, std::move(cached_vec));
                         res->data = json {
                             {"ok",     true},
                             {"mm_id",  mm_id},
@@ -4920,6 +5062,13 @@ private:
         int32_t off_next = 0;
         int32_t n_batch = llama_n_batch(ctx_tgt);
         for (int32_t off = 0; off < batch.size(); off = off_next) {
+            struct rl_skip_logits_guard {
+                llama_context * ctx;
+                ~rl_skip_logits_guard() {
+                    if (ctx) llama_set_rl_skip_host_logits(ctx, false);
+                }
+            } skip_logits_guard{ ctx_tgt };
+
             const int32_t n_tokens = std::min(n_batch, batch.size() - off);
             try {
                 scoped_timer t(t_decode, n_decode);
@@ -5283,19 +5432,30 @@ private:
             slot.handle_last_sampled_token(batch);
         });
 
-        // process in chunks of params.n_batch
+        // process in chunks of params.n_batch; when decode/speculative slots are already in `batch`
+        // (batch.size() > 0), cap co-batched prompt tokens so the step remains a single ubatch
+        // (`is_single_ubatch == true`), preserving GPU-resident RL sampling (`0 MB` PCIe D2H) and
+        // full DFlash-2 batch speculation without multi-ubatch head-of-line stalls (#717 Bug B),
+        // while keeping co-batched prompt rows bounded (<= 512 by default) even when `-ub 2048` is used.
+        static const int32_t rl_cobatch_prompt_cap = []() -> int32_t {
+            const char * e = std::getenv("LLAMA_COBATCH_PROMPT_MAX");
+            return (e && std::atoi(e) > 0) ? std::atoi(e) : 512;
+        }();
         int32_t n_batch  = llama_n_batch(ctx_tgt);
         int32_t n_ubatch = llama_n_ubatch(ctx_tgt);
+        const int32_t n_batch_prompt_limit = (batch.size() > 0)
+            ? std::min(std::min(n_batch, n_ubatch), (int32_t) batch.size() + rl_cobatch_prompt_cap)
+            : n_batch;
 
         auto & alora_scale       = batch.alora_scale;
         auto & alora_disabled_id = batch.alora_disabled_id;
 
-        // next, batch any pending prompts without exceeding n_batch
+        // next, batch any pending prompts without exceeding n_batch_prompt_limit
         if (params_base.cont_batching || batch.size() == 0) {
             bool add_ok = true; // false means the batch is full, skip remaining slots
 
             iterate(slots, [&](server_slot & slot) {
-                if (!add_ok || batch.size() >= n_batch) {
+                if (!add_ok || batch.size() >= n_batch_prompt_limit) {
                     return; // batch is full, skip remaining slots
                 }
 
@@ -5867,7 +6027,10 @@ private:
                             slot.rl_mm_sigs.push_back({sp->pos, sp->n_tok, sp->hash});
                             slot.stats.n_prompt_processed += sp->n_tok;
                             slot.stats.update_prompt_last();
-                            has_mtmd = true;
+                            // Note: unlike legacy M-RoPE `process_mtmd_chunk` (which sets `has_mtmd = true`
+                            // because `ctx_dft` skips `pos_pinned` 2D media chunks), `rl_mm_spans` uses 1D
+                            // sequential positions and synchronously updates BOTH `ctx_tgt` and `ctx_dft`
+                            // above, so SWA turn-boundary checkpoints MUST stay enabled on PNG turns (#717 Bug A).
                         }
                     }
 
@@ -5877,7 +6040,7 @@ private:
                     const int32_t n_decision_first = slot.task->type == SERVER_TASK_TYPE_DECISION ? slot.task->decision.pos_first() : -1;
 
                     // add prompt tokens for processing in the current batch
-                    while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < n_batch) {
+                    while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < n_batch_prompt_limit) {
                         // get next token to process
                         llama_token cur_tok = input_tokens[slot.prompt.n_tokens()];
                         if (cur_tok == LLAMA_TOKEN_NULL) {
@@ -5933,11 +6096,12 @@ private:
 
                         // process the last few tokens of the prompt separately in order to allow for a checkpoint to be created.
                         // create checkpoints that many tokens before the end of the prompt:
-                        //  - 4 + n_ubatch
-                        //  - 4
+                        //  - 24 + n_ubatch
+                        //  - 24  (safely precedes <|eom|><|start|>assistant to=self<|message|> / <|thought|> role headers
+                        //         so stripping assistant reasoning on the next turn ALWAYS hits ckpt.n_tokens <= lcp; #717 Bug A!)
                         // ref: https://github.com/ggml-org/llama.cpp/pull/20288
                         if (do_checkpoint) {
-                            static const int checkpoint_offsets[] = {4 + n_ubatch, 4};
+                            const int checkpoint_offsets[] = {24 + n_ubatch, 24};
 
                             bool should_break = false;
                             for (int offset : checkpoint_offsets) {
@@ -6186,13 +6350,28 @@ private:
         }
 
         bool want_rl_lse = false;
+        bool can_gpu_fast_all = has_output;
+        const bool has_synth = spec && !common_speculative_get_synth_probs(spec.get()).empty();
         for (const auto & slot : slots) {
-            if (slot.is_processing() && slot.task && slot.task->params.rl_logprobs) {
+            if (!slot.is_processing()) continue;
+            if (slot.task && slot.task->params.rl_logprobs) {
                 want_rl_lse = true;
-                break;
+            }
+            if (can_gpu_fast_all) {
+                if (!slot.task || slot.task->is_parent() ||
+                        slot.task->type == SERVER_TASK_TYPE_EMBEDDING ||
+                        slot.task->type == SERVER_TASK_TYPE_RERANK ||
+                        slot.task->type == SERVER_TASK_TYPE_DECISION ||
+                        slot.task->params.sampling.n_probs > 0 ||
+                        has_synth || slot.spec_is_replay ||
+                        (slot.use_spec_rejection() && !slot.spec_draft_q.empty()) ||
+                        !slot.smpl || !common_sampler_get_gpu_fast_params(slot.smpl.get(), nullptr, nullptr)) {
+                    can_gpu_fast_all = false;
+                }
             }
         }
         llama_set_rl_capture_lse(ctx_tgt, want_rl_lse);
+        llama_set_rl_skip_host_logits(ctx_tgt, can_gpu_fast_all);
 
         // yield to the queue, so we can still handle metrics tasks while decoding
         // note: the sync is done here too, so that the wait is also covered by the yield
@@ -6335,12 +6514,15 @@ private:
                 slot.task->params.sampling.preserved_tokens.find(token) != slot.task->params.sampling.preserved_tokens.end();
         };
 
-        // Pre-sample non-speculative generating slots in parallel across CPU cores!
-        // Each slot owns an independent common_sampler and reads read-only logits after 1 sync.
+        // Pre-sample non-speculative & speculative generating slots on GPU (1 tiny kernel + <2 KiB D2H,
+        // skipping 51.72 MB PCIe full-vocab logit transfer and 70+ ms 4-core CPU 202k-vocab sorts!).
         struct nonspec_sample_job {
             server_slot * slot;
             int tok_idx;
             llama_token id = LLAMA_TOKEN_NULL;
+            bool from_gpu  = false;
+            float lp_pol   = 0.0f;
+            float prob_smp = 1.0f;
         };
         std::vector<nonspec_sample_job> nonspec_jobs;
         for (auto & slot : slots) {
@@ -6353,10 +6535,202 @@ private:
                  slot.task->type != SERVER_TASK_TYPE_DECISION);
             if (!will_sample) continue;
             if (slot.can_speculate() && !slot.spec_draft.empty()) continue;
-            nonspec_jobs.push_back({ &slot, slot.i_batch - off, LLAMA_TOKEN_NULL });
+            nonspec_jobs.push_back({ &slot, slot.i_batch - off, LLAMA_TOKEN_NULL, false, 0.0f, 1.0f });
         }
-        std::unordered_map<int, llama_token> nonspec_presampled;
-        if (nonspec_jobs.size() > 1) {
+
+        struct spec_verify_job {
+            server_slot * slot;
+            std::vector<int32_t> spec_i_batch;
+            common_sampler_ptr smpl_save;
+            std::vector<llama_token> accepted;
+            std::vector<float> spec_out_probs;
+            std::vector<float> spec_lp_pol;
+            bool from_gpu = false;
+        };
+        std::vector<spec_verify_job> spec_jobs;
+        std::unordered_map<int, size_t> spec_job_idx;
+        if (spec) {
+            for (auto & slot : slots) {
+                if (slot.state != SLOT_STATE_GENERATING || !slot.can_speculate() ||
+                        slot.spec_draft.empty() || slot.spec_i_batch.empty()) {
+                    continue;
+                }
+                spec_job_idx[slot.id] = spec_jobs.size();
+                spec_jobs.push_back({ &slot, std::move(slot.spec_i_batch), nullptr, {}, {}, {}, false });
+            }
+        }
+
+        bool ran_gpu_batch_sample = false;
+        if (!nonspec_jobs.empty() || !spec_jobs.empty()) {
+            const bool has_synth_now = spec && !common_speculative_get_synth_probs(spec.get()).empty();
+            bool all_gpu_ok = !has_synth_now;
+            std::vector<int32_t>                 gpu_bidxs;
+            std::vector<llama_rl_gpu_sample_req> gpu_reqs;
+            std::vector<uint8_t>                 ns_has_dist(nonspec_jobs.size(), 0);
+            std::vector<uint8_t>                 sp_has_dist(spec_jobs.size(), 0);
+            std::vector<size_t>                  sp_q_off   (spec_jobs.size(), 0);
+
+            if (all_gpu_ok) {
+                gpu_bidxs.reserve(nonspec_jobs.size() + spec_jobs.size() * 16);
+                gpu_reqs .reserve(nonspec_jobs.size() + spec_jobs.size() * 16);
+
+                for (size_t k = 0; k < nonspec_jobs.size(); ++k) {
+                    llama_rl_gpu_sample_req req = {};
+                    bool has_dist = false;
+                    if (!common_sampler_get_gpu_fast_params(nonspec_jobs[k].slot->smpl.get(), &req, &has_dist)) {
+                        all_gpu_ok = false;
+                        break;
+                    }
+                    if (has_dist) {
+                        if (!common_sampler_gpu_peek_uniforms(nonspec_jobs[k].slot->smpl.get(), 1, &req.u_rand)) {
+                            all_gpu_ok = false;
+                            break;
+                        }
+                    }
+                    ns_has_dist[k] = has_dist ? 1 : 0;
+                    gpu_bidxs.push_back(nonspec_jobs[k].tok_idx);
+                    gpu_reqs .push_back(req);
+                }
+            }
+            if (all_gpu_ok) {
+                for (size_t k = 0; k < spec_jobs.size(); ++k) {
+                    auto & slot = *spec_jobs[k].slot;
+                    if (slot.spec_is_replay || (slot.use_spec_rejection() && !slot.spec_draft_q.empty())) {
+                        all_gpu_ok = false;
+                        break;
+                    }
+                    llama_rl_gpu_sample_req base_req = {};
+                    bool has_dist = false;
+                    if (!common_sampler_get_gpu_fast_params(slot.smpl.get(), &base_req, &has_dist)) {
+                        all_gpu_ok = false;
+                        break;
+                    }
+                    const size_t n_q = spec_jobs[k].spec_i_batch.size();
+                    std::vector<double> u_vec(n_q, 0.0);
+                    if (has_dist) {
+                        if (!common_sampler_gpu_peek_uniforms(slot.smpl.get(), (int32_t) n_q, u_vec.data())) {
+                            all_gpu_ok = false;
+                            break;
+                        }
+                    }
+                    sp_has_dist[k] = has_dist ? 1 : 0;
+                    sp_q_off[k]    = gpu_reqs.size();
+                    for (size_t i = 0; i < n_q; ++i) {
+                        llama_rl_gpu_sample_req r_i = base_req;
+                        r_i.u_rand = u_vec[i];
+                        gpu_bidxs.push_back(spec_jobs[k].spec_i_batch[i]);
+                        gpu_reqs .push_back(r_i);
+                    }
+                }
+            }
+
+            if (all_gpu_ok && !gpu_reqs.empty()) {
+                scoped_timer timer(t_sampl, n_sampl);
+                std::vector<llama_rl_gpu_sample_out> gpu_outs(gpu_reqs.size());
+                if (llama_eval_rl_gpu_sample(ctx_tgt, gpu_bidxs.data(), gpu_reqs.data(), (int32_t) gpu_reqs.size(), gpu_outs.data())) {
+                    ran_gpu_batch_sample = true;
+                    const llama_vocab * vocab_tgt = llama_model_get_vocab(model_tgt);
+
+                    for (size_t k = 0; k < nonspec_jobs.size(); ++k) {
+                        auto & jb = nonspec_jobs[k];
+                        const auto & out = gpu_outs[k];
+                        if (out.overflow == 0) {
+                            if (ns_has_dist[k]) {
+                                common_sampler_gpu_commit_draws(jb.slot->smpl.get(), 1);
+                            }
+                            jb.id       = out.tok_id;
+                            jb.lp_pol   = out.lp_pol;
+                            jb.prob_smp = out.prob_smp;
+                            jb.from_gpu = true;
+                        } else {
+                            jb.id = common_sampler_sample(jb.slot->smpl.get(), jb.slot->ctx_tgt, jb.tok_idx);
+                        }
+                    }
+
+                    for (size_t k = 0; k < spec_jobs.size(); ++k) {
+                        auto & jb   = spec_jobs[k];
+                        auto & slot = *jb.slot;
+                        jb.smpl_save.reset(common_sampler_clone(slot.smpl.get()));
+                        const auto & draft = slot.spec_draft;
+                        const size_t n_q   = jb.spec_i_batch.size();
+                        GGML_ASSERT(n_q == draft.size() + 1);
+                        jb.accepted.reserve(n_q);
+                        jb.spec_out_probs.reserve(n_q);
+                        jb.spec_lp_pol.reserve(n_q);
+                        jb.from_gpu = true;
+
+                        size_t i = 0;
+                        for (; i < draft.size(); ++i) {
+                            const auto & out = gpu_outs[sp_q_off[k] + i];
+                            llama_token id;
+                            if (out.overflow == 0) {
+                                if (sp_has_dist[k]) {
+                                    common_sampler_gpu_commit_draws(slot.smpl.get(), 1);
+                                }
+                                id = out.tok_id;
+                                jb.spec_out_probs.push_back(out.prob_smp);
+                                jb.spec_lp_pol   .push_back(out.lp_pol);
+                            } else {
+                                id = common_sampler_sample(slot.smpl.get(), slot.ctx_tgt, jb.spec_i_batch[i], false);
+                                float p_id = 0.0f;
+                                const auto * cur_p = common_sampler_get_candidates(slot.smpl.get(), false);
+                                if (cur_p) {
+                                    if (cur_p->selected >= 0 && (size_t) cur_p->selected < cur_p->size && cur_p->data[cur_p->selected].id == id) {
+                                        p_id = cur_p->data[cur_p->selected].p;
+                                    } else {
+                                        for (size_t c = 0; c < cur_p->size; ++c) {
+                                            if (cur_p->data[c].id == id) { p_id = cur_p->data[c].p; break; }
+                                        }
+                                    }
+                                }
+                                jb.spec_out_probs.push_back(p_id);
+                                jb.spec_lp_pol   .push_back(slot.task->params.rl_logprobs ? llama_get_rl_lp_pol_ith(slot.ctx_tgt, jb.spec_i_batch[i], id) : 0.0f);
+                            }
+                            common_sampler_accept(slot.smpl.get(), id, true);
+                            jb.accepted.push_back(id);
+                            if (draft[i] != id || (llama_vocab_is_eog(vocab_tgt, id) && i + 1 < draft.size())) {
+                                break;
+                            }
+                        }
+                        if (i == draft.size()) {
+                            const auto & out = gpu_outs[sp_q_off[k] + i];
+                            llama_token id;
+                            if (out.overflow == 0) {
+                                if (sp_has_dist[k]) {
+                                    common_sampler_gpu_commit_draws(slot.smpl.get(), 1);
+                                }
+                                id = out.tok_id;
+                                jb.spec_out_probs.push_back(out.prob_smp);
+                                jb.spec_lp_pol   .push_back(out.lp_pol);
+                            } else {
+                                id = common_sampler_sample(slot.smpl.get(), slot.ctx_tgt, jb.spec_i_batch[i], false);
+                                float p_id = 0.0f;
+                                const auto * cur_p = common_sampler_get_candidates(slot.smpl.get(), false);
+                                if (cur_p) {
+                                    if (cur_p->selected >= 0 && (size_t) cur_p->selected < cur_p->size && cur_p->data[cur_p->selected].id == id) {
+                                        p_id = cur_p->data[cur_p->selected].p;
+                                    } else {
+                                        for (size_t c = 0; c < cur_p->size; ++c) {
+                                            if (cur_p->data[c].id == id) { p_id = cur_p->data[c].p; break; }
+                                        }
+                                    }
+                                }
+                                jb.spec_out_probs.push_back(p_id);
+                                jb.spec_lp_pol   .push_back(slot.task->params.rl_logprobs ? llama_get_rl_lp_pol_ith(slot.ctx_tgt, jb.spec_i_batch[i], id) : 0.0f);
+                            }
+                            common_sampler_accept(slot.smpl.get(), id, true);
+                            jb.accepted.push_back(id);
+                        }
+                    }
+                }
+            }
+        }
+
+        std::unordered_map<int, size_t> nonspec_job_idx;
+        for (size_t k = 0; k < nonspec_jobs.size(); ++k) {
+            nonspec_job_idx[nonspec_jobs[k].slot->id] = k;
+        }
+        if (!ran_gpu_batch_sample && nonspec_jobs.size() > 1) {
             scoped_timer timer(t_sampl, n_sampl);
             llama_synchronize(ctx_tgt);
             (void) llama_get_logits_ith(ctx_tgt, nonspec_jobs[0].tok_idx);
@@ -6364,9 +6738,6 @@ private:
                 auto & jb = nonspec_jobs[k];
                 jb.id = common_sampler_sample(jb.slot->smpl.get(), jb.slot->ctx_tgt, jb.tok_idx);
             });
-            for (const auto & jb : nonspec_jobs) {
-                nonspec_presampled[jb.slot->id] = jb.id;
-            }
         }
 
         iterate(slots, [&](server_slot & slot) {
@@ -6425,9 +6796,11 @@ private:
             const int tok_idx = slot.i_batch - off;
 
             llama_token id;
-            auto it_pre = nonspec_presampled.find(slot.id);
-            if (it_pre != nonspec_presampled.end()) {
-                id = it_pre->second;
+            const nonspec_sample_job * p_ns_job = nullptr;
+            auto it_pre = nonspec_job_idx.find(slot.id);
+            if (it_pre != nonspec_job_idx.end() && nonspec_jobs[it_pre->second].id != LLAMA_TOKEN_NULL) {
+                p_ns_job = &nonspec_jobs[it_pre->second];
+                id = p_ns_job->id;
             } else {
                 scoped_timer timer(t_sampl, n_sampl);
                 id = common_sampler_sample(slot.smpl.get(), slot.ctx_tgt, tok_idx);
@@ -6460,18 +6833,29 @@ private:
             }
 
             if (slot.task->params.rl_logprobs) {
-                result.rl_lp_pol = llama_get_rl_lp_pol_ith(slot.ctx_tgt, tok_idx, result.tok);
-                if (slot.task->params.sampling.temp <= 0.0f) {
-                    result.rl_lp_smp = 0.0f;
+                if (p_ns_job && p_ns_job->from_gpu) {
+                    result.rl_lp_pol = p_ns_job->lp_pol;
+                    result.rl_lp_smp = (slot.task->params.sampling.temp <= 0.0f)
+                        ? 0.0f
+                        : std::log(std::max(p_ns_job->prob_smp, 1e-30f));
                 } else {
-                    float p_smp = 0.0f;
-                    const auto * cur_p = common_sampler_get_candidates(slot.smpl.get(), true);
-                    if (cur_p) {
-                        for (size_t k = 0; k < cur_p->size; ++k) {
-                            if (cur_p->data[k].id == result.tok) { p_smp = cur_p->data[k].p; break; }
+                    result.rl_lp_pol = llama_get_rl_lp_pol_ith(slot.ctx_tgt, tok_idx, result.tok);
+                    if (slot.task->params.sampling.temp <= 0.0f) {
+                        result.rl_lp_smp = 0.0f;
+                    } else {
+                        float p_smp = 0.0f;
+                        const auto * cur_p = common_sampler_get_candidates(slot.smpl.get(), false);
+                        if (cur_p) {
+                            if (cur_p->selected >= 0 && (size_t) cur_p->selected < cur_p->size && cur_p->data[cur_p->selected].id == result.tok) {
+                                p_smp = cur_p->data[cur_p->selected].p;
+                            } else {
+                                for (size_t k = 0; k < cur_p->size; ++k) {
+                                    if (cur_p->data[k].id == result.tok) { p_smp = cur_p->data[k].p; break; }
+                                }
+                            }
                         }
+                        result.rl_lp_smp = std::log(std::max(p_smp, 1e-30f));
                     }
-                    result.rl_lp_smp = std::log(std::max(p_smp, 1e-30f));
                 }
             }
 
@@ -6487,48 +6871,28 @@ private:
             slot.print_timings_tg();
         });
 
-        // speculative decoding - pre-verify all active slots in parallel across CPU cores!
-        struct spec_verify_job {
-            server_slot * slot;
-            std::vector<int32_t> spec_i_batch;
-            common_sampler_ptr smpl_save;
-            std::vector<llama_token> accepted;
-            std::vector<float> spec_out_probs;
-        };
-        std::vector<spec_verify_job> spec_jobs;
-        std::unordered_map<int, size_t> spec_job_idx;
-        if (spec) {
-            for (auto & slot : slots) {
-                if (slot.state != SLOT_STATE_GENERATING || !slot.can_speculate() ||
-                        slot.spec_draft.empty() || slot.spec_i_batch.empty()) {
-                    continue;
+        if (!ran_gpu_batch_sample && spec && spec_jobs.size() > 1) {
+            llama_synchronize(ctx_tgt);
+            (void) llama_get_logits_ith(ctx_tgt, spec_jobs[0].spec_i_batch[0]);
+            const auto & synth_probs = common_speculative_get_synth_probs(spec.get());
+            common_parallel_for((int) spec_jobs.size(), [&](int k) {
+                auto & jb = spec_jobs[k];
+                auto & slot = *jb.slot;
+                jb.smpl_save.reset(common_sampler_clone(slot.smpl.get()));
+                const bool use_rejection = slot.use_spec_rejection() && !slot.spec_draft_q.empty();
+                std::vector<float> * p_out_probs = slot.task->params.rl_logprobs ? &jb.spec_out_probs : nullptr;
+                if (!synth_probs.empty()) {
+                    jb.accepted = server_sample_and_accept_synth(
+                            slot.smpl.get(), slot.ctx_tgt, jb.spec_i_batch, slot.spec_draft,
+                            synth_probs, slot.spec_synth_rng, slot.spec_is_replay);
+                } else if (slot.spec_is_replay) {
+                    jb.accepted = server_accept_replay(slot.smpl.get(), slot.ctx_tgt, jb.spec_i_batch, slot.spec_draft);
+                } else if (use_rejection) {
+                    jb.accepted = common_sampler_sample_and_accept_n_rejection(slot.smpl.get(), slot.ctx_tgt, jb.spec_i_batch, slot.spec_draft, slot.spec_draft_q, false, p_out_probs);
+                } else {
+                    jb.accepted = common_sampler_sample_and_accept_n(slot.smpl.get(), slot.ctx_tgt, jb.spec_i_batch, slot.spec_draft, false, p_out_probs);
                 }
-                spec_job_idx[slot.id] = spec_jobs.size();
-                spec_jobs.push_back({ &slot, std::move(slot.spec_i_batch), nullptr, {}, {} });
-            }
-            if (spec_jobs.size() > 1) {
-                llama_synchronize(ctx_tgt);
-                (void) llama_get_logits_ith(ctx_tgt, spec_jobs[0].spec_i_batch[0]);
-                const auto & synth_probs = common_speculative_get_synth_probs(spec.get());
-                common_parallel_for((int) spec_jobs.size(), [&](int k) {
-                    auto & jb = spec_jobs[k];
-                    auto & slot = *jb.slot;
-                    jb.smpl_save.reset(common_sampler_clone(slot.smpl.get()));
-                    const bool use_rejection = slot.use_spec_rejection() && !slot.spec_draft_q.empty();
-                    std::vector<float> * p_out_probs = slot.task->params.rl_logprobs ? &jb.spec_out_probs : nullptr;
-                    if (!synth_probs.empty()) {
-                        jb.accepted = server_sample_and_accept_synth(
-                                slot.smpl.get(), slot.ctx_tgt, jb.spec_i_batch, slot.spec_draft,
-                                synth_probs, slot.spec_synth_rng, slot.spec_is_replay);
-                    } else if (slot.spec_is_replay) {
-                        jb.accepted = server_accept_replay(slot.smpl.get(), slot.ctx_tgt, jb.spec_i_batch, slot.spec_draft);
-                    } else if (use_rejection) {
-                        jb.accepted = common_sampler_sample_and_accept_n_rejection(slot.smpl.get(), slot.ctx_tgt, jb.spec_i_batch, slot.spec_draft, slot.spec_draft_q, false, p_out_probs);
-                    } else {
-                        jb.accepted = common_sampler_sample_and_accept_n(slot.smpl.get(), slot.ctx_tgt, jb.spec_i_batch, slot.spec_draft, false, p_out_probs);
-                    }
-                });
-            }
+            });
         }
 
         // speculative decoding - main model sample and accept
@@ -6549,6 +6913,8 @@ private:
 
             // verify and try to accept the draft
             std::vector<float> spec_out_probs;
+            std::vector<float> spec_lp_pol;
+            bool spec_from_gpu = sj.from_gpu;
             {
                 common_sampler_ptr smpl_save;
                 std::vector<llama_token> accepted;
@@ -6556,6 +6922,7 @@ private:
                     smpl_save      = std::move(sj.smpl_save);
                     accepted       = std::move(sj.accepted);
                     spec_out_probs = std::move(sj.spec_out_probs);
+                    spec_lp_pol    = std::move(sj.spec_lp_pol);
                 } else {
                     smpl_save.reset(common_sampler_clone(slot.smpl.get()));
 
@@ -6673,7 +7040,11 @@ private:
                 }
 
                 if (slot.task->params.rl_logprobs) {
-                    result.rl_lp_pol = llama_get_rl_lp_pol_ith(slot.ctx_tgt, spec_i_batch[i], result.tok);
+                    if (spec_from_gpu && i < spec_lp_pol.size()) {
+                        result.rl_lp_pol = spec_lp_pol[i];
+                    } else {
+                        result.rl_lp_pol = llama_get_rl_lp_pol_ith(slot.ctx_tgt, spec_i_batch[i], result.tok);
+                    }
                     if (slot.task->params.sampling.temp <= 0.0f) {
                         result.rl_lp_smp = 0.0f;
                     } else {
@@ -8378,7 +8749,11 @@ void server_routes::init_routes() {
                 res->error(result->to_json());
                 return res;
             }
-            res->ok(result->to_json());
+            json out_j = result->to_json();
+            res->ok(out_j);
+            if (out_j.is_object() && out_j.contains("http_status") && out_j["http_status"].is_number_integer()) {
+                res->status = out_j["http_status"].get<int>();
+            }
             return res;
         };
     };

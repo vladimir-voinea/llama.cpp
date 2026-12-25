@@ -120,6 +120,8 @@ struct common_speculative_init_result {
 
     llama_model   * model();
     llama_context * context();
+    void            suspend_context();
+    llama_context * resume_context();
 
 private:
     struct impl;

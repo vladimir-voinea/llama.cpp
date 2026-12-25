@@ -312,25 +312,105 @@ static __device__ __forceinline__ void vf_dequant_store_chunk(
 }
 #endif
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == GGML_CUDA_CC_VOLTA
-static __device__ __forceinline__ bool vf_tile_all_masked(
-        const half * __restrict__ mask, int64_t m_s1,
-        int tok_base, int N, int kv0, int kv_end, int tid) {
-    const int t  = tid >> 4;        // 0..7
-    const int c2 = (tid & 15) * 2;  // 0, 2, ..., 30
-    bool masked = true;
-    if (tok_base + t < N && kv0 + c2 < kv_end) {
-        const half2 mh = __ldg(reinterpret_cast<const half2 *>(mask + (int64_t)(tok_base + t) * m_s1 + kv0 + c2));
-        const uint32_t bits = *reinterpret_cast<const uint32_t *>(&mh);
-        const bool m0 = ((bits & 0xFFFFu) == 0xFC00u);
-        const bool m1 = (kv0 + c2 + 1 >= kv_end) || ((bits >> 16) == 0xFC00u);
-        masked = m0 && m1;
-    }
-    return __syncthreads_and(masked);
-}
-#endif
+struct volta_fattn_q4_1_mask_cache_t {
+    static constexpr size_t PREALLOC_TILES  = 128ull * 16384ull; // 8 MiB (up to N=1024 x 524K KV)
+    static constexpr size_t PREALLOC_COUNTS = 256ull;
+    int32_t * d_tiles  = nullptr;
+    int32_t * d_counts = nullptr;
+    size_t    cap_tiles  = 0;
+    size_t    cap_counts = 0;
+    const void * last_mask = nullptr;
+    int64_t      last_m_s1 = 0;
+    int64_t      last_m_s3 = 0;
+    int          last_N    = 0;
+    int          last_n_kv = 0;
+    int          last_n_seq = 0;
+};
+static volta_fattn_q4_1_mask_cache_t g_volta_fattn_mask_cache[GGML_CUDA_MAX_DEVICES];
 
-template <bool SKIP_MASKED>
+void ggml_cuda_volta_fattn_q4_1_reset_mask_cache(int device) {
+    if (device >= 0 && device < GGML_CUDA_MAX_DEVICES) {
+        g_volta_fattn_mask_cache[device].last_mask = nullptr;
+    }
+}
+
+static __global__ void __launch_bounds__(256)
+volta_fattn_q4_1_compact_tiles_kernel(
+        const half * __restrict__ mask,
+        int32_t * __restrict__ active_tiles,
+        int32_t * __restrict__ active_counts,
+        int64_t m_s1, int64_t m_s3,
+        int N, int n_kv, int n_kv_tiles, int max_tiles_stride) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == GGML_CUDA_CC_VOLTA
+    const int tblock = blockIdx.x;
+    const int seq    = blockIdx.y;
+    const int tb_idx = seq * (int)gridDim.x + tblock;
+    const int tid    = threadIdx.x;
+    const int lane   = tid & 31;
+    const int warp   = tid >> 5;
+    const int hw_id  = tid >> 4;        // 0..15
+    const int c2     = (tid & 15) * 2;  // 0, 2, ..., 30
+
+    const int tok_base = tblock * 8;
+    const int n_tok_tb = max(0, min(8, N - tok_base));
+    const half * mask_seq = mask + (int64_t)seq * m_s3;
+    int32_t * out_tiles = active_tiles + (int64_t)tb_idx * max_tiles_stride;
+
+    __shared__ int s_out_count;
+    __shared__ int s_hw_valid[16];
+    if (tid == 0) {
+        s_out_count = 0;
+    }
+    __syncthreads();
+
+    for (int base_tile = 0; base_tile < n_kv_tiles; base_tile += 16) {
+        const int tile = base_tile + hw_id;
+        bool any_unmasked = false;
+        if (tile < n_kv_tiles && n_tok_tb > 0) {
+            const int col = tile * 32 + c2;
+            if (col < n_kv) {
+                const bool has_col1 = (col + 1 < n_kv);
+                for (int t = 0; t < n_tok_tb; ++t) {
+                    const half2 mh = __ldg(reinterpret_cast<const half2 *>(mask_seq + (int64_t)(tok_base + t) * m_s1 + col));
+                    const uint32_t bits = *reinterpret_cast<const uint32_t *>(&mh);
+                    const bool m0 = ((bits & 0xFFFFu) == 0xFC00u);
+                    const bool m1 = !has_col1 || ((bits >> 16) == 0xFC00u);
+                    if (!(m0 && m1)) {
+                        any_unmasked = true;
+                        break;
+                    }
+                }
+            }
+        }
+
+        const uint32_t b = __ballot_sync(0xffffffffu, any_unmasked);
+        if (lane == 0)  s_hw_valid[warp * 2 + 0] = ((b & 0x0000FFFFu) != 0u) ? 1 : 0;
+        if (lane == 16) s_hw_valid[warp * 2 + 1] = ((b & 0xFFFF0000u) != 0u) ? 1 : 0;
+        __syncthreads();
+
+        if (tid < 32) {
+            const bool v = (tid < 16) && (s_hw_valid[tid] != 0);
+            const uint32_t m16 = __ballot_sync(0xffffffffu, v) & 0x0000FFFFu;
+            if (tid < 16 && v) {
+                const int off = __popc(m16 & ((1u << tid) - 1u));
+                out_tiles[s_out_count + off] = base_tile + tid;
+            }
+            if (tid == 0) {
+                s_out_count += __popc(m16);
+            }
+        }
+        __syncthreads();
+    }
+
+    if (tid == 0) {
+        active_counts[tb_idx] = s_out_count;
+    }
+#else
+    GGML_UNUSED_VARS(mask, active_tiles, active_counts, m_s1, m_s3, N, n_kv, n_kv_tiles, max_tiles_stride);
+#endif
+}
+
+template <bool USE_ACTIVE_TILES>
 static __global__ void __launch_bounds__(128, 2)
 volta_fattn_q4_1_custom_kernel(
         const float * __restrict__ Q,
@@ -338,6 +418,9 @@ volta_fattn_q4_1_custom_kernel(
         const block_q4_1 * __restrict__ V,
         const half * __restrict__ mask,
         const int32_t * __restrict__ kv_rows,
+        const int32_t * __restrict__ active_tiles,
+        const int32_t * __restrict__ active_counts,
+        int max_tiles_stride,
         float * __restrict__ O_part,
         float2 * __restrict__ ML_part,
         int64_t q_s1, int64_t q_s2, int64_t q_s3,
@@ -363,18 +446,64 @@ volta_fattn_q4_1_custom_kernel(
     const int seq      = blockIdx.z >> 1;
     const int hkv      = blockIdx.z & 1;
 
+    const int tok_base = tblock * 8;
+    const int hq_base  = hkv * GQA;
+    const int r_a      = (((lane & 15) >> 2) * 8) + ((lane >> 4) * 4) + (lane & 3);
+    const int r_b      = ((lane >> 4) * 4) + (lane & 3);
+    const int i_base   = (((lane & 15) >> 2) * 8) + ((lane >> 4) * 4) + (lane & 1);
+    const int j_base   = (lane & 2);
+
+    const int32_t * my_tiles = nullptr;
+    int t_cur = 0, t_end = 0;
+    int kv_start = 0, kv_end = 0;
+    if constexpr (USE_ACTIVE_TILES) {
+        const int tb_idx = seq * (int)gridDim.y + tblock;
+        const int n_act  = active_counts[tb_idx];
+        const int tiles_per_split = (n_act > 0) ? ((n_act + n_splits - 1) / n_splits) : 0;
+        t_cur = split_id * tiles_per_split;
+        t_end = min(n_act, t_cur + tiles_per_split);
+        if (t_cur >= t_end) {
+            const int row_o = warp_id * 32 + r_a;
+            const int tok_o = tok_base + (row_o >> 4);
+            const int hq_o  = hq_base  + (row_o & 15);
+            if (tok_o < N) {
+                const int64_t row_global = ((int64_t)seq * N + tok_o) * HEADS_Q + hq_o;
+                if (ML_part == nullptr) {
+                    float4 * op4 = reinterpret_cast<float4 *>(O_part + row_global * 128);
+                    #pragma unroll
+                    for (int jt = 0; jt < 16; ++jt) {
+                        op4[jt * 2 + 0] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                        op4[jt * 2 + 1] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                    }
+                } else {
+                    ML_part[row_global * n_splits + split_id] = make_float2(-INFINITY, 0.0f);
+                }
+            }
+            return;
+        }
+        my_tiles = active_tiles + (int64_t)tb_idx * max_tiles_stride;
+        kv_end   = n_kv;
+    } else {
+        kv_start = split_id * kv_per_split;
+        kv_end   = min(n_kv, kv_start + kv_per_split);
+        if (kv_start >= kv_end) {
+            const int row_o = warp_id * 32 + r_a;
+            const int tok_o = tok_base + (row_o >> 4);
+            const int hq_o  = hq_base  + (row_o & 15);
+            if (tok_o < N && ML_part != nullptr) {
+                const int64_t row_global = ((int64_t)seq * N + tok_o) * HEADS_Q + hq_o;
+                ML_part[row_global * n_splits + split_id] = make_float2(-INFINITY, 0.0f);
+            }
+            return;
+        }
+    }
+
     Q       = Q + (int64_t)seq * q_s3;
     K       = K + (int64_t)seq * k_s3;
     V       = V + (int64_t)seq * v_s3;
     if (mask)    mask    = mask    + (int64_t)seq * m_s3;
     if (kv_rows) kv_rows = kv_rows + (int64_t)seq * r_s1;
 
-    const int kv_start = split_id * kv_per_split;
-    const int kv_end   = min(n_kv, kv_start + kv_per_split);
-    if (kv_start >= kv_end) return;
-
-    const int tok_base = tblock * 8;
-    const int hq_base  = hkv * GQA;
     const float scale_log2 = scale * LOG2E;
 
     for (int idx = tid; idx < 128 * 16; idx += 128) {
@@ -398,11 +527,6 @@ volta_fattn_q4_1_custom_kernel(
         reinterpret_cast<uint4 *>(Qs + row * 64)[vf_swz_u4(row, col_u4)] = *reinterpret_cast<const uint4 *>(out);
     }
 
-    const int r_a    = (((lane & 15) >> 2) * 8) + ((lane >> 4) * 4) + (lane & 3);
-    const int r_b    = ((lane >> 4) * 4) + (lane & 3);
-    const int i_base = (((lane & 15) >> 2) * 8) + ((lane >> 4) * 4) + (lane & 1);
-    const int j_base = (lane & 2);
-
     const int q_row_a    = warp_id * 32 + r_a;
     const int ml_tok     = tok_base + warp_id * 2 + (lane >> 4);
     const int ml_col     = (lane & 15) * 2;
@@ -425,22 +549,19 @@ volta_fattn_q4_1_custom_kernel(
     const bool is_hi   = (lane & 2) != 0;
 
     VfQ41Raw k_raw, v_raw;
-    int kv0 = kv_start;
-    if constexpr (SKIP_MASKED) {
-        while (kv0 < kv_end && vf_tile_all_masked(mask, m_s1, tok_base, N, kv0, kv_end, tid)) {
-            kv0 += 32;
-        }
-    }
-    if (kv0 < kv_end) {
-        vf_prefetch_q4_1_128t(K_h, kv_rows, k_s1, kv0, min(32, kv_end - kv0), tid, k_raw);
+    int kv0 = USE_ACTIVE_TILES ? (my_tiles[t_cur] * 32) : kv_start;
+    if ((USE_ACTIVE_TILES && t_cur < t_end) || (!USE_ACTIVE_TILES && kv0 < kv_end)) {
+        const int first_valid = USE_ACTIVE_TILES ? min(32, n_kv - kv0) : min(32, kv_end - kv0);
+        vf_prefetch_q4_1_128t(K_h, kv_rows, k_s1, kv0, first_valid, tid, k_raw);
         #pragma unroll
         for (int ch = 0; ch < 4; ++ch) vf_dequant_store_chunk(k_raw, KVs0, tid, ch);
         __syncthreads();
     }
 
-    while (kv0 < kv_end) {
-        const int kv_valid = min(32, kv_end - kv0);
-        int kv_next = kv0 + 32;
+    while (USE_ACTIVE_TILES ? (t_cur < t_end) : (kv0 < kv_end)) {
+        const int kv_valid = USE_ACTIVE_TILES ? min(32, n_kv - kv0) : min(32, kv_end - kv0);
+        const bool has_next_tile = USE_ACTIVE_TILES ? (t_cur + 1 < t_end) : (kv0 + 32 < kv_end);
+        const int kv_next = has_next_tile ? (USE_ACTIVE_TILES ? (my_tiles[t_cur + 1] * 32) : (kv0 + 32)) : kv_end;
 
         vf_prefetch_q4_1_128t(V_h, kv_rows, v_s1, kv0, kv_valid, tid, v_raw);
 
@@ -485,22 +606,19 @@ volta_fattn_q4_1_custom_kernel(
             }
         }
 
-        if constexpr (SKIP_MASKED) {
-            while (kv_next < kv_end && vf_tile_all_masked(mask, m_s1, tok_base, N, kv_next, kv_end, tid)) {
-                kv_next += 32;
-            }
-        }
-        if (kv_next < kv_end) {
-            vf_prefetch_q4_1_128t(K_h, kv_rows, k_s1, kv_next, min(32, kv_end - kv_next), tid, k_raw);
+        if (has_next_tile) {
+            const int next_valid = USE_ACTIVE_TILES ? min(32, n_kv - kv_next) : min(32, kv_end - kv_next);
+            vf_prefetch_q4_1_128t(K_h, kv_rows, k_s1, kv_next, next_valid, tid, k_raw);
         }
 
         float m_cur0 = -INFINITY, m_cur1 = -INFINITY;
+        const int mask_limit = USE_ACTIVE_TILES ? n_kv : kv_end;
         if (mask != nullptr) {
             uint32_t m_bits = 0xFC00FC00u;
-            if (ml_row != nullptr && (kv0 + ml_col) < kv_end) {
+            if (ml_row != nullptr && (kv0 + ml_col) < mask_limit) {
                 half2 mh = __ldg(reinterpret_cast<const half2 *>(ml_row + kv0 + ml_col));
                 m_bits = *reinterpret_cast<const uint32_t *>(&mh);
-                if (kv0 + ml_col + 1 >= kv_end) {
+                if (kv0 + ml_col + 1 >= mask_limit) {
                     m_bits = (m_bits & 0x0000FFFFu) | 0xFC000000u;
                 }
             }
@@ -591,7 +709,7 @@ volta_fattn_q4_1_custom_kernel(
                     pa1[1] = is_hi ? p_self : p_peer;
                 }
 
-                if (kv_next < kv_end) {
+                if (has_next_tile) {
                     vf_dequant_store_chunk(k_raw, KVs0, tid, nt);
                 }
 
@@ -624,12 +742,15 @@ volta_fattn_q4_1_custom_kernel(
             l_row[1] = l_row[1] * alpha1 + l_cur1;
             m_row[0] = m_new0;
             m_row[1] = m_new1;
-        } else if (kv_next < kv_end) {
+        } else if (has_next_tile) {
             #pragma unroll
             for (int ch = 0; ch < 4; ++ch) vf_dequant_store_chunk(k_raw, KVs0, tid, ch);
         }
 
         __syncthreads();
+        if constexpr (USE_ACTIVE_TILES) {
+            ++t_cur;
+        }
         kv0 = kv_next;
     }
 
@@ -667,7 +788,7 @@ volta_fattn_q4_1_custom_kernel(
         }
     }
 #else
-    GGML_UNUSED_VARS(Q, K, V, mask, kv_rows, O_part, ML_part, q_s1, q_s2, q_s3, k_s1, k_s2, k_s3, v_s1, v_s2, v_s3, m_s1, m_s3, r_s1, N, n_kv, n_splits, kv_per_split, scale);
+    GGML_UNUSED_VARS(Q, K, V, mask, kv_rows, active_tiles, active_counts, max_tiles_stride, O_part, ML_part, q_s1, q_s2, q_s3, k_s1, k_s2, k_s3, v_s1, v_s2, v_s3, m_s1, m_s3, r_s1, N, n_kv, n_splits, kv_per_split, scale);
     NO_DEVICE_CODE;
 #endif
 }
@@ -765,16 +886,72 @@ static bool volta_fattn_q4_1_try_custom(ggml_backend_cuda_context & ctx, ggml_te
 
     cudaStream_t stream   = ctx.stream();
     constexpr int smem_bytes = 49152;
+    ggml_cuda_pool & pool = ctx.pool();
 
-    const bool use_skip = (mask != nullptr) && (N > 64);
+    const bool use_active_tiles = (mask != nullptr);
+    const int  n_kv_tiles       = ((int)n_kv + 31) / 32;
+    int32_t * d_act_tiles  = nullptr;
+    int32_t * d_act_counts = nullptr;
+    ggml_cuda_pool_alloc<int32_t> pool_tiles;
+    ggml_cuda_pool_alloc<int32_t> pool_counts;
+
+    if (use_active_tiles) {
+        const int dev = ctx.device;
+        const size_t need_tiles  = (size_t)n_seq * n_tblocks * n_kv_tiles;
+        const size_t need_counts = (size_t)n_seq * n_tblocks;
+        bool reused = false;
+        if (dev >= 0 && dev < GGML_CUDA_MAX_DEVICES && stream == ctx.stream(dev, 0)) {
+            auto & mc = g_volta_fattn_mask_cache[dev];
+            cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+            const bool capturing = (cudaStreamIsCapturing(stream, &cap) != cudaSuccess || cap != cudaStreamCaptureStatusNone);
+            if (!capturing && (mc.d_tiles == nullptr || mc.cap_tiles < need_tiles || mc.cap_counts < need_counts)) {
+                if (mc.d_tiles)  CUDA_CHECK(cudaFree(mc.d_tiles));
+                if (mc.d_counts) CUDA_CHECK(cudaFree(mc.d_counts));
+                mc.cap_tiles  = std::max(need_tiles,  volta_fattn_q4_1_mask_cache_t::PREALLOC_TILES);
+                mc.cap_counts = std::max(need_counts, volta_fattn_q4_1_mask_cache_t::PREALLOC_COUNTS);
+                CUDA_CHECK(cudaMalloc(&mc.d_tiles,  mc.cap_tiles  * sizeof(int32_t)));
+                CUDA_CHECK(cudaMalloc(&mc.d_counts, mc.cap_counts * sizeof(int32_t)));
+                mc.last_mask = nullptr;
+            }
+            if (mc.d_tiles != nullptr && mc.cap_tiles >= need_tiles && mc.cap_counts >= need_counts) {
+                d_act_tiles  = mc.d_tiles;
+                d_act_counts = mc.d_counts;
+                if (mc.last_mask == mask->data && mc.last_m_s1 == m_s1 && mc.last_m_s3 == m_s3 &&
+                        mc.last_N == N && mc.last_n_kv == (int)n_kv && mc.last_n_seq == n_seq) {
+                    reused = true;
+                } else {
+                    mc.last_mask  = mask->data;
+                    mc.last_m_s1  = m_s1;
+                    mc.last_m_s3  = m_s3;
+                    mc.last_N     = N;
+                    mc.last_n_kv  = (int)n_kv;
+                    mc.last_n_seq = n_seq;
+                }
+            }
+        }
+        if (d_act_tiles == nullptr) {
+            pool_tiles.alloc(pool, need_tiles);
+            pool_counts.alloc(pool, need_counts);
+            d_act_tiles  = pool_tiles.get();
+            d_act_counts = pool_counts.get();
+        }
+        if (!reused) {
+            volta_fattn_q4_1_compact_tiles_kernel<<<dim3(n_tblocks, n_seq), 256, 0, stream>>>(
+                (const half *) mask->data, d_act_tiles, d_act_counts,
+                m_s1, m_s3, N, (int)n_kv, n_kv_tiles, n_kv_tiles);
+            CUDA_CHECK(cudaGetLastError());
+        }
+    }
+
     if (n_splits == 1) {
-        if (use_skip) {
+        if (use_active_tiles) {
             volta_fattn_q4_1_custom_kernel<true><<<dim3(1, n_tblocks, n_seq * 2), 128, smem_bytes, stream>>>(
                 (const float *) Q->data,
                 (const block_q4_1 *) K->data,
                 (const block_q4_1 *) V->data,
                 (const half *) mask->data,
                 kv_rows ? (const int32_t *) kv_rows->data : nullptr,
+                d_act_tiles, d_act_counts, n_kv_tiles,
                 (float *) dst->data, nullptr,
                 q_s1, q_s2, q_s3, k_s1, k_s2, k_s3, v_s1, v_s2, v_s3, m_s1, m_s3, r_s1,
                 N, (int)n_kv, 1, kv_per, scale);
@@ -785,22 +962,23 @@ static bool volta_fattn_q4_1_try_custom(ggml_backend_cuda_context & ctx, ggml_te
                 (const block_q4_1 *) V->data,
                 mask ? (const half *) mask->data : nullptr,
                 kv_rows ? (const int32_t *) kv_rows->data : nullptr,
+                nullptr, nullptr, 0,
                 (float *) dst->data, nullptr,
                 q_s1, q_s2, q_s3, k_s1, k_s2, k_s3, v_s1, v_s2, v_s3, m_s1, m_s3, r_s1,
                 N, (int)n_kv, 1, kv_per, scale);
         }
         CUDA_CHECK(cudaGetLastError());
     } else {
-        ggml_cuda_pool & pool = ctx.pool();
         ggml_cuda_pool_alloc<float>  O_part(pool, (size_t)n_seq * N * 32 * n_splits * 128);
         ggml_cuda_pool_alloc<float2> ML_part(pool, (size_t)n_seq * N * 32 * n_splits);
-        if (use_skip) {
+        if (use_active_tiles) {
             volta_fattn_q4_1_custom_kernel<true><<<dim3(n_splits, n_tblocks, n_seq * 2), 128, smem_bytes, stream>>>(
                 (const float *) Q->data,
                 (const block_q4_1 *) K->data,
                 (const block_q4_1 *) V->data,
                 (const half *) mask->data,
                 kv_rows ? (const int32_t *) kv_rows->data : nullptr,
+                d_act_tiles, d_act_counts, n_kv_tiles,
                 O_part.ptr, ML_part.ptr,
                 q_s1, q_s2, q_s3, k_s1, k_s2, k_s3, v_s1, v_s2, v_s3, m_s1, m_s3, r_s1,
                 N, (int)n_kv, n_splits, kv_per, scale);
@@ -811,6 +989,7 @@ static bool volta_fattn_q4_1_try_custom(ggml_backend_cuda_context & ctx, ggml_te
                 (const block_q4_1 *) V->data,
                 mask ? (const half *) mask->data : nullptr,
                 kv_rows ? (const int32_t *) kv_rows->data : nullptr,
+                nullptr, nullptr, 0,
                 O_part.ptr, ML_part.ptr,
                 q_s1, q_s2, q_s3, k_s1, k_s2, k_s3, v_s1, v_s2, v_s3, m_s1, m_s3, r_s1,
                 N, (int)n_kv, n_splits, kv_per, scale);

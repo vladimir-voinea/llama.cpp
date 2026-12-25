@@ -50,6 +50,11 @@ void llama_model_dflash::load_arch_hparams(llama_model_loader & ml) {
     } else if (has_selector) {
         variant = VARIANT_DFLASH2;
         ml.get_key(LLM_KV_DFLASH_SELECTOR_SOFTCAP_AFTER_CORRECTION, hparams.dflash_softcap_post, false);
+        // DFlash2 selector lattice only populates top_k + top_k^2 floats per row (e.g. 110 vs 6656);
+        // setting n_embd_nextn_impl avoids GPU zero-padding and cuts per-round PCIe D2H traffic 60x!
+        if (hparams.dflash_selector_top_k > 0) {
+            hparams.n_embd_nextn_impl = hparams.dflash_selector_top_k * (hparams.dflash_selector_top_k + 1);
+        }
     } else if (has_lilicorr) {
         variant = VARIANT_LILICORR;
         load_hparams_lilicorr(ml);

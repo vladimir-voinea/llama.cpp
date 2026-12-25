@@ -1286,6 +1286,59 @@ public:
 
         const int32_t n_ubatch = (int32_t) llama_n_ubatch(ctx_dft);
 
+        // Multi-sequence batched feature injection for DFlash / DFlash-2 when target features
+        // reside in the device buffer and store_context_features() is a no-op: packs all active
+        // slots' accepted tokens into a single ctx_dft decode pass instead of 8 serial passes/round
+        // (eliminating 7x redundant 1.88 GB draft-weight HBM reads and 7 extra graph launches/round).
+        const bool can_batch_dev_inject =
+            use_dev_features &&
+            swa_bound <= 0 &&
+            (this->type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH ||
+             this->type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2);
+        if (can_batch_dev_inject) {
+            static const bool batch_inj_en = []() {
+                const char * e = std::getenv("LLAMA_DFLASH_BATCH_INJECT");
+                return !(e && e[0] == '0');
+            }();
+            if (batch_inj_en) {
+                batch_inject.clear();
+                auto flush_inject = [&]() -> bool {
+                    if (batch_inject.size() == 0) {
+                        return true;
+                    }
+                    const int32_t n_inj = batch_inject.size();
+                    const int32_t rc = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch_inject.get());
+                    if (rc != 0) {
+                        LOG_ERR("%s: batched llama_process(ctx_dft) failed rc=%d (n_tokens=%d)\n",
+                                __func__, rc, (int) n_inj);
+                        return false;
+                    }
+                    batch_inject.clear();
+                    return true;
+                };
+                for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+                    if (i_batch_beg[seq_id] < 0) {
+                        continue;
+                    }
+                    const int32_t n_rows = i_batch_end[seq_id] - i_batch_beg[seq_id] + 1;
+                    const bool pos_pinned = batch_in.tokens[i_batch_beg[seq_id]].pos[0] == batch_in.tokens[i_batch_end[seq_id]].pos[0];
+                    if (has_embeddings && n_rows > 1 && pos_pinned) {
+                        continue;
+                    }
+                    for (int32_t i = 0; i < n_rows; ++i) {
+                        if (batch_inject.size() >= n_ubatch && !flush_inject()) {
+                            return false;
+                        }
+                        const int32_t   row        = i_batch_beg[seq_id] + i;
+                        const llama_pos p          = batch_in.tokens[row].pos[0];
+                        const llama_pos pos_arr[4] = { p, p, p, 0 };
+                        batch_inject.add_embd_row(row, pos_arr, seq_id, false);
+                    }
+                }
+                return flush_inject();
+            }
+        }
+
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             if (i_batch_beg[seq_id] < 0) {
                 continue;
@@ -1801,6 +1854,10 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
             return;
         }
 
+        const float * lattice = llama_get_embeddings_nextn(ctx_dft);
+        GGML_ASSERT(lattice && "DFlash2 selector produced no lattice");
+        const int32_t lattice_stride = (int32_t) llama_model_n_embd_nextn(llama_get_model(ctx_dft));
+
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             if (i_block_beg[seq_id] < 0) {
                 continue;
@@ -1811,9 +1868,6 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
             const int32_t n_block_tokens = n_block[seq_id];
 
             auto & result = *dp.result;
-
-            const float * lattice = llama_get_embeddings_nextn(ctx_dft);
-            GGML_ASSERT(lattice && "DFlash2 selector produced no lattice");
 
             // DFlash2 can instead sample each step and hand q to the verifier for rejection sampling
             const bool sample = params.probabilistic && dp.result_q;
@@ -1832,7 +1886,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
 
             int32_t predecessor = 0;
             for (int32_t i = 1; i < n_block_tokens; ++i) {
-                const float * row = lattice + (size_t) (beg + i) * n_embd_dec;
+                const float * row = lattice + (size_t) (beg + i) * lattice_stride;
                 const int32_t top_k = selector_top_k;
                 const float * scores = row + top_k + (size_t) predecessor * top_k;
 
@@ -3410,8 +3464,10 @@ struct common_speculative_init_result::impl {
     ~impl() = default;
 
     // note: the order in which model, context, etc. are declared matters because their destructors will be called bottom-to-top
-    llama_model_ptr   model;
-    llama_context_ptr context;
+    llama_model_ptr      model;
+    llama_context_ptr    context;
+    llama_model        * saved_model_for_ctx = nullptr;
+    llama_context_params saved_cparams       = llama_context_default_params();
 };
 
 common_speculative_init_result::common_speculative_init_result(
@@ -3438,6 +3494,7 @@ common_speculative_init_result::common_speculative_init_result(
     //       the extra memory for small models is likely negligible?
     cparams.n_rs_seq  = 0;
     cparams.ctx_other = ctx_tgt;
+    pimpl->saved_cparams = cparams;
 
     std::string model_path;
     if (has_draft) {
@@ -3451,6 +3508,7 @@ common_speculative_init_result::common_speculative_init_result(
         }
 
         pimpl->model.reset(model_dft);
+        pimpl->saved_model_for_ctx = model_dft;
 
         llama_context * ctx_dft = llama_init_from_model(model_dft, cparams);
         if (ctx_dft == nullptr) {
@@ -3463,6 +3521,7 @@ common_speculative_init_result::common_speculative_init_result(
         model_path = params.model.path;
 
         LOG_INF("%s: creating MTP draft context against the target model '%s'\n", __func__, model_path.c_str());
+        pimpl->saved_model_for_ctx = model_tgt;
 
         llama_context * ctx_dft = llama_init_from_model(model_tgt, cparams);
         if (ctx_dft == nullptr) {
@@ -3482,6 +3541,27 @@ llama_model * common_speculative_init_result::model() {
 
 llama_context * common_speculative_init_result::context() {
     return pimpl->context.get();
+}
+
+void common_speculative_init_result::suspend_context() {
+    if (pimpl) {
+        pimpl->context.reset();
+    }
+}
+
+llama_context * common_speculative_init_result::resume_context() {
+    if (!pimpl) {
+        return nullptr;
+    }
+    if (pimpl->context) {
+        return pimpl->context.get();
+    }
+    if (!pimpl->saved_model_for_ctx) {
+        return nullptr;
+    }
+    llama_context * ctx_dft = llama_init_from_model(pimpl->saved_model_for_ctx, pimpl->saved_cparams);
+    pimpl->context.reset(ctx_dft);
+    return ctx_dft;
 }
 
 common_speculative_init_result_ptr common_speculative_init_from_params(common_params & params, llama_model * model_tgt, llama_context * ctx_tgt) {

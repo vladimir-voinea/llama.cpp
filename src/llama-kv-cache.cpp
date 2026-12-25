@@ -1208,6 +1208,14 @@ llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch,
 
         uint32_t n_tested = 0;
 
+        // Protect trailing SWA cells across speculative draft verification + seq_rm rollback
+        // so rejecting up to 64 speculative draft tokens never advances seq_pos_min past pos_min_thold.
+        static const uint32_t swa_rollback_pad = []() -> uint32_t {
+            const char * env_p = getenv("LLAMA_SWA_ROLLBACK_PAD");
+            return env_p ? (uint32_t) std::max(0, atoi(env_p)) : 64u;
+        }();
+        const uint32_t n_swa_keep = (n_swa > 0 && cells.size() >= n_swa + swa_rollback_pad) ? (n_swa + swa_rollback_pad) : n_swa;
+
         // for continuous slots, we test that all tokens in the ubatch fit, starting from the current head
         // for non-continuous slots, we test the tokens one by one
         const uint32_t n_test = cont ? n_tokens : 1;
@@ -1251,7 +1259,7 @@ llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch,
                         const llama_seq_id seq_id_cell = cells.seq_get(idx);
 
                         // SWA mask
-                        if (llama_hparams::is_masked_swa(n_swa, swa_type, pos_cell, cells.seq_pos_max(seq_id_cell) + 1)) {
+                        if (llama_hparams::is_masked_swa(n_swa_keep, swa_type, pos_cell, cells.seq_pos_max(seq_id_cell) + 1)) {
                             can_use = true;
                         }
                     }
@@ -1264,7 +1272,7 @@ llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch,
 
                     for (uint32_t seq_id_cell = 0; seq_id_cell < LLAMA_MAX_SEQ; ++seq_id_cell) {
                         if (seq_set.test(seq_id_cell) &&
-                            !llama_hparams::is_masked_swa(n_swa, swa_type, pos_cell, cells.seq_pos_max(seq_id_cell) + 1)) {
+                            !llama_hparams::is_masked_swa(n_swa_keep, swa_type, pos_cell, cells.seq_pos_max(seq_id_cell) + 1)) {
                             can_use = false;
                             break;
                         }
@@ -1476,12 +1484,12 @@ uint32_t llama_kv_cache::get_n_kv(const slot_info & sinfo) const {
 
     // pad the n_kv value so that the graph remains constant across batches and can be reused
     // note: this also helps some backends with performance (f.ex https://github.com/ggml-org/llama.cpp/pull/16812#issuecomment-3455112220)
-    const uint32_t n_pad = 256;
-
     for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
         const auto & cells = v_cells[sinfo.strm[s]];
+        const uint32_t used = cells.used_max_p1();
+        const uint32_t n_pad_s = (n_swa == 0 && used >= 16384) ? 2048 : ((n_swa > 0 && used >= 1024) ? 512 : 256);
 
-        result = std::max(std::min(cells.size(), std::max(n_pad, GGML_PAD(cells.used_max_p1(), n_pad))), result);
+        result = std::max(std::min(cells.size(), std::max(n_pad_s, GGML_PAD(used, n_pad_s))), result);
     }
 
     return result;
@@ -1559,8 +1567,6 @@ uint32_t llama_kv_cache::get_n_kv_rows(const llama_ubatch & ubatch) const {
 
     const auto & cells = v_cells[0];
 
-    const uint32_t n_pad_cur = 256;
-
     uint32_t n_max = 0;
 
     const auto slices = get_kv_rows_slices(ubatch, n_slices, n_swa, swa_type);
@@ -1574,6 +1580,8 @@ uint32_t llama_kv_cache::get_n_kv_rows(const llama_ubatch & ubatch) const {
 
         n_max = std::max(n_max, std::min(n, cells.used_max_p1()));
     }
+
+    const uint32_t n_pad_cur = (n_swa == 0 && n_max >= 16384) ? 2048 : ((n_swa > 0 && n_max >= 1024) ? 512 : 256);
 
     // pad like n_kv so that the graph can be reused
     // never 0, it means that kv_rows are not used (f.ex. the sequences have no cells yet in a cache that shares the cells of another one)
@@ -1887,7 +1895,7 @@ struct kv_mask_pool {
 
     kv_mask_pool() {
         const unsigned hw = std::thread::hardware_concurrency();
-        n_workers = (int) std::min<unsigned>(8u, hw > 1u ? hw - 1u : 0u);
+        n_workers = (int) std::min<unsigned>(16u, hw > 1u ? hw - 1u : 0u);
         workers.reserve(n_workers);
         for (int w = 0; w < n_workers; ++w) {
             workers.emplace_back([this]() {
@@ -1994,7 +2002,7 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
         seq_first[seq_id]   = std::min(seq_first[seq_id],   i);
     }
 
-    auto fill_stream = [&](int s_i) {
+    auto fill_stream = [&](int s_i, int seq_filter) {
         const uint32_t s = (uint32_t) s_i;
         // bookkeeping of the KQ mask cells that could change for other tokens of the same sequence
         std::unordered_map<llama_seq_id, uint32_t>              seq_srct;
@@ -2006,6 +2014,9 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
             const uint32_t i = s*n_tps + ii;
 
             const llama_seq_id seq_id = ubatch->seq_id[i][0];
+            if (seq_filter >= 0 && seq_id != (llama_seq_id) seq_filter) {
+                continue;
+            }
 
             const auto & cells = v_cells.at(seq_to_stream[seq_id]);
 
@@ -2137,11 +2148,15 @@ skip:
         }
     };
 
-    if (n_stream >= 2 && n_kv >= 4096) {
-        get_kv_mask_pool().run((int) n_stream, fill_stream);
+    if (n_stream >= 2 && (int64_t) n_stream * n_kv >= 4096) {
+        get_kv_mask_pool().run((int) n_stream, [&](int s) { fill_stream(s, -1); });
+    } else if (n_stream == 1 && ubatch->seq_id_unq != nullptr && ubatch->n_seqs_unq >= 2 && (int64_t) ubatch->n_seqs_unq * n_kv >= 4096) {
+        get_kv_mask_pool().run((int) ubatch->n_seqs_unq, [&](int u) {
+            fill_stream(0, (int) ubatch->seq_id_unq[u]);
+        });
     } else {
         for (int s = 0; s < (int) n_stream; ++s) {
-            fill_stream(s);
+            fill_stream(s, -1);
         }
     }
 }

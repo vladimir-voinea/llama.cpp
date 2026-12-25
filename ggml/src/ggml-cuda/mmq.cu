@@ -1,6 +1,7 @@
 #include "common-arch.cuh"
 #include "common-context.cuh"
 #include "mmq-config.cuh"
+#include "nemochonk-rl-ops.cuh"
 #include "quantize.cuh"
 #include "mmid.cuh"
 
@@ -137,9 +138,9 @@ ggml_prec ggml_cuda_mmq_get_prec_src1(const ggml_type type, const ggml_prec prec
     GGML_ASSERT(ggml_cuda_mmq_prec_src1_supported(prec_requested));
     const ggml_prec prec = ggml_cuda_mmq_get_prec(prec_requested);
 
-    // Q4 only for the FP4 types on Blackwell
+    // Q4 only for the FP4 types on Blackwell (never use lossy 4-bit activation quantization in RL_EXACT_K mode!)
     const bool can_use_q4 = (type == GGML_TYPE_NVFP4 || type == GGML_TYPE_MXFP4) && blackwell_mma_available(cc);
-    if (prec == GGML_PREC_Q8 || !can_use_q4) {
+    if (prec == GGML_PREC_Q8 || !can_use_q4 || (prec != GGML_PREC_Q4 && ggml_cuda_rl_exact_k_enabled())) {
         return GGML_PREC_Q8;
     }
     return GGML_PREC_Q4;
@@ -591,4 +592,63 @@ bool ggml_cuda_mmq_fusion_is_efficient(
     const int64_t tiles_nwaves             = (ntiles + nsm - 1) / nsm;
     const int64_t tiles_efficiency_percent = 100 * ntiles / (nsm*tiles_nwaves);
     return tiles_efficiency_percent >= 90;
+}
+
+void ggml_cuda_mmq_q4k_fwd_f32(
+        ggml_backend_cuda_context & ctx,
+        const void  * w_q4k,
+        const float * x_f32,
+        float       * y_f32,
+        int           M,
+        int           T,
+        int           K,
+        cudaStream_t  stream) {
+    if (M <= 0 || T <= 0 || K <= 0) {
+        return;
+    }
+
+    const int    id    = ggml_cuda_get_device();
+    const int    cc    = ggml_cuda_info().devices[id].cc;
+    const size_t smpbo = ggml_cuda_info().devices[id].smpbo;
+
+    const int64_t ne00 = K;
+    const int64_t ne01 = M;
+    const int64_t ne10 = K;
+    const int64_t ne11 = T;
+    const int64_t ne10_padded = GGML_PAD(ne10, MATRIX_ROW_PADDING);
+    const bool    fallback    = ggml_cuda_mmq_needs_fallback(ne01);
+
+    int nthreads_best = 0;
+    const int J_best = ggml_cuda_mmq_get_J_best(GGML_TYPE_Q4_K, ne11, fallback, cc, smpbo, GGML_PREC_Q8, &nthreads_best);
+    GGML_ASSERT(J_best > 0);
+
+    const size_t src1_load_chunk_size = (size_t) nthreads_best * sizeof(int);
+    const size_t src1_q8_1_padding = ((J_best * sizeof(block_q8_1_mmq) + src1_load_chunk_size - 1) / src1_load_chunk_size)
+        * src1_load_chunk_size;
+    const size_t nbytes_src1_q8_1 = (size_t) ne11 * (size_t) ne10_padded * sizeof(block_q8_1_mmq) / QK8_1_MMQ + src1_q8_1_padding;
+
+    ggml_cuda_pool_alloc<char> src1_q8_1(ctx.pool(), nbytes_src1_q8_1);
+    quantize_mmq_q8_1_cuda(
+        x_f32, GGML_TYPE_F32, nullptr, src1_q8_1.get(), GGML_TYPE_Q4_K,
+        ne10, /*s11=*/ne10, /*s12=*/ne11 * ne10, /*s13=*/ne11 * ne10,
+        ne10_padded, ne11, /*ne12=*/1, /*ne13=*/1, stream);
+    CUDA_CHECK(cudaGetLastError());
+
+    const int64_t s01 = ne00 / QK_K;
+    const int64_t s1  = ne01;
+    const int64_t s02 = ne01 * s01;
+    const int64_t s12 = ne11 * ne10_padded * sizeof(block_q8_1) / (QK8_1 * sizeof(int));
+    const int64_t s2  = ne11 * s1;
+    const int     ntj = ((int) ne11 + J_best - 1) / J_best;
+    const ggml_cuda_mm_fusion_args_device fusion_device = {};
+
+    const mmq_args args = {
+        (const char *) w_q4k, GGML_TYPE_Q4_K, (const int *) src1_q8_1.ptr, nullptr, nullptr, y_f32, GGML_TYPE_F32,
+        nullptr,
+        ne00, ne01, ne11, s01, ne11, s1,
+        /*ne02=*/1, /*ne12=*/1, s02, s12, s2,
+        /*ne03=*/1, /*ne13=*/1, s02, s12, s2,
+        ntj, J_best, fusion_device
+    };
+    mul_mat_q_case<GGML_TYPE_Q4_K, GGML_PREC_Q8>(ctx, args, stream);
 }

@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstdio>
 #include <cstring>
 #include <mutex>
 #include <type_traits>
@@ -449,4 +450,128 @@ void volta_q4k_bwd_dx_f32(
     cudaStream_t stream)
 {
     launch_volta_q4k_bwd_dx<float>(W_repacked, dY, dX, workspace, T, M, K, add_to_out, stream);
+}
+
+// ===========================================================================
+// Ampere / Hopper / Blackwell (cc >= 800, e.g. sm_120 G4) Raw block_q4_K
+// High-Throughput Tensor-Core Forward & Backward (Zero Weight Repack!)
+// ===========================================================================
+
+struct sm80_block_q4_K {
+    half2   dm;           // super-block scale d (low) & min dmin (high)
+    uint8_t scales[12];   // 8 x 6-bit scales + 8 x 6-bit mins
+    uint8_t qs[128];      // 256 x 4-bit quants
+};
+static_assert(sizeof(sm80_block_q4_K) == 144, "sm80_block_q4_K size mismatch");
+
+// Exact GGML block_q4_K -> row-major FP16 [mc, K] (1 block of 256 threads per super-block)
+static __global__ void sm80_dequant_block_q4k_to_f16_kernel(
+    const sm80_block_q4_K * __restrict__ W,
+    half * __restrict__ out,
+    int mc, int K, int nb_row)
+{
+    const int row = blockIdx.y;
+    const int sb  = blockIdx.x;
+    if (row >= mc || sb >= nb_row) return;
+    const int tid = threadIdx.x; // 0..255
+    const sm80_block_q4_K * b = W + (int64_t)row * nb_row + sb;
+    const float dall = __half2float(__low2half(b->dm));
+    const float dmin = __half2float(__high2half(b->dm));
+
+    const int il  = tid >> 6;        // 0..3
+    const int rem = tid & 63;        // 0..63
+    const int hi  = rem >> 5;        // 0 -> low nibble (0..31), 1 -> high nibble (32..63)
+    const int l   = rem & 31;        // 0..31
+    const int j   = il * 2 + hi;     // 0..7
+
+    uint8_t sc, mn;
+    if (j < 4) {
+        sc = b->scales[j] & 63;
+        mn = b->scales[j + 4] & 63;
+    } else {
+        sc = (b->scales[j + 4] & 0xF) | ((b->scales[j - 4] >> 6) << 4);
+        mn = (b->scales[j + 4] >>  4) | ((b->scales[j - 0] >> 6) << 4);
+    }
+    const uint8_t qbyte = b->qs[il * 32 + l];
+    const int qv = hi ? (qbyte >> 4) : (qbyte & 0xF);
+    const float val = (float)qv * (dall * (float)sc) - (dmin * (float)mn);
+    out[(int64_t)row * K + sb * 256 + tid] = __float2half_rn(val);
+}
+
+void sm80_q4k_fwd_f16(
+    cublasHandle_t handle,
+    const void * W_q4k_raw,
+    const half * X_f16,
+    float * Y_f32,
+    half * W_f16_buf,
+    size_t W_f16_buf_elems,
+    int M, int T, int K,
+    cudaStream_t stream)
+{
+    if (!W_q4k_raw || !X_f16 || !Y_f32 || !W_f16_buf || M <= 0 || T <= 0 || K <= 0) return;
+    const int nb_row = K / QK_K_BWD;
+    const auto * W_blk = reinterpret_cast<const sm80_block_q4_K *>(W_q4k_raw);
+    int chunk_m = (int)std::min<size_t>((size_t)M, std::max<size_t>(1, W_f16_buf_elems / (size_t)K));
+    chunk_m = std::min(chunk_m, 65535);
+    const float one = 1.0f, zero = 0.0f;
+
+    for (int m0 = 0; m0 < M; m0 += chunk_m) {
+        const int mc = std::min(chunk_m, M - m0);
+        sm80_dequant_block_q4k_to_f16_kernel<<<dim3(nb_row, mc), 256, 0, stream>>>(
+            W_blk + (int64_t)m0 * nb_row, W_f16_buf, mc, K, nb_row);
+        // Row-major Y[T, M] -> col-major [M, T] (ldc = M); W_chunk[mc, K] -> col-major [K, mc] (lda = K)
+        const cublasStatus_t st = cublasGemmEx(
+            handle, CUBLAS_OP_T, CUBLAS_OP_N,
+            mc, T, K,
+            &one,
+            W_f16_buf, CUDA_R_16F, K,
+            X_f16,     CUDA_R_16F, K,
+            &zero,
+            Y_f32 + m0, CUDA_R_32F, M,
+            CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+        if (st != CUBLAS_STATUS_SUCCESS) {
+            fprintf(stderr, "cuBLAS error (%d) at sm80_q4k_fwd_f16 (M=%d T=%d K=%d m0=%d) last_cuda='%s'\n",
+                    (int)st, M, T, K, m0, cudaGetErrorString(cudaGetLastError()));
+        }
+    }
+}
+
+void sm80_q4k_bwd_dx_f16(
+    cublasHandle_t handle,
+    const void * W_q4k_raw,
+    const half * dY_f16,
+    float * dX_f32,
+    half * W_f16_buf,
+    size_t W_f16_buf_elems,
+    int T, int M, int K,
+    bool add_to_out,
+    cudaStream_t stream)
+{
+    if (!W_q4k_raw || !dY_f16 || !dX_f32 || !W_f16_buf || M <= 0 || T <= 0 || K <= 0) return;
+    const int nb_row = K / QK_K_BWD;
+    const auto * W_blk = reinterpret_cast<const sm80_block_q4_K *>(W_q4k_raw);
+    int chunk_m = (int)std::min<size_t>((size_t)M, std::max<size_t>(1, W_f16_buf_elems / (size_t)K));
+    chunk_m = std::min(chunk_m, 65535);
+    const float one = 1.0f;
+
+    for (int m0 = 0; m0 < M; m0 += chunk_m) {
+        const int mc = std::min(chunk_m, M - m0);
+        sm80_dequant_block_q4k_to_f16_kernel<<<dim3(nb_row, mc), 256, 0, stream>>>(
+            W_blk + (int64_t)m0 * nb_row, W_f16_buf, mc, K, nb_row);
+        // Row-major dX[T, K] += dY[T, M] @ W[M, K] -> col-major dX[K, T] += W_chunk[K, mc] @ dY_chunk[mc, T]
+        const float beta = (add_to_out || m0 > 0) ? 1.0f : 0.0f;
+        const cublasStatus_t st = cublasGemmEx(
+            handle, CUBLAS_OP_N, CUBLAS_OP_N,
+            K, T, mc,
+            &one,
+            W_f16_buf,   CUDA_R_16F, K,
+            dY_f16 + m0, CUDA_R_16F, M,
+            &beta,
+            dX_f32,      CUDA_R_32F, K,
+            CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+        if (st != CUBLAS_STATUS_SUCCESS) {
+            fprintf(stderr, "cuBLAS error (%d) at sm80_q4k_bwd_dx_f16 (T=%d M=%d K=%d m0=%d) last_cuda='%s'\n",
+                    (int)st, T, M, K, m0, cudaGetErrorString(cudaGetLastError()));
+        }
+    }
 }

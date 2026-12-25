@@ -594,13 +594,24 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     if (rl_exact_mode != 1 && ggml_cuda_sm121_bf16p12_try_mul_mat(ctx, src0, src1, dst)) {
         return false;
     }
-    // Fast zero-cast multi-CTA dense FP16 LoRA_A (ne01 = rank <= 64, K >= 256, N_tok <= 32):
-    // replaces 1-CTA mul_mat_f / convert_unary+cuBLAS+splitKreduce with full-GPU vectorized F16xF32 GEMM!
+    // Fast zero-cast multi-CTA dense FP16 LoRA_A (ne01 = rank <= 64, K >= 256, N_tok <= 64 on Volta / <= 2048 WMMA on cc >= 800):
+    // replaces 1-CTA mul_mat_f / convert_unary+cuBLAS+splitKreduce with full-GPU vectorized/WMMA F16xF32 GEMM!
     if (rl_exact_mode != 1 && !scale_fold
             && src0->type == GGML_TYPE_F16 && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32
             && ne2 == 1 && ne3 == 1 && ne12 == 1 && ne13 == 1
-            && ne01 <= 64 && ne00 >= 256 && ne11 <= 64
+            && ne01 <= 64 && ne00 >= 256 && (ne11 <= 64 || (cc >= GGML_CUDA_CC_AMPERE && ne11 <= 2048))
             && ggml_is_contiguous(src0) && ggml_is_contiguous(src1) && ggml_is_contiguous(dst)) {
+        ggml_cuda_pool_alloc<float> lora_sk_ws(ctx.pool());
+        int sk_sm80 = 1;
+        if (cc >= GGML_CUDA_CC_AMPERE && ne11 >= 1 && (ne00 & 63) == 0) {
+            const int nsm      = ggml_cuda_info().devices[ctx.device].nsm;
+            const int tiles_mn = (int)(((ne01 + 31) / 32) * ((ne11 + 31) / 32));
+            const int max_sk   = std::min<int>(32, (int)(ne00 / 256)); // >= 256 K-elems per CTA
+            if (max_sk > 1 && tiles_mn < nsm) {
+                sk_sm80 = std::min<int>(max_sk, std::max<int>(2, (nsm + tiles_mn - 1) / std::max(1, tiles_mn)));
+                lora_sk_ws.alloc((size_t)sk_sm80 * (size_t)ne01 * (size_t)ne11);
+            }
+        }
         nemochonk_fast_dense_lora_a_f16(
             reinterpret_cast<const half *>(src0->data),
             reinterpret_cast<const float *>(src1->data),
@@ -609,7 +620,10 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
             (int64_t)(src0->nb[1] / sizeof(half)),
             (int64_t)(src1->nb[1] / sizeof(float)),
             (int64_t)(dst->nb[1]  / sizeof(float)),
-            ctx.stream());
+            ctx.stream(),
+            src1,
+            lora_sk_ws.ptr,
+            sk_sm80);
         return false;
     }
     if (!use_mmq_few && !volta_bf16_tc && !rl_exact_f16_cublas && ggml_cuda_should_use_mmvf(src0, src1->type, dst->type, cc, warp_size, ne11, /*mul_mat_id =*/ false, ne12*ne13)) {

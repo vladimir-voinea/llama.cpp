@@ -95,16 +95,19 @@ void nemochonk_fast_f16_mm_id_scale_add(
     int64_t s1, int64_t s2,
     cudaStream_t stream);
 
-// Fast zero-cast multi-CTA dense FP16 LoRA_A: Y[M<=64, N<=32] = W_f16[K, M] @ X_f32[K, N]
+// Fast zero-cast multi-CTA dense FP16 LoRA_A: Y[M<=64, N<=2048] = W_f16[K, M] @ X_f32[K, N]
 void nemochonk_fast_dense_lora_a_f16(
     const half * W_f16,
     const float * X_f32,
     float * Y_f32,
     int K, int M, int N,
     int64_t stride_w, int64_t stride_x, int64_t stride_y,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    const void * src1_tensor = nullptr,
+    float * sk_ws = nullptr,
+    int sk_override = 0);
 
-// Fused dense FP16 LoRA_B + SCALE + ADD: dst[M, N<=32] = res[M, N] + scale * (W_f16[K<=64, M] @ A_f32[K, N])
+// Fused dense FP16 LoRA_B + SCALE + ADD: dst[M, N<=2048] = res[M, N] + scale * (W_f16[K<=64, M] @ A_f32[K, N])
 void nemochonk_fast_dense_lora_b_scale_add(
     const half * W_f16,
     const float * A_f32,

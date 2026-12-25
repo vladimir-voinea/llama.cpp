@@ -88,12 +88,17 @@ struct llama_context {
 
     void  set_rl_capture_lse(bool enable) { rl_capture_lse = enable; }
     bool  get_rl_capture_lse() const      { return rl_capture_lse; }
+    void  set_rl_skip_host_logits(bool enable) { rl_skip_host_logits = enable; }
+    bool  get_rl_skip_host_logits() const      { return rl_skip_host_logits; }
     float get_rl_lse_ith    (int32_t i);
     float get_rl_lp_pol_ith (int32_t i, llama_token tok);
     bool  eval_rl_target_logprobs(const int32_t * batch_idxs, const llama_token * tgt_toks, int32_t n_queries, float * lp_out);
+    bool  eval_rl_gpu_sample(const int32_t * batch_idxs, const llama_rl_gpu_sample_req * reqs, int32_t n_queries, llama_rl_gpu_sample_out * outs);
     bool  rl_baton_step(const llama_rl_baton_episode * episodes, int32_t n_episodes, const llama_rl_baton_step_cfg * cfg, llama_rl_baton_step_result * out);
     bool  rl_baton_fd_check(const llama_rl_baton_episode * ep, int32_t leg_len, float fd_eps, llama_rl_baton_fd_result * out);
     bool  rl_baton_export_grads_gguf(const char * path_out, double * out_grad_norm, int32_t * out_found_inf, int32_t * out_n_tensors, char * err_buf, size_t err_cap);
+    void  suspend_for_rl_baton();
+    void  resume_after_rl_baton();
 
     float * get_embeddings();
     float * get_embeddings_ith(int32_t i);
@@ -309,7 +314,7 @@ public:
     bool set_sampler(llama_seq_id seq_id, llama_sampler * sampler);
 
 private:
-    llm_graph_result * get_gf_res_prev();
+    llm_graph_result * get_gf_res_prev(const llama_ubatch & ubatch);
 
     llm_graph_params graph_params(
                         llm_graph_result * res,
@@ -418,6 +423,8 @@ private:
 
     // RL full-vocab LSE capture (Volta Baton RL M1)
     bool                 rl_capture_lse         = false;
+    bool                 rl_skip_host_logits    = false;
+    bool                 rl_logits_on_host      = true;
     std::vector<float>   rl_lse;
     std::vector<int32_t> rl_row_to_dev;
     ggml_tensor *        rl_last_t_logits       = nullptr;
@@ -505,8 +512,8 @@ private:
     std::vector<ggml_backend_buffer_type_t> backend_buft;
     std::vector<size_t>                     backend_buf_exp_size; // expected buffer sizes
 
-    // Separate arenas give batches with and without outputs distinct CUDA graph cache keys.
-    std::array<llm_graph_result_ptr, 2> gf_res_prev;
+    // Separate arenas give batches with/without outputs and embd-injection batches distinct CUDA graph cache keys.
+    std::array<llm_graph_result_ptr, 3> gf_res_prev;
     llm_graph_result_ptr gf_res_reserve;
 
     llm_graph_result * gf_res_prev_active = nullptr;

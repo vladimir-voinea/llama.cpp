@@ -77,7 +77,12 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
 
     // note: the SWA cache is always padded to 256 for performance
     //       https://github.com/ggml-org/llama.cpp/issues/17037
-    uint32_t size_swa = GGML_PAD(std::min(size_base, hparams.n_swa*(unified ? n_seq_max : 1) + n_ubatch), 256);
+    //       Include a per-sequence speculative rollback cushion (default 64 tokens)
+    //       so draft token rejection (DFlash-2 / MTP seq_rm) never overwrites active
+    //       trailing SWA cells and triggers multi-turn checkpoint re-prefills.
+    const char * env_swa_pad = getenv("LLAMA_SWA_ROLLBACK_PAD");
+    const uint32_t swa_rollback_pad = env_swa_pad ? (uint32_t) std::max(0, atoi(env_swa_pad)) : 64;
+    uint32_t size_swa = GGML_PAD(std::min(size_base, (hparams.n_swa + swa_rollback_pad)*(unified ? n_seq_max : 1) + n_ubatch), 256);
 
     // when using full-size SWA cache, we set the SWA cache size to be equal to the base cache size
     if (swa_full) {
