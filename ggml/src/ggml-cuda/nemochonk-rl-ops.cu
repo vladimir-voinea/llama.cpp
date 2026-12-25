@@ -662,9 +662,11 @@ static __global__ void __launch_bounds__(256) k_nemochonk_fast_dense_lora_a_f16_
     }
 }
 
-// Fused dense FP16 LoRA_B + SCALE + ADD for K == 32 (8 lanes/row, 4 rows/warp, 16 rows/CTA -> 256B coalesced W reads!)
+// Fused dense FP16 LoRA_B + SCALE + ADD for K == 32:
+// 64 rows/CTA (64 threads = 2 warps): coalesced uint4 (16B) W loads into bank-conflict-free SMEM,
+// SMEM broadcast of sA[j][0..31], 0 warp shuffles, and 100% active 256B coalesced res/dst transactions!
 template <int M_MAX>
-static __global__ void __launch_bounds__(128) k_nemochonk_fast_dense_lora_b32_scale_add(
+static __global__ void __launch_bounds__(64, 8) k_nemochonk_fast_dense_lora_b32_scale_add(
         const half  * __restrict__ W,
         const float * __restrict__ A,
         const float * __restrict__ res,
@@ -672,40 +674,182 @@ static __global__ void __launch_bounds__(128) k_nemochonk_fast_dense_lora_b32_sc
         float scale,
         int M, int N,
         int64_t stride_w, int64_t stride_a, int64_t stride_res, int64_t stride_dst) {
-    const int lane = threadIdx.x; // 0..31
-    const int warp = threadIdx.y; // 0..3
-    const int tid  = (warp << 5) | lane;
+    const int tid = threadIdx.x; // 0..63
 
-    __shared__ float sA[M_MAX][32];
+    __shared__ float    sA[M_MAX][32];
+    __shared__ uint32_t sW[64][20]; // 16 half2s + 4 pad (16B aligned & bank-conflict-free)
+
     const int total_a = N * 32;
-    for (int idx = tid; idx < total_a; idx += 128) {
+    for (int idx = tid; idx < total_a; idx += 64) {
         const int j = idx >> 5;
         const int k = idx & 31;
         sA[j][k] = scale * __ldg(&A[int64_t(j) * stride_a + k]);
     }
+
+    const int row_base = blockIdx.x * 64;
+#pragma unroll
+    for (int t = 0; t < 4; ++t) {
+        const int idx   = (t << 6) + tid; // 0..255
+        const int r_loc = idx >> 2;       // 0..63
+        const int h2_0  = (idx & 3) << 2; // 0, 4, 8, 12
+        const int row_g = row_base + r_loc;
+        const uint4 raw = (row_g < M)
+            ? __ldg(reinterpret_cast<const uint4 *>(W + int64_t(row_g) * stride_w + (h2_0 << 1)))
+            : make_uint4(0u, 0u, 0u, 0u);
+        *reinterpret_cast<uint4 *>(&sW[r_loc][h2_0]) = raw;
+    }
     __syncthreads();
 
-    const int sub = lane & 7;
-    const int row = blockIdx.x * 16 + warp * 4 + (lane >> 3);
+    const int row = row_base + tid;
     if (row >= M) return;
 
-    const int k0 = sub << 2;
-    const uint2 raw = __ldg(reinterpret_cast<const uint2 *>(W + int64_t(row) * stride_w + k0));
-    const float2 w01 = __half22float2(*reinterpret_cast<const half2 *>(&raw.x));
-    const float2 w23 = __half22float2(*reinterpret_cast<const half2 *>(&raw.y));
+    float wreg[32];
+#pragma unroll
+    for (int g = 0; g < 4; ++g) {
+        const uint4 u = *reinterpret_cast<const uint4 *>(&sW[tid][g << 2]);
+        const float2 f0 = __half22float2(*reinterpret_cast<const half2 *>(&u.x));
+        const float2 f1 = __half22float2(*reinterpret_cast<const half2 *>(&u.y));
+        const float2 f2 = __half22float2(*reinterpret_cast<const half2 *>(&u.z));
+        const float2 f3 = __half22float2(*reinterpret_cast<const half2 *>(&u.w));
+        wreg[g * 8 + 0] = f0.x; wreg[g * 8 + 1] = f0.y;
+        wreg[g * 8 + 2] = f1.x; wreg[g * 8 + 3] = f1.y;
+        wreg[g * 8 + 4] = f2.x; wreg[g * 8 + 5] = f2.y;
+        wreg[g * 8 + 6] = f3.x; wreg[g * 8 + 7] = f3.y;
+    }
 
     for (int j = 0; j < N; ++j) {
-        float sum = fmaf(w01.x, sA[j][k0 + 0],
-                    fmaf(w01.y, sA[j][k0 + 1],
-                    fmaf(w23.x, sA[j][k0 + 2],
-                         w23.y * sA[j][k0 + 3])));
-        sum += __shfl_xor_sync(0xFFFFFFFFu, sum, 4);
-        sum += __shfl_xor_sync(0xFFFFFFFFu, sum, 2);
-        sum += __shfl_xor_sync(0xFFFFFFFFu, sum, 1);
-        if (sub == 0) {
-            const float rv = __ldg(&res[int64_t(j) * stride_res + row]);
-            dst[int64_t(j) * stride_dst + row] = rv + sum;
+        float sum = 0.0f;
+#pragma unroll
+        for (int k = 0; k < 32; ++k) {
+            sum = fmaf(wreg[k], sA[j][k], sum);
         }
+        const float rv = __ldg(&res[int64_t(j) * stride_res + row]);
+        dst[int64_t(j) * stride_dst + row] = rv + sum;
+    }
+}
+
+static __global__ void __launch_bounds__(256) k_nemochonk_mhc3_read_rmsnorm(
+        const float * __restrict__ w_read,
+        const float * __restrict__ streams,
+        const float * __restrict__ norm_w,
+        float       * __restrict__ dst,
+        int D, float eps) {
+    const int col  = blockIdx.x;
+    const int tid  = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+
+    extern __shared__ float smem[];
+    float * s_v   = smem;         // [D]
+    float * s_red = smem + D;     // [8]
+
+    const float w0 = __ldg(&w_read[0]);
+    const float w1 = __ldg(&w_read[1]);
+    const float w2 = __ldg(&w_read[2]);
+
+    const float * s_col = streams + size_t(col) * size_t(D) * 3;
+    float *       d_col = dst     + size_t(col) * size_t(D);
+
+    const int n4 = D >> 2;
+    float sq = 0.0f;
+    for (int i4 = tid; i4 < n4; i4 += 256) {
+        const float4 * sp = reinterpret_cast<const float4 *>(s_col + i4 * 12);
+        const float4 f0 = __ldg(&sp[0]);
+        const float4 f1 = __ldg(&sp[1]);
+        const float4 f2 = __ldg(&sp[2]);
+        const float v0 = fmaf(w2, f0.z, fmaf(w1, f0.y, w0 * f0.x));
+        const float v1 = fmaf(w2, f1.y, fmaf(w1, f1.x, w0 * f0.w));
+        const float v2 = fmaf(w2, f2.x, fmaf(w1, f1.w, w0 * f1.z));
+        const float v3 = fmaf(w2, f2.w, fmaf(w1, f2.z, w0 * f2.y));
+        *reinterpret_cast<float4 *>(&s_v[i4 << 2]) = make_float4(v0, v1, v2, v3);
+        sq = fmaf(v0, v0, sq);
+        sq = fmaf(v1, v1, sq);
+        sq = fmaf(v2, v2, sq);
+        sq = fmaf(v3, v3, sq);
+    }
+
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        sq += __shfl_xor_sync(0xFFFFFFFFu, sq, off);
+    }
+    if (lane == 0) {
+        s_red[warp] = sq;
+    }
+    __syncthreads();
+
+    if (warp == 0) {
+        float v = (lane < 8) ? s_red[lane] : 0.0f;
+        v += __shfl_xor_sync(0xFFFFFFFFu, v, 4);
+        v += __shfl_xor_sync(0xFFFFFFFFu, v, 2);
+        v += __shfl_xor_sync(0xFFFFFFFFu, v, 1);
+        if (lane == 0) {
+            s_red[0] = rsqrtf(v / float(D) + eps);
+        }
+    }
+    __syncthreads();
+
+    const float inv_rms = s_red[0];
+    const float4 * nw4  = reinterpret_cast<const float4 *>(norm_w);
+    const float4 * sv4  = reinterpret_cast<const float4 *>(s_v);
+    float4       * dst4 = reinterpret_cast<float4 *>(d_col);
+    for (int i4 = tid; i4 < n4; i4 += 256) {
+        const float4 vv = sv4[i4];
+        const float4 nw = __ldg(&nw4[i4]);
+        dst4[i4] = make_float4(
+            (vv.x * inv_rms) * nw.x,
+            (vv.y * inv_rms) * nw.y,
+            (vv.z * inv_rms) * nw.z,
+            (vv.w * inv_rms) * nw.w);
+    }
+}
+
+static __global__ void __launch_bounds__(256) k_nemochonk_mhc3_write(
+        const float * __restrict__ mix,
+        const float *       streams,
+        const float * __restrict__ w_write,
+        const float * __restrict__ update,
+        float       *       dst,
+        int64_t n4_tot) {
+    const float m00 = __ldg(&mix[0]), m01 = __ldg(&mix[1]), m02 = __ldg(&mix[2]);
+    const float m10 = __ldg(&mix[3]), m11 = __ldg(&mix[4]), m12 = __ldg(&mix[5]);
+    const float m20 = __ldg(&mix[6]), m21 = __ldg(&mix[7]), m22 = __ldg(&mix[8]);
+    const float ww0 = __ldg(&w_write[0]);
+    const float ww1 = __ldg(&w_write[1]);
+    const float ww2 = __ldg(&w_write[2]);
+
+    const int64_t stride = int64_t(gridDim.x) * 256;
+    for (int64_t i4 = int64_t(blockIdx.x) * 256 + threadIdx.x; i4 < n4_tot; i4 += stride) {
+        const float4 * sp = reinterpret_cast<const float4 *>(streams + i4 * 12);
+        const float4 f0 = sp[0];
+        const float4 f1 = sp[1];
+        const float4 f2 = sp[2];
+        const float4 u4 = __ldg(reinterpret_cast<const float4 *>(update + i4 * 4));
+
+        const float s0_0 = f0.x, s0_1 = f0.y, s0_2 = f0.z;
+        const float s1_0 = f0.w, s1_1 = f1.x, s1_2 = f1.y;
+        const float s2_0 = f1.z, s2_1 = f1.w, s2_2 = f2.x;
+        const float s3_0 = f2.y, s3_1 = f2.z, s3_2 = f2.w;
+
+        const float4 o0 = make_float4(
+            fmaf(ww0, u4.x, fmaf(m02, s0_2, fmaf(m01, s0_1, m00 * s0_0))),
+            fmaf(ww1, u4.x, fmaf(m12, s0_2, fmaf(m11, s0_1, m10 * s0_0))),
+            fmaf(ww2, u4.x, fmaf(m22, s0_2, fmaf(m21, s0_1, m20 * s0_0))),
+            fmaf(ww0, u4.y, fmaf(m02, s1_2, fmaf(m01, s1_1, m00 * s1_0))));
+        const float4 o1 = make_float4(
+            fmaf(ww1, u4.y, fmaf(m12, s1_2, fmaf(m11, s1_1, m10 * s1_0))),
+            fmaf(ww2, u4.y, fmaf(m22, s1_2, fmaf(m21, s1_1, m20 * s1_0))),
+            fmaf(ww0, u4.z, fmaf(m02, s2_2, fmaf(m01, s2_1, m00 * s2_0))),
+            fmaf(ww1, u4.z, fmaf(m12, s2_2, fmaf(m11, s2_1, m10 * s2_0))));
+        const float4 o2 = make_float4(
+            fmaf(ww2, u4.z, fmaf(m22, s2_2, fmaf(m21, s2_1, m20 * s2_0))),
+            fmaf(ww0, u4.w, fmaf(m02, s3_2, fmaf(m01, s3_1, m00 * s3_0))),
+            fmaf(ww1, u4.w, fmaf(m12, s3_2, fmaf(m11, s3_1, m10 * s3_0))),
+            fmaf(ww2, u4.w, fmaf(m22, s3_2, fmaf(m21, s3_1, m20 * s3_0))));
+
+        float4 * dp = reinterpret_cast<float4 *>(dst + i4 * 12);
+        dp[0] = o0;
+        dp[1] = o1;
+        dp[2] = o2;
     }
 }
 
@@ -1212,9 +1356,9 @@ void nemochonk_fast_dense_lora_b_scale_add(
         int64_t stride_w, int64_t stride_a, int64_t stride_res, int64_t stride_dst,
         cudaStream_t stream) {
     if (M <= 0 || N <= 0 || K <= 0) return;
-    if (K == 32 && ((stride_w & 3) == 0) && ((((uintptr_t) W_f16) & 7u) == 0)) {
-        const dim3 block(32, 4, 1);
-        const dim3 grid((unsigned int)((M + 15) / 16), 1, 1);
+    if (K == 32 && ((stride_w & 7) == 0) && ((((uintptr_t) W_f16) & 15u) == 0)) {
+        const dim3 block(64, 1, 1);
+        const dim3 grid((unsigned int)((M + 63) / 64), 1, 1);
         if (N <= 8) {
             k_nemochonk_fast_dense_lora_b32_scale_add<8><<<grid, block, 0, stream>>>(
                 W_f16, A_f32, res_f32, dst_f32, scale, M, N, stride_w, stride_a, stride_res, stride_dst);
@@ -1251,6 +1395,34 @@ void nemochonk_fast_dense_lora_b_scale_add(
         k_nemochonk_fast_dense_lora_b_generic_scale_add<64><<<grid, block, 0, stream>>>(
             W_f16, A_f32, res_f32, dst_f32, scale, K, M, N, stride_w, stride_a, stride_res, stride_dst);
     }
+}
+
+void nemochonk_fast_mhc3_read_rmsnorm(
+        const float * w_read,
+        const float * streams,
+        const float * norm_w,
+        float * dst,
+        int D, int M, float eps,
+        cudaStream_t stream) {
+    if (D <= 0 || M <= 0) return;
+    const size_t smem_bytes = size_t(D + 8) * sizeof(float);
+    k_nemochonk_mhc3_read_rmsnorm<<<(unsigned int) M, 256, smem_bytes, stream>>>(
+        w_read, streams, norm_w, dst, D, eps);
+}
+
+void nemochonk_fast_mhc3_write(
+        const float * mix,
+        const float * streams,
+        const float * w_write,
+        const float * update,
+        float * dst,
+        int64_t N_tot,
+        cudaStream_t stream) {
+    if (N_tot <= 0) return;
+    const int64_t n4 = N_tot >> 2;
+    const unsigned int blocks = (unsigned int) std::min<int64_t>(384, (n4 + 255) / 256);
+    k_nemochonk_mhc3_write<<<blocks, 256, 0, stream>>>(
+        mix, streams, w_write, update, dst, n4);
 }
 
 void nemochonk_bwd_bf16_dx(

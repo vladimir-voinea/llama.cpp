@@ -115,6 +115,28 @@ void nemochonk_fast_dense_lora_b_scale_add(
     int64_t stride_w, int64_t stride_a, int64_t stride_res, int64_t stride_dst,
     cudaStream_t stream);
 
+// Fused 3-stream mHC read + RMSNorm + scale:
+//   v[d, m]   = sum_{s=0..2} w_read[s] * streams[s, m*D + d]
+//   dst[d, m] = (v[d, m] * rsqrt(mean_d(v^2) + eps)) * norm_w[d]
+void nemochonk_fast_mhc3_read_rmsnorm(
+    const float * w_read,
+    const float * streams,
+    const float * norm_w,
+    float * dst,
+    int D, int M, float eps,
+    cudaStream_t stream);
+
+// Fused 3-stream mHC write:
+//   dst[r, i] = (sum_{s=0..2} mix[r*3 + s] * streams[s, i]) + w_write[r] * update[i]
+void nemochonk_fast_mhc3_write(
+    const float * mix,
+    const float * streams,
+    const float * w_write,
+    const float * update,
+    float * dst,
+    int64_t N_tot,
+    cudaStream_t stream);
+
 // ---------------------------------------------------------------------------
 // Phase 3 M2: Backward Primitives for NemoChonk (BF16, MXFP4 MoE, ReLU^2, GDP r=3, mHC, DSA MQA)
 // ---------------------------------------------------------------------------

@@ -246,17 +246,27 @@ llama_model_nemochonk::graph::graph(const llm_graph_params & params) :
 
 ggml_tensor * llama_model_nemochonk::graph::build_trunk(llm_graph_input_mem_hybrid * inp) {
     auto * x = build_inp_embd(model.tok_embd);
+    if (!cparams.embeddings_layer_inp.empty() && cparams.embeddings_layer_inp[0]) {
+        res->t_layer_inp[0] = x;
+        cb(res->t_layer_inp[0], "layer_inp", 0);
+        ggml_build_forward_expand(gf, res->t_layer_inp[0]);
+    }
 
     const int64_t n_stream = hparams.dsv4_hc_mult;
     auto * streams = ggml_repeat_4d(ctx0, ggml_reshape_2d(ctx0, x, 1, n_embd*n_tokens), n_stream, n_embd*n_tokens, 1, 1);
+    ggml_build_forward_expand(gf, streams);
     auto read = [&](ggml_tensor * weights, ggml_tensor * norm, int il) {
         auto * sum = build_lora_mm(weights, streams);
-        return build_norm(ggml_reshape_2d(ctx0, sum, n_embd, n_tokens), norm, nullptr, LLM_NORM_RMS, il);
+        auto * out = build_norm(ggml_reshape_2d(ctx0, sum, n_embd, n_tokens), norm, nullptr, LLM_NORM_RMS, il);
+        ggml_build_forward_expand(gf, out);
+        return out;
     };
     auto write = [&](ggml_tensor * mix, ggml_tensor * weights, ggml_tensor * update) {
+        ggml_build_forward_expand(gf, update);
         auto * w = ggml_reshape_2d(ctx0, weights, 1, n_stream);
         auto * u = ggml_reshape_2d(ctx0, update, 1, n_embd*n_tokens);
         streams = ggml_add(ctx0, build_lora_mm(mix, streams), build_lora_mm(w, u));
+        ggml_build_forward_expand(gf, streams);
     };
 
     for (int il = 0; il < n_layer; ++il) {
@@ -286,6 +296,11 @@ ggml_tensor * llama_model_nemochonk::graph::build_trunk(llm_graph_input_mem_hybr
             write(l.hc_ffn_mix, l.hc_ffn_write, cur);
         }
         cb(streams, "l_out", il);
+        if ((size_t) (il + 1) < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il + 1]) {
+            res->t_layer_inp[il + 1] = ggml_reshape_2d(ctx0, build_lora_mm(model.hc_head_read, streams), n_embd, n_tokens);
+            cb(res->t_layer_inp[il + 1], "layer_inp", il + 1);
+            ggml_build_forward_expand(gf, res->t_layer_inp[il + 1]);
+        }
     }
     return read(model.hc_head_read, model.output_norm, -1);
 }

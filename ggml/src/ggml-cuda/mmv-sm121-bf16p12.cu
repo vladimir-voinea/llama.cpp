@@ -62,13 +62,32 @@ struct draft_q4_entry {
 };
 
 struct sm121_cache_state {
+    static constexpr size_t Y_SCRATCH_ELEMS = 64 * size_t(P12_MAX_NKB) * size_t(P12_CHUNK_K); // 64 x 16384 x 2B = 2.0 MiB
     std::mutex mu;
     std::unordered_map<const void *, bf16p12_entry> p12;
     std::unordered_map<const void *, draft_q4_entry> dq4;
+    uint16_t * y_scratch_16b[16] = {};
+
+    uint16_t * ensure_y_scratch(int dev, bool capturing) {
+        if (dev < 0 || dev >= 16) return nullptr;
+        if (y_scratch_16b[dev] != nullptr) return y_scratch_16b[dev];
+        if (capturing) return nullptr;
+        std::lock_guard<std::mutex> lk(mu);
+        if (y_scratch_16b[dev] == nullptr) {
+            uint16_t * ptr = nullptr;
+            if (cudaMalloc(&ptr, Y_SCRATCH_ELEMS * sizeof(uint16_t)) == cudaSuccess) {
+                y_scratch_16b[dev] = ptr;
+            }
+        }
+        return y_scratch_16b[dev];
+    }
 
     ~sm121_cache_state() {
         for (auto & kv : p12) { kv.second.free_all(); }
         for (auto & kv : dq4) { kv.second.free_all(); }
+        for (int d = 0; d < 16; ++d) {
+            if (y_scratch_16b[d]) { cudaFree(y_scratch_16b[d]); y_scratch_16b[d] = nullptr; }
+        }
     }
 };
 
@@ -889,11 +908,11 @@ static __global__ void k_bf16p12_tc_128B_16r(
 
     for (int c = 0; c < nkb; ++c) {
         const int k_base = c << 8;
-        for (int idx = tid; idx < BM_TILE * 64; idx += 128) {
-            const int j  = idx >> 6;
-            const int k4 = (idx & 63) << 2;
-            if (j < ncols_dst) {
-                if constexpr (std::is_same_v<T_y, float>) {
+        if constexpr (std::is_same_v<T_y, float>) {
+            for (int idx = tid; idx < BM_TILE * 64; idx += 128) {
+                const int j  = idx >> 6;
+                const int k4 = (idx & 63) << 2;
+                if (j < ncols_dst) {
                     const float4 fv = __ldg(reinterpret_cast<const float4 *>(y + size_t(j) * size_t(stride_y) + k_base + k4));
                     const __nv_bfloat162 b01 = __float22bfloat162_rn(make_float2(fv.x, fv.y));
                     const __nv_bfloat162 b23 = __float22bfloat162_rn(make_float2(fv.z, fv.w));
@@ -901,10 +920,16 @@ static __global__ void k_bf16p12_tc_128B_16r(
                         *reinterpret_cast<const uint32_t *>(&b01),
                         *reinterpret_cast<const uint32_t *>(&b23));
                 } else {
-                    *reinterpret_cast<uint2 *>(&sm.tile.sX[j][k4]) = __ldg(reinterpret_cast<const uint2 *>(y + size_t(j) * size_t(stride_y) + k_base + k4));
+                    *reinterpret_cast<uint2 *>(&sm.tile.sX[j][k4]) = make_uint2(0u, 0u);
                 }
-            } else {
-                *reinterpret_cast<uint2 *>(&sm.tile.sX[j][k4]) = make_uint2(0u, 0u);
+            }
+        } else {
+            for (int idx = tid; idx < BM_TILE * 32; idx += 128) {
+                const int j  = idx >> 5;
+                const int k8 = (idx & 31) << 3;
+                *reinterpret_cast<uint4 *>(&sm.tile.sX[j][k8]) = (j < ncols_dst)
+                    ? __ldg(reinterpret_cast<const uint4 *>(y + size_t(j) * size_t(stride_y) + k_base + k8))
+                    : make_uint4(0u, 0u, 0u, 0u);
             }
         }
 
@@ -990,6 +1015,255 @@ static __global__ void k_bf16p12_tc_128B_16r(
 #endif
 }
 
+__launch_bounds__(256)
+static __global__ void k_p12_cvt_f32_to_bf16(
+        const float * __restrict__ src,
+        nv_bfloat16 * __restrict__ dst,
+        int ncols, int K, int64_t stride_src) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const int k8_per_col = K >> 3;
+    const int total_vec8 = ncols * k8_per_col;
+    for (int idx = blockIdx.x * 256 + threadIdx.x; idx < total_vec8; idx += gridDim.x * 256) {
+        const int col = idx / k8_per_col;
+        const int k8  = (idx - col * k8_per_col) << 3;
+        const float4 f0 = __ldg(reinterpret_cast<const float4 *>(src + size_t(col) * size_t(stride_src) + k8));
+        const float4 f1 = __ldg(reinterpret_cast<const float4 *>(src + size_t(col) * size_t(stride_src) + k8 + 4));
+        const __nv_bfloat162 b0 = __float22bfloat162_rn(make_float2(f0.x, f0.y));
+        const __nv_bfloat162 b1 = __float22bfloat162_rn(make_float2(f0.z, f0.w));
+        const __nv_bfloat162 b2 = __float22bfloat162_rn(make_float2(f1.x, f1.y));
+        const __nv_bfloat162 b3 = __float22bfloat162_rn(make_float2(f1.z, f1.w));
+        *reinterpret_cast<uint4 *>(dst + size_t(col) * size_t(K) + k8) = make_uint4(
+            *reinterpret_cast<const uint32_t *>(&b0),
+            *reinterpret_cast<const uint32_t *>(&b1),
+            *reinterpret_cast<const uint32_t *>(&b2),
+            *reinterpret_cast<const uint32_t *>(&b3));
+    }
+#else
+    GGML_UNUSED_VARS(src, dst, ncols, K, stride_src);
+#endif
+}
+
+__launch_bounds__(256)
+static __global__ void k_p12_cvt_f32_to_f16(
+        const float * __restrict__ src,
+        half        * __restrict__ dst,
+        int ncols, int K, int64_t stride_src) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const int k8_per_col = K >> 3;
+    const int total_vec8 = ncols * k8_per_col;
+    for (int idx = blockIdx.x * 256 + threadIdx.x; idx < total_vec8; idx += gridDim.x * 256) {
+        const int col = idx / k8_per_col;
+        const int k8  = (idx - col * k8_per_col) << 3;
+        const float4 f0 = __ldg(reinterpret_cast<const float4 *>(src + size_t(col) * size_t(stride_src) + k8));
+        const float4 f1 = __ldg(reinterpret_cast<const float4 *>(src + size_t(col) * size_t(stride_src) + k8 + 4));
+        const half2 h0 = __floats2half2_rn(f0.x, f0.y);
+        const half2 h1 = __floats2half2_rn(f0.z, f0.w);
+        const half2 h2 = __floats2half2_rn(f1.x, f1.y);
+        const half2 h3 = __floats2half2_rn(f1.z, f1.w);
+        *reinterpret_cast<uint4 *>(dst + size_t(col) * size_t(K) + k8) = make_uint4(
+            *reinterpret_cast<const uint32_t *>(&h0),
+            *reinterpret_cast<const uint32_t *>(&h1),
+            *reinterpret_cast<const uint32_t *>(&h2),
+            *reinterpret_cast<const uint32_t *>(&h3));
+    }
+#else
+    GGML_UNUSED_VARS(src, dst, ncols, K, stride_src);
+#endif
+}
+
+// 32-row 256-thread (8 warps = 2x16 row-groups x 4 K-warps) software-pipelined Tensor-Core BF16-Pack12 kernel:
+// - Shares sX[BM_TILE][264] across 32 rows (halving L2 y traffic vs 16r and saving 25.6 KB/SM SMEM at 2 CTAs/SM!)
+// - Prefetches BOTH next-chunk weights (pa, pb, ec) AND next-chunk pre-converted BF16 y (uint4) across MMA!
+// - Bit-for-bit identical IEEE-754 output to k_bf16p12_tc_128B_16r!
+template <typename T_dst, int BM_TILE, bool USE_COL_BASE>
+__launch_bounds__(256, 2)
+static __global__ void k_bf16p12_tc_128B_32r_256t(
+        const uint8_t     * __restrict__ plane_a,
+        const uint8_t     * __restrict__ plane_b,
+        const uint8_t     * __restrict__ ec,
+        const uint64_t    * __restrict__ row_conf,
+        const uint64_t    * __restrict__ esc_meta,
+        const uint32_t    * __restrict__ esc_list,
+        const uint8_t     * __restrict__ axis_base,
+        const nv_bfloat16 * __restrict__ y_bf16,
+        T_dst             * __restrict__ dst,
+        int64_t N, int64_t K, int32_t eb_scalar,
+        int ncols_dst, int64_t stride_y, int64_t stride_dst) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    constexpr int N_TILES = BM_TILE / 8;
+    const int lane  = threadIdx.x;
+    const int warp  = threadIdx.y;
+    const int tid   = (warp << 5) | lane;
+    const int r_grp = warp >> 2; // 0..1 (two 16-row groups)
+    const int k_wid = warp & 3;  // 0..3 (four 64-col K slices)
+    const int64_t r_block = int64_t(blockIdx.x) * 32;
+    if (r_block >= N) return;
+
+    __shared__ union {
+        struct {
+            uint16_t sX[BM_TILE][264];
+            uint16_t sW[32][264];
+        } tile;
+        float sOut[4][32][BM_TILE + 1];
+    } sm;
+    __shared__ uint64_t sConf[32];
+    __shared__ int32_t  sEb[32];
+
+    if (tid < 32) {
+        const int64_t r = r_block + tid;
+        if (r < N) {
+            sConf[tid] = __ldg(&row_conf[r]);
+            sEb[tid]   = (!USE_COL_BASE && axis_base != nullptr)
+                ? (int32_t(__ldg(&axis_base[r])) - 1)
+                : eb_scalar;
+        } else {
+            sConf[tid] = 0ULL;
+            sEb[tid]   = eb_scalar;
+        }
+    }
+    __syncthreads();
+
+    float acc[N_TILES][4];
+#pragma unroll
+    for (int nt = 0; nt < N_TILES; ++nt) acc[nt][0] = acc[nt][1] = acc[nt][2] = acc[nt][3] = 0.0f;
+
+    const int nkb    = int(K >> 8);
+    const int lane8  = lane << 3;
+    const int a_row  = (r_grp << 4) + (lane & 15);
+    const int a_col  = (lane >> 4) << 3;
+    const int b_row  = lane & 7;
+    const int b_col  = ((lane >> 3) & 1) << 3;
+    const int k_warp = k_wid << 6;
+
+    // Prologue: prefetch c=0 weights (4 rows/warp x 8 warps = 32 rows) + c=0 BF16 y (N_TILES uint4/thread)
+    uint2    pa[4];
+    uint32_t pb[4];
+    uint32_t ecv[4];
+    uint4    yx[N_TILES];
+#pragma unroll
+    for (int q = 0; q < 4; ++q) {
+        const int rl = (warp << 2) + q;
+        const int64_t r = r_block + rl;
+        if (r < N) {
+            pa[q]  = __ldg(reinterpret_cast<const uint2 *>(plane_a + size_t(r) * size_t(K)) + lane);
+            pb[q]  = __ldg(reinterpret_cast<const uint32_t *>(plane_b + size_t(r) * size_t(K >> 1)) + lane);
+            ecv[q] = uint32_t(__ldg(&ec[size_t(r) * size_t(nkb)]));
+        } else {
+            pa[q] = make_uint2(0u, 0u); pb[q] = 0u; ecv[q] = 0u;
+        }
+    }
+#pragma unroll
+    for (int xt = 0; xt < N_TILES; ++xt) {
+        const int idx = (xt << 8) + tid;
+        const int j   = idx >> 5;
+        const int k8  = (idx & 31) << 3;
+        yx[xt] = (j < ncols_dst)
+            ? __ldg(reinterpret_cast<const uint4 *>(y_bf16 + size_t(j) * size_t(stride_y) + k8))
+            : make_uint4(0u, 0u, 0u, 0u);
+    }
+
+    for (int c = 0; c < nkb; ++c) {
+        const int k_base = c << 8;
+#pragma unroll
+        for (int xt = 0; xt < N_TILES; ++xt) {
+            const int idx = (xt << 8) + tid;
+            const int j   = idx >> 5;
+            const int k8  = (idx & 31) << 3;
+            *reinterpret_cast<uint4 *>(&sm.tile.sX[j][k8]) = yx[xt];
+        }
+
+        uint2 cb_col = make_uint2(0u, 0u);
+        if constexpr (USE_COL_BASE) {
+            cb_col = __ldg(reinterpret_cast<const uint2 *>(axis_base + k_base) + lane);
+        }
+
+#pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            const int rl = (warp << 2) + q;
+            const int64_t r = r_block + rl;
+            if (r < N) {
+                *reinterpret_cast<uint4 *>(&sm.tile.sW[rl][lane8]) = p12_unpack_8x_bf16<USE_COL_BASE>(
+                    pa[q], pb[q], ecv[q], sEb[rl], cb_col,
+                    sConf[rl], c, r, nkb, lane, esc_meta, esc_list);
+            } else {
+                *reinterpret_cast<uint4 *>(&sm.tile.sW[rl][lane8]) = make_uint4(0u, 0u, 0u, 0u);
+            }
+        }
+        __syncthreads();
+
+        // Prefetch BOTH c+1 weights AND c+1 y_bf16 BEFORE running MMA on c!
+        if (c + 1 < nkb) {
+            const int kn = (c + 1) << 8;
+            const int cn = (c + 1) << 7;
+#pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                const int rl = (warp << 2) + q;
+                const int64_t r = r_block + rl;
+                if (r < N) {
+                    pa[q]  = __ldg(reinterpret_cast<const uint2 *>(plane_a + size_t(r) * size_t(K) + kn) + lane);
+                    pb[q]  = __ldg(reinterpret_cast<const uint32_t *>(plane_b + size_t(r) * size_t(K >> 1) + cn) + lane);
+                    ecv[q] = uint32_t(__ldg(&ec[size_t(r) * size_t(nkb) + (c + 1)]));
+                } else {
+                    pa[q] = make_uint2(0u, 0u); pb[q] = 0u; ecv[q] = 0u;
+                }
+            }
+#pragma unroll
+            for (int xt = 0; xt < N_TILES; ++xt) {
+                const int idx = (xt << 8) + tid;
+                const int j   = idx >> 5;
+                const int k8  = (idx & 31) << 3;
+                yx[xt] = (j < ncols_dst)
+                    ? __ldg(reinterpret_cast<const uint4 *>(y_bf16 + size_t(j) * size_t(stride_y) + kn + k8))
+                    : make_uint4(0u, 0u, 0u, 0u);
+            }
+        }
+
+#pragma unroll
+        for (int k16 = 0; k16 < 64; k16 += 16) {
+            uint32_t a0, a1, a2, a3;
+            p12_ldmatrix_x4(a0, a1, a2, a3, &sm.tile.sW[a_row][k_warp + k16 + a_col]);
+#pragma unroll
+            for (int nt = 0; nt < N_TILES; ++nt) {
+                uint32_t b0, b1;
+                p12_ldmatrix_x2(b0, b1, &sm.tile.sX[nt * 8 + b_row][k_warp + k16 + b_col]);
+                p12_mma_m16n8k16_bf16(acc[nt][0], acc[nt][1], acc[nt][2], acc[nt][3], a0, a1, a2, a3, b0, b1);
+            }
+        }
+        __syncthreads();
+    }
+
+    const int g   = lane >> 2;
+    const int t2  = (lane & 3) << 1;
+    const int r16 = r_grp << 4;
+#pragma unroll
+    for (int nt = 0; nt < N_TILES; ++nt) {
+        const int c0 = nt * 8 + t2;
+        sm.sOut[k_wid][r16 + g + 0][c0 + 0] = acc[nt][0];
+        sm.sOut[k_wid][r16 + g + 0][c0 + 1] = acc[nt][1];
+        sm.sOut[k_wid][r16 + g + 8][c0 + 0] = acc[nt][2];
+        sm.sOut[k_wid][r16 + g + 8][c0 + 1] = acc[nt][3];
+    }
+    __syncthreads();
+
+    const int total_out = 32 * ncols_dst;
+    for (int idx = tid; idx < total_out; idx += 256) {
+        const int col = idx >> 5;
+        const int rl  = idx & 31;
+        const int64_t r = r_block + rl;
+        if (r < N) {
+            const float v = sm.sOut[0][rl][col] + sm.sOut[1][rl][col] + sm.sOut[2][rl][col] + sm.sOut[3][rl][col];
+            if constexpr (std::is_same_v<T_dst, float>) {
+                dst[size_t(col) * size_t(stride_dst) + size_t(r)] = v;
+            } else {
+                reinterpret_cast<uint16_t *>(dst)[size_t(col) * size_t(stride_dst) + size_t(r)] = float_to_bf16_bits(v);
+            }
+        }
+    }
+#else
+    GGML_UNUSED_VARS(plane_a, plane_b, ec, row_conf, esc_meta, esc_list, axis_base, y_bf16, dst, N, K, eb_scalar, ncols_dst, stride_y, stride_dst);
+#endif
+}
+
 template <typename T_y, typename T_dst, bool USE_COL_BASE>
 static void launch_bf16p12_gemv_mode(
         const bf16p12_entry & e,
@@ -1012,6 +1286,31 @@ static void launch_bf16p12_gemv_mode(
         }
 #undef LAUNCH_P12
         return;
+    }
+
+    if constexpr (std::is_same_v<T_y, nv_bfloat16>) {
+        if (e.N >= 3072 && ncols_dst <= 32) {
+            const dim3 block32(32, 8, 1);
+            const dim3 grid32((unsigned int)((e.N + 31) / 32), 1, 1);
+            if (ncols_dst <= 8) {
+                k_bf16p12_tc_128B_32r_256t<T_dst, 8, USE_COL_BASE><<<grid32, block32, 0, stream>>>(
+                    e.plane_a, e.plane_b, e.ec, e.row_conf, e.esc_meta, e.esc_list, e.axis_base,
+                    y, dst, e.N, e.K, e.eb, ncols_dst, stride_y, stride_dst);
+            } else if (ncols_dst <= 16) {
+                k_bf16p12_tc_128B_32r_256t<T_dst, 16, USE_COL_BASE><<<grid32, block32, 0, stream>>>(
+                    e.plane_a, e.plane_b, e.ec, e.row_conf, e.esc_meta, e.esc_list, e.axis_base,
+                    y, dst, e.N, e.K, e.eb, ncols_dst, stride_y, stride_dst);
+            } else if (ncols_dst <= 24) {
+                k_bf16p12_tc_128B_32r_256t<T_dst, 24, USE_COL_BASE><<<grid32, block32, 0, stream>>>(
+                    e.plane_a, e.plane_b, e.ec, e.row_conf, e.esc_meta, e.esc_list, e.axis_base,
+                    y, dst, e.N, e.K, e.eb, ncols_dst, stride_y, stride_dst);
+            } else {
+                k_bf16p12_tc_128B_32r_256t<T_dst, 32, USE_COL_BASE><<<grid32, block32, 0, stream>>>(
+                    e.plane_a, e.plane_b, e.ec, e.row_conf, e.esc_meta, e.esc_list, e.axis_base,
+                    y, dst, e.N, e.K, e.eb, ncols_dst, stride_y, stride_dst);
+            }
+            return;
+        }
     }
 
     const dim3 block_tc(32, 4, 1);
@@ -1464,12 +1763,203 @@ static __global__ void k_draft_q4_tc_16r(
 #endif
 }
 
+// 32-row 256-thread software-pipelined Tensor-Core FP16 Draft Q4_G64 GEMM for M = 5..16
+template <typename T_dst, int BM_TILE>
+__launch_bounds__(256, 2)
+static __global__ void k_draft_q4_tc_32r_256t(
+        const uint32_t * __restrict__ q_packed,
+        const half2    * __restrict__ sz,
+        const half     * __restrict__ y_f16,
+        T_dst          * __restrict__ dst,
+        int64_t N, int64_t K,
+        int ncols_dst, int64_t stride_y, int64_t stride_dst) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    constexpr int N_TILES = BM_TILE / 8;
+    const int lane  = threadIdx.x;
+    const int warp  = threadIdx.y;
+    const int tid   = (warp << 5) | lane;
+    const int r_grp = warp >> 2;
+    const int k_wid = warp & 3;
+    const int64_t r_block = int64_t(blockIdx.x) * 32;
+    if (r_block >= N) return;
+
+    __shared__ union {
+        struct {
+            half sX[BM_TILE][264];
+            half sW[32][264];
+        } tile;
+        float sOut[4][32][BM_TILE + 1];
+    } sm;
+
+    float acc[N_TILES][4];
+#pragma unroll
+    for (int nt = 0; nt < N_TILES; ++nt) acc[nt][0] = acc[nt][1] = acc[nt][2] = acc[nt][3] = 0.0f;
+
+    const int nkb          = int(K >> 8);
+    const int lane8        = lane << 3;
+    const int grp_in_chunk = lane >> 3;
+    const int a_row        = (r_grp << 4) + (lane & 15);
+    const int a_col        = (lane >> 4) << 3;
+    const int b_row        = lane & 7;
+    const int b_col        = ((lane >> 3) & 1) << 3;
+    const int k_warp       = k_wid << 6;
+    const half2 c_sub      = __floats2half2_rn(-1024.0f, -1024.0f);
+
+    uint32_t qw[4];
+    half2    szh[4];
+    uint4    yx[N_TILES];
+#pragma unroll
+    for (int q = 0; q < 4; ++q) {
+        const int64_t r = r_block + (warp << 2) + q;
+        if (r < N) {
+            qw[q]  = __ldg(&q_packed[size_t(r) * size_t(K >> 3) + lane]);
+            szh[q] = __ldg(&sz[size_t(r) * size_t(K >> 6) + grp_in_chunk]);
+        } else {
+            qw[q]  = 0u;
+            szh[q] = __float2half2_rn(0.0f);
+        }
+    }
+#pragma unroll
+    for (int xt = 0; xt < N_TILES; ++xt) {
+        const int idx = (xt << 8) + tid;
+        const int j   = idx >> 5;
+        const int k8  = (idx & 31) << 3;
+        yx[xt] = (j < ncols_dst)
+            ? __ldg(reinterpret_cast<const uint4 *>(y_f16 + size_t(j) * size_t(stride_y) + k8))
+            : make_uint4(0u, 0u, 0u, 0u);
+    }
+
+    for (int c = 0; c < nkb; ++c) {
+#pragma unroll
+        for (int xt = 0; xt < N_TILES; ++xt) {
+            const int idx = (xt << 8) + tid;
+            const int j   = idx >> 5;
+            const int k8  = (idx & 31) << 3;
+            *reinterpret_cast<uint4 *>(&sm.tile.sX[j][k8]) = yx[xt];
+        }
+#pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            const int rl = (warp << 2) + q;
+            const int64_t r = r_block + rl;
+            if (r < N) {
+                const half2 s_h2  = __half2half2(__low2half(szh[q]));
+                const half2 z_adj = __hfma2(c_sub, s_h2, __half2half2(__high2half(szh[q])));
+                uint32_t u0 = ((qw[q] & 0x0000000Fu) | ((qw[q] & 0x000000F0u) << 12)) | 0x64006400u;
+                uint32_t u1 = (((qw[q] >>  8) & 0x0000000Fu) | (((qw[q] >>  8) & 0x000000F0u) << 12)) | 0x64006400u;
+                uint32_t u2 = (((qw[q] >> 16) & 0x0000000Fu) | (((qw[q] >> 16) & 0x000000F0u) << 12)) | 0x64006400u;
+                uint32_t u3 = (((qw[q] >> 24) & 0x0000000Fu) | (((qw[q] >> 24) & 0x000000F0u) << 12)) | 0x64006400u;
+                const half2 w0 = __hfma2(*reinterpret_cast<half2 *>(&u0), s_h2, z_adj);
+                const half2 w1 = __hfma2(*reinterpret_cast<half2 *>(&u1), s_h2, z_adj);
+                const half2 w2 = __hfma2(*reinterpret_cast<half2 *>(&u2), s_h2, z_adj);
+                const half2 w3 = __hfma2(*reinterpret_cast<half2 *>(&u3), s_h2, z_adj);
+                uint4 pack;
+                pack.x = *reinterpret_cast<const uint32_t *>(&w0);
+                pack.y = *reinterpret_cast<const uint32_t *>(&w1);
+                pack.z = *reinterpret_cast<const uint32_t *>(&w2);
+                pack.w = *reinterpret_cast<const uint32_t *>(&w3);
+                *reinterpret_cast<uint4 *>(&sm.tile.sW[rl][lane8]) = pack;
+            } else {
+                *reinterpret_cast<uint4 *>(&sm.tile.sW[rl][lane8]) = make_uint4(0u, 0u, 0u, 0u);
+            }
+        }
+        __syncthreads();
+
+        if (c + 1 < nkb) {
+            const int cn32 = (c + 1) << 5;
+            const int cn4  = (c + 1) << 2;
+            const int kn   = (c + 1) << 8;
+#pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                const int64_t r = r_block + (warp << 2) + q;
+                if (r < N) {
+                    qw[q]  = __ldg(&q_packed[size_t(r) * size_t(K >> 3) + cn32 + lane]);
+                    szh[q] = __ldg(&sz[size_t(r) * size_t(K >> 6) + cn4 + grp_in_chunk]);
+                } else {
+                    qw[q]  = 0u;
+                    szh[q] = __float2half2_rn(0.0f);
+                }
+            }
+#pragma unroll
+            for (int xt = 0; xt < N_TILES; ++xt) {
+                const int idx = (xt << 8) + tid;
+                const int j   = idx >> 5;
+                const int k8  = (idx & 31) << 3;
+                yx[xt] = (j < ncols_dst)
+                    ? __ldg(reinterpret_cast<const uint4 *>(y_f16 + size_t(j) * size_t(stride_y) + kn + k8))
+                    : make_uint4(0u, 0u, 0u, 0u);
+            }
+        }
+
+#pragma unroll
+        for (int k16 = 0; k16 < 64; k16 += 16) {
+            uint32_t a0, a1, a2, a3;
+            p12_ldmatrix_x4(a0, a1, a2, a3, &sm.tile.sW[a_row][k_warp + k16 + a_col]);
+#pragma unroll
+            for (int nt = 0; nt < N_TILES; ++nt) {
+                uint32_t b0, b1;
+                p12_ldmatrix_x2(b0, b1, &sm.tile.sX[nt * 8 + b_row][k_warp + k16 + b_col]);
+                asm volatile(
+                    "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                    "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                    : "+f"(acc[nt][0]), "+f"(acc[nt][1]), "+f"(acc[nt][2]), "+f"(acc[nt][3])
+                    : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+            }
+        }
+        __syncthreads();
+    }
+
+    const int g   = lane >> 2;
+    const int t2  = (lane & 3) << 1;
+    const int r16 = r_grp << 4;
+#pragma unroll
+    for (int nt = 0; nt < N_TILES; ++nt) {
+        const int c0 = nt * 8 + t2;
+        sm.sOut[k_wid][r16 + g + 0][c0 + 0] = acc[nt][0];
+        sm.sOut[k_wid][r16 + g + 0][c0 + 1] = acc[nt][1];
+        sm.sOut[k_wid][r16 + g + 8][c0 + 0] = acc[nt][2];
+        sm.sOut[k_wid][r16 + g + 8][c0 + 1] = acc[nt][3];
+    }
+    __syncthreads();
+
+    const int total_out = 32 * ncols_dst;
+    for (int idx = tid; idx < total_out; idx += 256) {
+        const int col = idx >> 5;
+        const int rl  = idx & 31;
+        const int64_t r = r_block + rl;
+        if (r < N) {
+            const float v = sm.sOut[0][rl][col] + sm.sOut[1][rl][col] + sm.sOut[2][rl][col] + sm.sOut[3][rl][col];
+            if constexpr (std::is_same_v<T_dst, float>) {
+                dst[size_t(col) * size_t(stride_dst) + size_t(r)] = v;
+            } else {
+                reinterpret_cast<uint16_t *>(dst)[size_t(col) * size_t(stride_dst) + size_t(r)] = float_to_bf16_bits(v);
+            }
+        }
+    }
+#else
+    GGML_UNUSED_VARS(q_packed, sz, y_f16, dst, N, K, ncols_dst, stride_y, stride_dst);
+#endif
+}
+
 template <typename T_y, typename T_dst>
 static void launch_draft_q4_gemv(
         const draft_q4_entry & e,
         const T_y * y, T_dst * dst,
         int ncols_dst, int64_t stride_y, int64_t stride_dst,
         cudaStream_t stream) {
+    if constexpr (std::is_same_v<T_y, half>) {
+        if (ncols_dst >= 5 && ncols_dst <= 16 && e.N >= 3072) {
+            const dim3 block32(32, 8, 1);
+            const dim3 grid32((unsigned int)((e.N + 31) / 32), 1, 1);
+            if (ncols_dst <= 8) {
+                k_draft_q4_tc_32r_256t<T_dst, 8><<<grid32, block32, 0, stream>>>(
+                    e.q_packed, e.sz, y, dst, e.N, e.K, ncols_dst, stride_y, stride_dst);
+            } else {
+                k_draft_q4_tc_32r_256t<T_dst, 16><<<grid32, block32, 0, stream>>>(
+                    e.q_packed, e.sz, y, dst, e.N, e.K, ncols_dst, stride_y, stride_dst);
+            }
+            return;
+        }
+    }
     if (ncols_dst >= 5 && ncols_dst <= 16) {
         const dim3 block_tc(32, 4, 1);
         const dim3 grid_tc((unsigned int)((e.N + 15) / 16), 1, 1);
@@ -1756,6 +2246,7 @@ bool ggml_cuda_sm121_bf16p12_try_mul_mat(
             if (cudaStreamIsCapturing(ctx.stream(), &cap) != cudaSuccess || cap != cudaStreamCaptureStatusNone) {
                 // Fall through while capturing
             } else {
+                (void) cache.ensure_y_scratch(ctx.device, false);
                 entry = build_draft_q4(reinterpret_cast<const uint16_t *>(src0->data), N, K, ctx.stream());
                 if (entry.q_packed) {
                     std::lock_guard<std::mutex> lk(cache.mu);
@@ -1774,6 +2265,22 @@ bool ggml_cuda_sm121_bf16p12_try_mul_mat(
             }
         }
         if (ready) {
+            cudaStreamCaptureStatus cap_q4 = cudaStreamCaptureStatusNone;
+            const bool is_cap_q4 = (cudaStreamIsCapturing(ctx.stream(), &cap_q4) != cudaSuccess || cap_q4 != cudaStreamCaptureStatusNone);
+            uint16_t * y_scr = (src1->type == GGML_TYPE_F32 && M >= 5 && M <= 16 && N >= 3072)
+                ? cache.ensure_y_scratch(ctx.device, is_cap_q4)
+                : nullptr;
+            if (y_scr != nullptr && size_t(M) * size_t(K) <= sm121_cache_state::Y_SCRATCH_ELEMS) {
+                const int nvec8 = int(M) * int(K >> 3);
+                const unsigned int g_cvt = std::min<unsigned int>(192u, (unsigned int)((nvec8 + 255) / 256));
+                half * y_f16 = reinterpret_cast<half *>(y_scr);
+                k_p12_cvt_f32_to_f16<<<g_cvt, 256, 0, ctx.stream()>>>((const float *) src1->data, y_f16, (int) M, (int) K, stride_y);
+                if (dst->type == GGML_TYPE_F32)
+                    launch_draft_q4_gemv(entry, (const half *) y_f16, (float *) dst->data, (int) M, K, stride_dst, ctx.stream());
+                else
+                    launch_draft_q4_gemv(entry, (const half *) y_f16, (nv_bfloat16 *) dst->data, (int) M, K, stride_dst, ctx.stream());
+                return true;
+            }
             if (src1->type == GGML_TYPE_F32) {
                 if (dst->type == GGML_TYPE_F32)
                     launch_draft_q4_gemv(entry, (const float *) src1->data, (float *) dst->data, (int) M, stride_y, stride_dst, ctx.stream());
@@ -1811,6 +2318,7 @@ bool ggml_cuda_sm121_bf16p12_try_mul_mat(
         if (cudaStreamIsCapturing(ctx.stream(), &cap) != cudaSuccess || cap != cudaStreamCaptureStatusNone) {
             return false;
         }
+        (void) cache.ensure_y_scratch(ctx.device, false);
         entry = build_bf16p12(reinterpret_cast<const uint16_t *>(src0->data), N, K, ctx.stream());
         std::lock_guard<std::mutex> lk(cache.mu);
         auto & slot = cache.p12[src0->data];
@@ -1820,6 +2328,23 @@ bool ggml_cuda_sm121_bf16p12_try_mul_mat(
 
     if (entry.disabled || !entry.plane_a) {
         return false;
+    }
+
+    if (src1->type == GGML_TYPE_F32 && M >= 5 && N >= 128 && size_t(M) * size_t(K) <= sm121_cache_state::Y_SCRATCH_ELEMS) {
+        cudaStreamCaptureStatus cap_p12 = cudaStreamCaptureStatusNone;
+        const bool is_cap_p12 = (cudaStreamIsCapturing(ctx.stream(), &cap_p12) != cudaSuccess || cap_p12 != cudaStreamCaptureStatusNone);
+        uint16_t * y_scr = cache.ensure_y_scratch(ctx.device, is_cap_p12);
+        if (y_scr != nullptr) {
+            const int nvec8 = int(M) * int(K >> 3);
+            const unsigned int g_cvt = std::min<unsigned int>(192u, (unsigned int)((nvec8 + 255) / 256));
+            nv_bfloat16 * y_bf16 = reinterpret_cast<nv_bfloat16 *>(y_scr);
+            k_p12_cvt_f32_to_bf16<<<g_cvt, 256, 0, ctx.stream()>>>((const float *) src1->data, y_bf16, (int) M, (int) K, stride_y);
+            if (dst->type == GGML_TYPE_F32)
+                launch_bf16p12_gemv(entry, (const nv_bfloat16 *) y_bf16, (float *) dst->data, (int) M, K, stride_dst, ctx.stream());
+            else
+                launch_bf16p12_gemv(entry, (const nv_bfloat16 *) y_bf16, (nv_bfloat16 *) dst->data, (int) M, K, stride_dst, ctx.stream());
+            return true;
+        }
     }
 
     if (src1->type == GGML_TYPE_F32) {

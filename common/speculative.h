@@ -95,6 +95,12 @@ void common_speculative_draft(common_speculative * spec);
 // informs the speculative context that n_accepted tokens were accepted by the target model
 void common_speculative_accept(common_speculative * spec, llama_seq_id, uint16_t n_accepted);
 
+// returns true if any active speculative implementation reads common_speculative_draft_params::prompt
+bool common_speculative_needs_prompt(const common_speculative * spec);
+
+// returns true if seq_id already evaluated exact (id_last, pending_h) at pos0 during the last draft()
+bool common_speculative_has_drafted_pos0(const common_speculative * spec, llama_seq_id seq_id);
+
 // (optional) get/set internal state
 bool common_speculative_get_state(common_speculative * spec, llama_seq_id seq_id, std::vector<uint8_t> & data);
 void common_speculative_set_state(common_speculative * spec, llama_seq_id seq_id, const std::vector<uint8_t> & data);

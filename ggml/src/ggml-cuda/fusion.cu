@@ -2082,6 +2082,134 @@ static int ggml_cuda_try_fuse_hc_weights(ggml_backend_cuda_context * cuda_ctx, g
     return idxs[3] - i;
 }
 
+struct ggml_cuda_mhc3_read_match {
+    const ggml_tensor * w_read  = nullptr;
+    const ggml_tensor * streams = nullptr;
+    const ggml_tensor * norm_w  = nullptr;
+    ggml_tensor *       dst     = nullptr;
+    int                 D       = 0;
+    int                 M       = 0;
+    float               eps     = 1e-5f;
+    int                 last_idx = 0;
+};
+
+static bool ggml_cuda_match_mhc3_read(const ggml_cgraph * cgraph, int i, ggml_cuda_mhc3_read_match & out) {
+    if (!ggml_can_fuse(cgraph, i, { GGML_OP_MUL_MAT, GGML_OP_RESHAPE, GGML_OP_RMS_NORM, GGML_OP_MUL })) {
+        return false;
+    }
+    const ggml_tensor * mm = cgraph->nodes[i];
+    const ggml_tensor * rs = cgraph->nodes[i + 1];
+    const ggml_tensor * rn = cgraph->nodes[i + 2];
+    ggml_tensor *       ml = cgraph->nodes[i + 3];
+
+    const ggml_tensor * w_read  = mm->src[0];
+    const ggml_tensor * streams = mm->src[1];
+    if (!w_read || !streams || ggml_get_src_scale(mm, 0) != nullptr) return false;
+    if (w_read->type != GGML_TYPE_F32 || streams->type != GGML_TYPE_F32 || mm->type != GGML_TYPE_F32 ||
+        rn->type != GGML_TYPE_F32 || ml->type != GGML_TYPE_F32) return false;
+    if (w_read->ne[0] != 3 || w_read->ne[1] != 1 || w_read->ne[2] != 1 || w_read->ne[3] != 1) return false;
+    if (streams->ne[0] != 3 || streams->ne[2] != 1 || streams->ne[3] != 1) return false;
+
+    if (rs->src[0] != mm || rs->view_offs != 0 || rn->src[0] != rs) return false;
+
+    const int64_t D = rn->ne[0];
+    const int64_t M = rn->ne[1];
+    if (D < 64 || D > 8192 || (D & 3) != 0 || M <= 0 || rn->ne[2] != 1 || rn->ne[3] != 1) return false;
+    if (D * M != streams->ne[1]) return false;
+
+    const ggml_tensor * norm_w = (ml->src[0] == rn) ? ml->src[1] : ((ml->src[1] == rn) ? ml->src[0] : nullptr);
+    if (!norm_w || norm_w->type != GGML_TYPE_F32) return false;
+    if (norm_w->ne[0] != D || norm_w->ne[1] != 1 || norm_w->ne[2] != 1 || norm_w->ne[3] != 1) return false;
+    if (!ggml_are_same_shape(rn, ml)) return false;
+    if (!ggml_is_contiguous(w_read) || !ggml_is_contiguous(streams) || !ggml_is_contiguous(norm_w) || !ggml_is_contiguous(ml)) return false;
+
+    out.w_read   = w_read;
+    out.streams  = streams;
+    out.norm_w   = norm_w;
+    out.dst      = ml;
+    out.D        = (int) D;
+    out.M        = (int) M;
+    out.eps      = ggml_get_op_params_f32(rn, 0);
+    out.last_idx = i + 3;
+    return true;
+}
+
+struct ggml_cuda_mhc3_write_match {
+    const ggml_tensor * mix     = nullptr;
+    const ggml_tensor * streams = nullptr;
+    const ggml_tensor * w_write = nullptr;
+    const ggml_tensor * update  = nullptr;
+    ggml_tensor *       dst     = nullptr;
+    int64_t             N_tot   = 0;
+    int                 last_idx = 0;
+};
+
+static bool ggml_cuda_match_mhc3_write(const ggml_cgraph * cgraph, int i, ggml_cuda_mhc3_write_match & out) {
+    if (cgraph->nodes[i]->op != GGML_OP_MUL_MAT) return false;
+    // Post-order DFS of ggml_add(mul_mat(mix, streams), mul_mat(reshape(w), reshape(u))) after expanding update & streams:
+    //   [i]   mm0 = MUL_MAT(mix, streams)
+    //   [i+1] w   = RESHAPE(weights)  (optional if weights wasn't already in cgraph)
+    //   [i+2] u   = RESHAPE(update)
+    //   [i+3] mm1 = MUL_MAT(w, u)
+    //   [i+4] ad  = ADD(mm0, mm1)
+    int idxs[6];
+    ggml_op ops[6];
+    int n_sub = 0;
+    int j = i;
+    if (j >= cgraph->n_nodes || cgraph->nodes[j]->op != GGML_OP_MUL_MAT) return false;
+    const ggml_tensor * mm0 = cgraph->nodes[j];
+    idxs[n_sub] = j; ops[n_sub] = GGML_OP_MUL_MAT; ++n_sub; ++j;
+    while (j < cgraph->n_nodes && cgraph->nodes[j]->op == GGML_OP_RESHAPE && n_sub < 4) {
+        idxs[n_sub] = j; ops[n_sub] = GGML_OP_RESHAPE; ++n_sub; ++j;
+    }
+    if (j + 1 >= cgraph->n_nodes || cgraph->nodes[j]->op != GGML_OP_MUL_MAT || cgraph->nodes[j + 1]->op != GGML_OP_ADD) {
+        return false;
+    }
+    const ggml_tensor * mm1 = cgraph->nodes[j];
+    ggml_tensor *       ad  = cgraph->nodes[j + 1];
+    idxs[n_sub] = j;     ops[n_sub] = GGML_OP_MUL_MAT; ++n_sub;
+    idxs[n_sub] = j + 1; ops[n_sub] = GGML_OP_ADD;     ++n_sub;
+
+    const int out_idx = j + 1;
+    if (!ggml_can_fuse_subgraph_ext(cgraph, idxs, n_sub, ops, &out_idx, 1)) {
+        return false;
+    }
+
+    if (!((ad->src[0] == mm0 && ad->src[1] == mm1) || (ad->src[0] == mm1 && ad->src[1] == mm0))) {
+        return false;
+    }
+    if (mm0->src[0] == nullptr || mm0->src[1] == nullptr || mm1->src[0] == nullptr || mm1->src[1] == nullptr) return false;
+    if (ggml_get_src_scale(mm0, 0) != nullptr || ggml_get_src_scale(mm1, 0) != nullptr) return false;
+
+    const ggml_tensor * mix     = mm0->src[0];
+    const ggml_tensor * streams = mm0->src[1];
+    const ggml_tensor * w_write = mm1->src[0]->view_src ? mm1->src[0]->view_src : mm1->src[0];
+    const ggml_tensor * update  = mm1->src[1]->view_src ? mm1->src[1]->view_src : mm1->src[1];
+    if (mm1->src[0]->view_src && mm1->src[0]->view_offs != 0) return false;
+    if (mm1->src[1]->view_src && mm1->src[1]->view_offs != 0) return false;
+    if (mix->ne[0] != 3 || mix->ne[1] != 3 || mix->ne[2] != 1 || mix->ne[3] != 1) return false;
+    if (mm1->src[0]->ne[0] != 1 || mm1->src[0]->ne[1] != 3 || mm1->src[0]->ne[2] != 1 || mm1->src[0]->ne[3] != 1) return false;
+    const int64_t N_tot = streams->ne[1];
+    if (streams->ne[0] != 3 || streams->ne[2] != 1 || streams->ne[3] != 1 || N_tot < 4 || (N_tot & 3) != 0) return false;
+    if (mm1->src[1]->ne[0] != 1 || mm1->src[1]->ne[1] != N_tot || mm1->src[1]->ne[2] != 1 || mm1->src[1]->ne[3] != 1) return false;
+    if (ad->ne[0] != 3 || ad->ne[1] != N_tot || ad->ne[2] != 1 || ad->ne[3] != 1) return false;
+
+    for (const ggml_tensor * t : { mix, streams, w_write, update, (const ggml_tensor *) mm0, (const ggml_tensor *) mm1, (const ggml_tensor *) ad }) {
+        if (t->type != GGML_TYPE_F32) return false;
+    }
+    if (!ggml_is_contiguous(mix) || !ggml_is_contiguous(streams) || !ggml_is_contiguous(w_write) ||
+        !ggml_is_contiguous(update) || !ggml_is_contiguous(ad)) return false;
+
+    out.mix      = mix;
+    out.streams  = streams;
+    out.w_write  = w_write;
+    out.update   = update;
+    out.dst      = ad;
+    out.N_tot    = N_tot;
+    out.last_idx = out_idx;
+    return true;
+}
+
 // NVIDIA Volta+ only and not cc 12.1, as device or device code (no decode gain there); the group kernel is a stub for the excluded device code and HIP/MUSA don't build it
 static bool ggml_cuda_mul_mat_vec_q_group_supported(const int cc) {
     return GGML_CUDA_CC_IS_NVIDIA(cc) && cc != GGML_CUDA_CC_GB10 && ggml_cuda_highest_compiled_arch(cc) != GGML_CUDA_CC_GB10 &&
@@ -3076,6 +3204,47 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         return 0;
     }
 
+    // Fused 3-stream mHC read+rmsnorm and write (eliminates ~378 tiny SGEMM/norm/add launches & DRAM round-trips per step!)
+    if (ggml_cuda_rl_exact_k_mode() != 1 && node->op == GGML_OP_MUL_MAT) {
+        ggml_cuda_mhc3_read_match m_rd;
+        if (ggml_cuda_match_mhc3_read(cgraph, i, m_rd)
+                && ((((uintptr_t) m_rd.streams->data) & 15u) == 0)
+                && ((((uintptr_t) m_rd.norm_w->data)  & 15u) == 0)
+                && ((((uintptr_t) m_rd.dst->data)     & 15u) == 0)
+                && !ggml_cuda_tensors_overlap(m_rd.dst, m_rd.w_read)
+                && !ggml_cuda_tensors_overlap(m_rd.dst, m_rd.streams)
+                && !ggml_cuda_tensors_overlap(m_rd.dst, m_rd.norm_w)) {
+            nemochonk_fast_mhc3_read_rmsnorm(
+                reinterpret_cast<const float *>(m_rd.w_read->data),
+                reinterpret_cast<const float *>(m_rd.streams->data),
+                reinterpret_cast<const float *>(m_rd.norm_w->data),
+                reinterpret_cast<float *>(m_rd.dst->data),
+                m_rd.D, m_rd.M, m_rd.eps,
+                cuda_ctx->stream());
+            return m_rd.last_idx - i;
+        }
+
+        ggml_cuda_mhc3_write_match m_wr;
+        if (ggml_cuda_match_mhc3_write(cgraph, i, m_wr)
+                && ((((uintptr_t) m_wr.streams->data) & 15u) == 0)
+                && ((((uintptr_t) m_wr.update->data)  & 15u) == 0)
+                && ((((uintptr_t) m_wr.dst->data)     & 15u) == 0)
+                && !ggml_cuda_tensors_overlap(m_wr.dst, m_wr.mix)
+                && !ggml_cuda_tensors_overlap(m_wr.dst, m_wr.w_write)
+                && !ggml_cuda_tensors_overlap(m_wr.dst, m_wr.update)
+                && (m_wr.dst->data == m_wr.streams->data || !ggml_cuda_tensors_overlap(m_wr.dst, m_wr.streams))) {
+            nemochonk_fast_mhc3_write(
+                reinterpret_cast<const float *>(m_wr.mix->data),
+                reinterpret_cast<const float *>(m_wr.streams->data),
+                reinterpret_cast<const float *>(m_wr.w_write->data),
+                reinterpret_cast<const float *>(m_wr.update->data),
+                reinterpret_cast<float *>(m_wr.dst->data),
+                m_wr.N_tot,
+                cuda_ctx->stream());
+            return m_wr.last_idx - i;
+        }
+    }
+
     // Fused LoRA_B + SCALE + ADD:
     //   MUL_MAT(W_f16 [K<=64, M], A_f32 [K, N<=32]) -> SCALE(s) -> ADD(res, sc)
     //   MUL_MAT_ID(W_f16 [K<=64, M, E], A_f32, ids) -> SCALE(s) -> ADD(res, sc)
@@ -3388,6 +3557,24 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
                 i += 2;
                 continue;
             }
+        }
+
+        // Keep inputs of fused 3-stream mHC read+rmsnorm and write alive until output so dst never aliases inputs.
+        ggml_cuda_mhc3_read_match m_rd_dep;
+        if (ggml_cuda_match_mhc3_read(cgraph, i, m_rd_dep)) {
+            for (const ggml_tensor * t : { m_rd_dep.w_read, m_rd_dep.streams, m_rd_dep.norm_w }) {
+                params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(t), m_rd_dep.dst);
+            }
+            i = m_rd_dep.last_idx;
+            continue;
+        }
+        ggml_cuda_mhc3_write_match m_wr_dep;
+        if (ggml_cuda_match_mhc3_write(cgraph, i, m_wr_dep)) {
+            for (const ggml_tensor * t : { m_wr_dep.mix, m_wr_dep.streams, m_wr_dep.w_write, m_wr_dep.update }) {
+                params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(t), m_wr_dep.dst);
+            }
+            i = m_wr_dep.last_idx;
+            continue;
         }
 
         // Keep inputs of fused LoRA_B -> SCALE -> ADD alive until ADD so the output never aliases W, A, or ids.

@@ -371,6 +371,7 @@ def main() -> None:
     ap.add_argument("--mtp-k", type=int, default=2)
     ap.add_argument("--min-n-rs-seq", type=int, default=0, help="Set LLAMA_MIN_N_RS_SEQ so one slot cache works across mtp_k=0..N")
     ap.add_argument("--spec-type", default="draft-mtp")
+    ap.add_argument("--draft-model", default="", help="External draft GGUF (-md), e.g. DFlash2")
     ap.add_argument("--spec-probabilistic", action="store_true", default=False)
     ap.add_argument("--draft-kv-fp8", action="store_true", default=False)
     ap.add_argument("--ngram-max", type=int, default=8)
@@ -382,6 +383,8 @@ def main() -> None:
     ap.add_argument("--lora", action="store_true", default=True)
     ap.add_argument("--no-lora", dest="lora", action="store_false")
     ap.add_argument("--temp", type=float, default=0.7)
+    ap.add_argument("--temps", default="", help="Comma-separated list of temps to evaluate sequentially on the warm KV cache (e.g. '1.0,0.7,0.0')")
+    ap.add_argument("--check-needle", action="store_true", default=False, help="Verify exact ORBIT-* needle retrieval on the longest slot")
     ap.add_argument("--top-p", type=float, default=-1.0)
     ap.add_argument("--min-p", type=float, default=-1.0)
     ap.add_argument("--gen-tokens", type=int, default=128)
@@ -452,7 +455,9 @@ def main() -> None:
         cmd += ["--slot-save-path", args.slot_cache_dir]
     if args.mtp_k > 0 or args.spec_type != "draft-mtp":
         cmd += ["--spec-type", args.spec_type]
-        if "draft-mtp" in args.spec_type and args.mtp_k > 0:
+        if args.draft_model:
+            cmd += ["-md", args.draft_model, "-ngld", "999"]
+        if ("draft-mtp" in args.spec_type or "draft-dflash" in args.spec_type or args.draft_model) and args.mtp_k > 0:
             cmd += ["--spec-draft-n-max", str(args.mtp_k), "--spec-draft-p-min", "0.0"]
         if args.spec_probabilistic:
             cmd += ["--spec-draft-sampling", "probabilistic"]
@@ -533,81 +538,95 @@ def main() -> None:
                 dps = ti.get("predicted_n", 0) / max(ti.get("predicted_ms", 1.0) / 1000.0, 1e-6)
                 print(f"  [INCR +{add_n:4d} on slot {last_i} ({len(prompts[last_i]):6d}, reused={ci.get('kv_reused',0):6d})] prefill={pps:7.1f} tok/s ({ti.get('prompt_ms',0)/1e3:.2f}s) | decode={dps:5.2f} tok/s", flush=True)
 
-        # Concurrent B-slot SSE wave (true steady-state overlapping window measurement!)
-        if args.workload == "vr_code":
-            vr_close = tokenize(base, " Return the full updated Python code block now. [/INST]", add_special=False)
-            wave = [p0 + vr_close for p0 in prompts]
-        else:
-            wave = [p0 + make_tool_append(base, 16, seed=700 + i) for i, p0 in enumerate(prompts)]
+        # Concurrent B-slot SSE wave(s) (true steady-state overlapping window measurement!)
+        temp_list = [float(x) for x in args.temps.split(",") if x.strip()] if args.temps else [float(args.temp)]
+        for w_idx, cur_temp in enumerate(temp_list):
+            if args.workload == "vr_code":
+                tag_str = "" if len(temp_list) == 1 else f" (pass {w_idx + 1})"
+                vr_close = tokenize(base, f" Return the full updated Python code block now{tag_str}. [/INST]", add_special=False)
+                wave = [p0 + vr_close for p0 in prompts]
+            else:
+                wave = [p0 + make_tool_append(base, 16, seed=700 + w_idx * 100 + i) for i, p0 in enumerate(prompts)]
 
-        top_p_val = args.top_p if args.top_p >= 0.0 else (1.0 if args.temp >= 1.0 else 0.95)
-        top_k_val = 0 if args.temp >= 1.0 else 64
-        min_p_val = args.min_p if args.min_p >= 0.0 else (0.005 if args.temp >= 1.0 else 0.0)
+            top_p_val = args.top_p if args.top_p >= 0.0 else (1.0 if cur_temp >= 1.0 else 0.95)
+            top_k_val = 0 if cur_temp >= 1.0 else 64
+            min_p_val = args.min_p if args.min_p >= 0.0 else (0.005 if cur_temp >= 1.0 else 0.0)
 
-        def _one(i: int):
-            return rollout_stream_timed("127.0.0.1", args.port, {
-                "prompt_ids": wave[i],
-                "n": 1,
-                "max_tokens": int(args.gen_tokens),
-                "temperature": float(args.temp),
-                "top_p": float(top_p_val),
-                "top_k": int(top_k_val),
-                "min_p": float(min_p_val),
-                "seed": 500 + i,
-                "save_cache": True,
-                "id_slot": i,
-                "use_lora": bool(args.lora),
-            })
+            def _one(i: int):
+                return rollout_stream_timed("127.0.0.1", args.port, {
+                    "prompt_ids": wave[i],
+                    "n": 1,
+                    "max_tokens": int(args.gen_tokens),
+                    "temperature": float(cur_temp),
+                    "top_p": float(top_p_val),
+                    "top_k": int(top_k_val),
+                    "min_p": float(min_p_val),
+                    "seed": 500 + i,
+                    "save_cache": True,
+                    "id_slot": i,
+                    "use_lora": bool(args.lora),
+                })
 
-        t_w0 = time.monotonic()
-        with concurrent.futures.ThreadPoolExecutor(max_workers=np_slots) as ex:
-            results = list(ex.map(_one, range(np_slots)))
-        wall_s = time.monotonic() - t_w0
+            t_w0 = time.monotonic()
+            with concurrent.futures.ThreadPoolExecutor(max_workers=np_slots) as ex:
+                results = list(ex.map(_one, range(np_slots)))
+            wall_s = time.monotonic() - t_w0
 
-        # Compute TRUE B-slot overlapping steady-state window:
-        # Skip the first 3 deltas of every slot (so all B slots are definitely past +16 prefill)
-        # and stop at the earliest slot's last delta (so concurrency is strictly == B throughout!)
-        first_ts = [evs[min(3, len(evs) - 1)][0] for evs, _ in results if evs]
-        last_ts  = [evs[-1][0] for evs, _ in results if evs]
-        win_start = max(first_ts)
-        win_end   = min(last_ts)
-        win_s     = max(win_end - win_start, 1e-6)
+            # Compute TRUE B-slot overlapping steady-state window:
+            # Skip the first 3 deltas of every slot (so all B slots are definitely past +16 prefill)
+            # and stop at the earliest slot's last delta (so concurrency is strictly == B throughout!)
+            first_ts = [evs[min(3, len(evs) - 1)][0] for evs, _ in results if evs]
+            last_ts  = [evs[-1][0] for evs, _ in results if evs]
+            win_start = max(first_ts)
+            win_end   = min(last_ts)
+            win_s     = max(win_end - win_start, 1e-6)
 
-        win_toks_total = 0
-        tok_per_step_list = []
-        total_gen = 0
-        for i, (evs, done) in enumerate(results):
-            in_win = [(ts, nt) for (ts, nt) in evs if win_start < ts <= win_end]
-            wt = sum(nt for _, nt in in_win)
-            win_toks_total += wt
-            total_gen += done.get("n_decoded", sum(nt for _, nt in evs))
-            ti = done.get("timings", {})
-            n_g = ti.get("predicted_n", done.get("n_decoded", 0))
-            g_ms = ti.get("predicted_ms", 0.0)
-            na = done.get("n_accepted", 0)
-            steps = max(1, n_g - na)
-            tps_i = n_g / steps
-            tok_per_step_list.append(tps_i)
-            slot_steady_tps = wt / win_s if win_s > 0 else 0.0
+            win_toks_total = 0
+            tok_per_step_list = []
+            total_gen = 0
+            for i, (evs, done) in enumerate(results):
+                in_win = [(ts, nt) for (ts, nt) in evs if win_start < ts <= win_end]
+                wt = sum(nt for _, nt in in_win)
+                win_toks_total += wt
+                total_gen += done.get("n_decoded", sum(nt for _, nt in evs))
+                ti = done.get("timings", {})
+                n_g = ti.get("predicted_n", done.get("n_decoded", 0))
+                g_ms = ti.get("predicted_ms", 0.0)
+                na = done.get("n_accepted", 0)
+                steps = max(1, n_g - na)
+                tps_i = n_g / steps
+                tok_per_step_list.append(tps_i)
+                slot_steady_tps = wt / win_s if win_s > 0 else 0.0
+                print(
+                    f"    slot {i:2d} (ctx={len(prompts[i]):6d}, reused={done.get('kv_reused',0):6d}): "
+                    f"steady={slot_steady_tps:5.2f} tok/s ({wt:3d} tok / {win_s:.2f}s) | "
+                    f"avg_ms/step={g_ms/steps:6.2f} | tok/step={tps_i:.2f}",
+                    flush=True,
+                )
+
+            steady_agg = win_toks_total / win_s
+            steady_tok_step = float(np.mean(tok_per_step_list)) if tok_per_step_list else 1.0
+            steady_ms_step = (1000.0 * np_slots * steady_tok_step) / max(steady_agg, 1e-6)
+            wall_agg = total_gen / wall_s
             print(
-                f"    slot {i:2d} (ctx={len(prompts[i]):6d}, reused={done.get('kv_reused',0):6d}): "
-                f"steady={slot_steady_tps:5.2f} tok/s ({wt:3d} tok / {win_s:.2f}s) | "
-                f"avg_ms/step={g_ms/steps:6.2f} | tok/step={tps_i:.2f}",
+                f"\n[SUMMARY preset={args.preset} B={np_slots} kv_uni={args.kv_unified} ub={args.ubatch} spec={args.spec_type} mtp={args.mtp_k} ek={args.rl_exact_k} lora={args.lora} temp={cur_temp}]\n"
+                f"  STEADY B={np_slots} (overlap window {win_s:.2f}s): "
+                f"steady_agg={steady_agg:6.2f} tok/s | per_slot={steady_agg/np_slots:5.2f} tok/s | "
+                f"steady_ms/step={steady_ms_step:6.2f} ms | tok/step={steady_tok_step:.2f}\n"
+                f"  FULL WAVE: wall_agg={wall_agg:6.2f} tok/s ({total_gen} tok / {wall_s:.2f}s)",
                 flush=True,
             )
 
-        steady_agg = win_toks_total / win_s
-        steady_tok_step = float(np.mean(tok_per_step_list)) if tok_per_step_list else 1.0
-        steady_ms_step = (1000.0 * np_slots * steady_tok_step) / max(steady_agg, 1e-6)
-        wall_agg = total_gen / wall_s
-        print(
-            f"\n[SUMMARY preset={args.preset} B={np_slots} kv_uni={args.kv_unified} ub={args.ubatch} mtp={args.mtp_k} ek={args.rl_exact_k} lora={args.lora} temp={args.temp}]\n"
-            f"  STEADY B={np_slots} (overlap window {win_s:.2f}s): "
-            f"steady_agg={steady_agg:6.2f} tok/s | per_slot={steady_agg/np_slots:5.2f} tok/s | "
-            f"steady_ms/step={steady_ms_step:6.2f} ms | tok/step={steady_tok_step:.2f}\n"
-            f"  FULL WAVE: wall_agg={wall_agg:6.2f} tok/s ({total_gen} tok / {wall_s:.2f}s)",
-            flush=True,
-        )
+        if args.check_needle:
+            last_i = np_slots - 1
+            exp_needle = f"ORBIT-{4000 + last_i}-SIGMA"
+            nq = tokenize(base, "\nIGNORE refactoring for a moment and state ONLY the exact `CRITICAL SESSION NOTE` / `CRITICAL RECORD` calibration code (`ORBIT-...`) from earlier in this session. [/INST]", add_special=False)
+            rn = run_rollout(base, prompts[last_i] + nq, max_tokens=256, temperature=0.0, seed=999, id_slot=last_i, save_cache=True, use_lora=args.lora)
+            cn = rn["completions"][0]
+            txt_n = http_json(f"{base}/detokenize", {"tokens": cn["comp_ids"]}).get("content", "")
+            ok_n = exp_needle in txt_n
+            print(f"[NEEDLE {len(prompts[last_i]):,} tok slot={last_i}] expected={exp_needle} reused={cn.get('kv_reused',0)} PASS={ok_n} out={txt_n[:240]!r}", flush=True)
+            assert ok_n, f"Needle {exp_needle} missing at {len(prompts[last_i])} tokens! Output: {txt_n!r}"
 
         # Memory check
         pid = proc.pid

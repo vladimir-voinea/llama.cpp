@@ -225,6 +225,7 @@ def main() -> None:
     ap.add_argument("--mmproj", default=os.path.expanduser("~/models/NemoChonk-Nano-95B-MXFP4-GGUF/mmproj-NemoChonk-Nano-95B-BF16.gguf"))
     ap.add_argument("--port", type=int, default=19830)
     ap.add_argument("--skip-gate1", action="store_true")
+    ap.add_argument("--only-gate1", action="store_true")
     args = ap.parse_args()
     base = f"http://127.0.0.1:{args.port}"
 
@@ -385,6 +386,9 @@ def main() -> None:
 
     if not args.skip_gate1:
         _run_gate1()
+    if args.only_gate1:
+        print("\nGATE 1 (/rl/clone_slot RL_EXACT_K=1 0.00000000 KL + 64/64 cold greedy) PASSED!", flush=True)
+        return
 
     # =========================================================================
     # GATE 2: Track 3 Config (`RL_EXACT_K=2`, `-c 524288 -b 1024 -ub 1024 --mmproj`)

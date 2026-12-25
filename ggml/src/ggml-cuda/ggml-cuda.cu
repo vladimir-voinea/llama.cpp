@@ -930,8 +930,8 @@ ggml_cuda_graph * ggml_backend_cuda_context::cuda_graph(uint64_t graph_key, int6
 
     auto it = cuda_graphs.find(graph_key);
     if (it == cuda_graphs.end()) {
-        // Bounded LRU cap (16) so concurrent batch shapes (N=1,8,16,24,32) stay hot without thrashing.
-        if (cuda_graphs.size() >= 16) {
+        // Bounded LRU cap (32) so concurrent target + draft batch shapes stay hot without thrashing.
+        if (cuda_graphs.size() >= 32) {
             auto lru = cuda_graphs.begin();
             for (auto cand = std::next(lru); cand != cuda_graphs.end(); ++cand) {
                 if (cand->second->last_used_time < lru->second->last_used_time) {
