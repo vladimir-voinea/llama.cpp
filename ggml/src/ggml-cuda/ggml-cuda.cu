@@ -75,6 +75,7 @@
 #include "ggml-cuda/fill.cuh"
 #include "ggml-cuda/lightning-indexer.cuh"
 #include "ggml-cuda/top-k-mask.cuh"
+#include "ggml-cuda/fattn-volta-q4_1.cuh"
 #include "ggml.h"
 
 #include <algorithm>
@@ -3011,6 +3012,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
 
     ggml_cuda_set_device(cuda_ctx->device);
     ggml_cuda_volta_q4k_reset_b16_cache(cuda_ctx->device);
+    ggml_cuda_volta_fattn_q4_1_reset_mask_cache(cuda_ctx->device);
 
     bool use_cuda_graph             = false;
     bool cuda_graph_update_required = false;

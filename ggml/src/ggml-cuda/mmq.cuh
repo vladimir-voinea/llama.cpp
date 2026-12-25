@@ -246,8 +246,9 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
     constexpr ggml_cuda_mmq_vec_dot_t    vec_dot    = ggml_cuda_mmq_get_vec_dot<type, J, fallback, prec_src1>();
 
     extern __shared__ int data_mul_mat_q[];
+    constexpr int y_mult = ggml_cuda_mmq_q4k_double_y_dev(type) ? 2 : 1;
     int * tile_y = data_mul_mat_q + J;
-    int * tile_x = tile_y + GGML_PAD(J*MMQ_TILE_Y_K, nwarps*warp_size);
+    int * tile_x = tile_y + GGML_PAD(y_mult*J*MMQ_TILE_Y_K, nwarps*warp_size);
 
 #if defined(BLACKWELL_MMA_AVAILABLE)
     // FP4 tile stores 8 blocks. src1 above Q4 uses the generic
@@ -265,6 +266,89 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
 
     constexpr int sz = sizeof(block_q8_1_mmq) / sizeof(int);
 
+#if defined(AMPERE_MMA_AVAILABLE)
+    if constexpr (type == GGML_TYPE_Q4_K && blocks_per_iter == 1 && ne_block == QK8_1_MMQ) {
+        const uintptr_t align_mask = reinterpret_cast<uintptr_t>(x)
+            | (has_fusion ? reinterpret_cast<uintptr_t>(x_gate) : uintptr_t(0))
+            | reinterpret_cast<uintptr_t>(y);
+        if ((align_mask & 15u) == 0 && kb0_start < kb0_stop) {
+            constexpr int NTHREADS = nwarps * warp_size;
+            constexpr int NY4_HALF = (J * MMQ_TILE_Y_K) / 4;
+            static_assert((J * MMQ_TILE_Y_K) % 4 == 0, "MMQ tile_y half must be int4 aligned");
+
+            const int tid = threadIdx.y * warp_size + threadIdx.x;
+            int4 * tile_y0_v4 = reinterpret_cast<int4 *>(tile_y);
+            int4 * tile_y1_v4 = reinterpret_cast<int4 *>(tile_y + J * MMQ_TILE_Y_K);
+
+            ggml_cuda_mmq_q4k_pf_regs pf;
+            ggml_cuda_mmq_prefetch_q4_K_regs<type, J, fallback, has_fusion>(
+                x, x_gate, offset_x + kb0_start, tile_x_i_max, stride_row_x, pf);
+
+            for (int kb0 = kb0_start; kb0 < kb0_stop; kb0 += blocks_per_iter) {
+                ggml_cuda_mmq_commit_q4_K_regs<type, J, fallback>(pf, tile_x);
+
+                const int64_t y_off0 = int64_t(ncols_y) * ((kb0 * qk / ne_block) * sz);
+                const int4 * by0_v4  = reinterpret_cast<const int4 *>(y + y_off0);
+                const int4 * by1_v4  = reinterpret_cast<const int4 *>(y + y_off0 + int64_t(ncols_y) * sz);
+#pragma unroll
+                for (int l4_0 = 0; l4_0 < NY4_HALF; l4_0 += NTHREADS) {
+                    const int l4 = l4_0 + tid;
+                    if (l4_0 + NTHREADS <= NY4_HALF || l4 < NY4_HALF) {
+                        tile_y0_v4[l4] = __ldg(by0_v4 + l4);
+                        tile_y1_v4[l4] = __ldg(by1_v4 + l4);
+                    }
+                }
+
+                __syncthreads();
+
+                if (kb0 + blocks_per_iter < kb0_stop) {
+                    ggml_cuda_mmq_prefetch_q4_K_regs<type, J, fallback, has_fusion>(
+                        x, x_gate, offset_x + kb0 + blocks_per_iter, tile_x_i_max, stride_row_x, pf);
+                }
+
+                vec_dot(tile_x, tile_y, sum, 0);
+                vec_dot(tile_x, tile_y + J * MMQ_TILE_Y_K, sum, MMQ_TILE_NE_K);
+
+                __syncthreads();
+            }
+        } else {
+            for (int kb0 = kb0_start; kb0 < kb0_stop; kb0 += blocks_per_iter) {
+                load_tiles(x, x_gate, tile_x, offset_x + kb0, tile_x_i_max, stride_row_x);
+                {
+                    const int * by0 = y + int64_t(ncols_y) * (kb0 * qk / ne_block) * sz;
+#pragma unroll
+                    for (int l0 = 0; l0 < J * MMQ_TILE_Y_K; l0 += nwarps * warp_size) {
+                        int l = l0 + threadIdx.y*warp_size + threadIdx.x;
+
+                        tile_y[l] = by0[l];
+                    }
+                }
+
+                __syncthreads();
+
+                vec_dot(tile_x, tile_y, sum, 0);
+
+                __syncthreads();
+
+                {
+                    const int * by0 = y + int64_t(ncols_y) * ((kb0 * qk / ne_block) * sz + sz);
+#pragma unroll
+                    for (int l0 = 0; l0 < J * MMQ_TILE_Y_K; l0 += nwarps * warp_size) {
+                        int l = l0 + threadIdx.y*warp_size + threadIdx.x;
+
+                        tile_y[l] = by0[l];
+                    }
+                }
+
+                __syncthreads();
+
+                vec_dot(tile_x, tile_y, sum, MMQ_TILE_NE_K);
+
+                __syncthreads();
+            }
+        }
+    } else
+#endif // defined(AMPERE_MMA_AVAILABLE)
     for (int kb0 = kb0_start; kb0 < kb0_stop; kb0 += blocks_per_iter) {
         load_tiles(x, x_gate, tile_x, offset_x + kb0, tile_x_i_max, stride_row_x);
         {

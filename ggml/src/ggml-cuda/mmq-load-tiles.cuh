@@ -814,6 +814,92 @@ template <ggml_type type, int J, bool fallback, bool has_fusion> static __device
     }
 }
 
+#if defined(AMPERE_MMA_AVAILABLE)
+struct ggml_cuda_mmq_q4k_pf_regs {
+    uint4 qs[4]; // 4 x 128-bit LDG.E.128 = 64B qs/thread * 256 threads = 16,384B (128 rows x 128B)
+    uint4 hdr;   // 1 x 128-bit LDG.E.128 = 16B (half2 dm + uint8_t scales[12]) for row i_sc
+};
+
+template <ggml_type type, int J, bool fallback, bool has_fusion>
+static __device__ __forceinline__ void ggml_cuda_mmq_prefetch_q4_K_regs(
+        const char * __restrict__ x, const char * __restrict__ x_gate,
+        const int kbx0, const int i_max, const int stride,
+        ggml_cuda_mmq_q4k_pf_regs & pf) {
+    static_assert(sizeof(block_q4_K) == 144, "block_q4_K must be 144 bytes (9 x 16B)");
+    static_assert(offsetof(block_q4_K, dm) == 0 && offsetof(block_q4_K, scales) == 4 && offsetof(block_q4_K, qs) == 16,
+                  "unexpected block_q4_K field offsets");
+    constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+    constexpr int nwarps    = ggml_cuda_mmq_get_nthreads(type, J, fallback, GGML_PREC_Q8) / warp_size;
+    constexpr int I         = ggml_cuda_mmq_get_I(type, J, fallback, GGML_PREC_Q8);
+    static_assert(warp_size == 32 && nwarps == 8 && I == 128, "Ampere+ Q4_K MMQ expects 256 threads and I=128");
+
+    const int sub       = threadIdx.x & 7;
+    const int r_in_warp = threadIdx.x >> 3;
+
+#pragma unroll
+    for (int w = 0; w < 4; ++w) {
+        int i = (w << 5) + (threadIdx.y << 2) + r_in_warp;
+        if constexpr (fallback) {
+            i = min(i, i_max);
+        }
+        const block_q4_K * bxi = ggml_cuda_mmq_x_row<block_q4_K, has_fusion>(x, x_gate, kbx0, i, stride);
+        pf.qs[w] = __ldg(reinterpret_cast<const uint4 *>(bxi->qs) + sub);
+    }
+
+    int i_sc = (threadIdx.y << 4) + (threadIdx.x >> 1);
+    if constexpr (fallback) {
+        i_sc = min(i_sc, i_max);
+    }
+    const block_q4_K * bxi_sc = ggml_cuda_mmq_x_row<block_q4_K, has_fusion>(x, x_gate, kbx0, i_sc, stride);
+    pf.hdr = __ldg(reinterpret_cast<const uint4 *>(bxi_sc));
+}
+
+template <ggml_type type, int J, bool fallback>
+static __device__ __forceinline__ void ggml_cuda_mmq_commit_q4_K_regs(
+        const ggml_cuda_mmq_q4k_pf_regs & pf, int * __restrict__ x_tile) {
+    constexpr int sram_stride = ggml_cuda_mmq_get_sram_stride(type, J, fallback, GGML_PREC_Q8);
+    static_assert(!ggml_cuda_mmq_get_sram_staggered(type, J, fallback, GGML_PREC_Q8), "unexpected staggered layout on MMA");
+    static_assert((sram_stride & 3) == 0, "sram_stride must be 16-byte aligned");
+
+    int   * x_qs = reinterpret_cast<int *>(x_tile);
+    half2 * x_dm = reinterpret_cast<half2 *>(x_qs + 2 * MMQ_TILE_NE_K);
+
+    const int sub       = threadIdx.x & 7;
+    const int r_in_warp = threadIdx.x >> 3;
+    const int qs_col0   = ((sub >> 1) << 4) + ((sub & 1) << 2);
+
+#pragma unroll
+    for (int w = 0; w < 4; ++w) {
+        const int   i_dst = (w << 5) + (threadIdx.y << 2) + r_in_warp;
+        const uint4 q     = pf.qs[w];
+        int * row_qs      = x_qs + i_dst * sram_stride + qs_col0;
+        *reinterpret_cast<int4 *>(row_qs + 0) = make_int4(
+            int(q.x & 0x0F0F0F0Fu), int(q.y & 0x0F0F0F0Fu),
+            int(q.z & 0x0F0F0F0Fu), int(q.w & 0x0F0F0F0Fu));
+        *reinterpret_cast<int4 *>(row_qs + 8) = make_int4(
+            int((q.x >> 4) & 0x0F0F0F0Fu), int((q.y >> 4) & 0x0F0F0F0Fu),
+            int((q.z >> 4) & 0x0F0F0F0Fu), int((q.w >> 4) & 0x0F0F0F0Fu));
+    }
+
+    const int i_sc = (threadIdx.y << 4) + (threadIdx.x >> 1);
+    const int ksc  = threadIdx.x & 1;
+    const int scales_arr[3] = { int(pf.hdr.y), int(pf.hdr.z), int(pf.hdr.w) };
+
+    const int sc32 = unpack_scales_q45_K(scales_arr, ksc + 0);
+    const int  m32 = unpack_scales_q45_K(scales_arr, ksc + 2);
+    const uint8_t * sc8 = reinterpret_cast<const uint8_t *>(&sc32);
+    const uint8_t *  m8 = reinterpret_cast<const uint8_t *>(&m32);
+
+    const half2 dm = (*reinterpret_cast<const half2 *>(&pf.hdr.x)) * make_half2(1.0f, -1.0f);
+    half2 out_dm[4];
+#pragma unroll
+    for (int l = 0; l < 4; ++l) {
+        out_dm[l] = dm * make_half2(sc8[l], m8[l]);
+    }
+    *reinterpret_cast<uint4 *>(x_dm + i_sc * sram_stride + (ksc << 2)) = *reinterpret_cast<const uint4 *>(out_dm);
+}
+#endif // defined(AMPERE_MMA_AVAILABLE)
+
 template <ggml_type type, int J, bool fallback, bool has_fusion> static __device__ __forceinline__ void ggml_cuda_mmq_load_tiles_q5_K(
         const char * __restrict__ x, const char * __restrict__ x_gate, int * __restrict__ x_tile, const int kbx0, const int i_max, const int stride) {
     constexpr int warp_size   = ggml_cuda_get_physical_warp_size();
