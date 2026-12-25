@@ -4548,6 +4548,80 @@ private:
                     }
                     queue_results.send(std::move(res));
                 } break;
+            case SERVER_TASK_TYPE_RL_CLONE_SLOT:
+                {
+                    auto res = std::make_unique<server_task_result_rl_json>();
+                    res->id = task.id;
+                    try {
+                        const auto & p = task.rl_payload;
+                        const int src_id = p.at("src_slot").get<int>();
+                        if (src_id < 0 || src_id >= (int) slots.size()) {
+                            throw std::runtime_error("invalid src_slot");
+                        }
+                        auto & src = slots[src_id];
+                        if (src.is_processing()) {
+                            throw std::runtime_error("src_slot is currently processing");
+                        }
+                        if (src.prompt.n_tokens() <= 0) {
+                            throw std::runtime_error("src_slot has empty KV cache");
+                        }
+                        std::vector<int> dst_ids;
+                        for (const auto & v : p.at("dst_slots")) {
+                            const int d = v.get<int>();
+                            if (d < 0 || d >= (int) slots.size()) {
+                                throw std::runtime_error("invalid dst_slot " + std::to_string(d));
+                            }
+                            if (d == src_id) {
+                                continue;
+                            }
+                            if (slots[d].is_processing()) {
+                                throw std::runtime_error("dst_slot " + std::to_string(d) + " is currently processing");
+                            }
+                            if (std::find(dst_ids.begin(), dst_ids.end(), d) == dst_ids.end()) {
+                                dst_ids.push_back(d);
+                            }
+                        }
+
+                        const int64_t t0_us = ggml_time_us();
+                        std::vector<uint8_t> spec_state;
+                        if (spec) {
+                            common_speculative_get_state(spec.get(), src.id, spec_state);
+                        }
+
+                        for (int d : dst_ids) {
+                            auto & dst = slots[d];
+                            src.copy_prompt_to(dst);
+                            dst.lora       = src.lora;
+                            dst.rl_mm_sigs = src.rl_mm_sigs;
+                            if (spec && !spec_state.empty()) {
+                                common_speculative_set_state(spec.get(), dst.id, spec_state);
+                            }
+                        }
+
+                        // Flush deferred KV/indexer stream copies synchronously so dst slots are
+                        // independent immediately and elapsed_ms reflects true GPU copy latency.
+                        if (!dst_ids.empty()) {
+                            if (ctx_tgt) {
+                                llama_memory_update(ctx_tgt, false);
+                            }
+                            if (ctx_dft) {
+                                llama_memory_update(ctx_dft, false);
+                            }
+                        }
+
+                        const double elapsed_ms = double(ggml_time_us() - t0_us) * 1e-3;
+                        res->data = json {
+                            {"ok",         true},
+                            {"src_slot",   src_id},
+                            {"dst_slots",  dst_ids},
+                            {"n_tokens",   src.prompt.n_tokens()},
+                            {"elapsed_ms", elapsed_ms},
+                        };
+                    } catch (const std::exception & e) {
+                        res->data = json {{"ok", false}, {"error", e.what()}};
+                    }
+                    queue_results.send(std::move(res));
+                } break;
         }
 
         return true;
@@ -8245,6 +8319,7 @@ void server_routes::init_routes() {
     this->post_rl_baton_fd_check = make_rl_simple_handler(SERVER_TASK_TYPE_RL_BATON_FD_CHECK);
     this->post_rl_baton_grads_export = make_rl_simple_handler(SERVER_TASK_TYPE_RL_BATON_GRADS_EXPORT);
     this->post_rl_encode_image       = make_rl_simple_handler(SERVER_TASK_TYPE_RL_ENCODE_IMAGE);
+    this->post_rl_clone_slot         = make_rl_simple_handler(SERVER_TASK_TYPE_RL_CLONE_SLOT);
 
     this->post_rl_rollout = [this](const server_http_req & req) {
         auto res = create_response();

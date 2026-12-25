@@ -41,6 +41,7 @@ enum server_task_type {
     SERVER_TASK_TYPE_RL_BATON_FD_CHECK,
     SERVER_TASK_TYPE_RL_BATON_GRADS_EXPORT,
     SERVER_TASK_TYPE_RL_ENCODE_IMAGE,
+    SERVER_TASK_TYPE_RL_CLONE_SLOT,
 };
 
 // TODO: change this to more generic "response_format" to replace the "format_response_*" in server-common

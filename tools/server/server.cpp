@@ -252,6 +252,7 @@ static void server_register_routes(server_http_context & ctx_http, server_routes
     ctx_http.post("/rl/baton_fd_check",        ex_wrapper(routes.post_rl_baton_fd_check));
     ctx_http.post("/rl/baton_grads_export",    ex_wrapper(routes.post_rl_baton_grads_export));
     ctx_http.post("/rl/encode_image",          ex_wrapper(routes.post_rl_encode_image));
+    ctx_http.post("/rl/clone_slot",            ex_wrapper(routes.post_rl_clone_slot));
     // Save & load slots
     ctx_http.get ("/slots",                    ex_wrapper(routes.get_slots));
     ctx_http.post("/slots/:id_slot",           ex_wrapper(routes.post_slots));

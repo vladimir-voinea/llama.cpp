@@ -10,6 +10,7 @@
 #include <cmath>
 #include <iterator>
 #include <stdexcept>
+#include <thread>
 #include <type_traits>
 
 //
@@ -206,13 +207,17 @@ void llama_memory_hybrid_idx::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_i
     // only whole sequences are copied: the recurrent state ignores the range, and a shared cell holds a single pool grouping
     GGML_ASSERT(p0 <= 0 && p1 < 0 && "partial seq_cp is not supported");
 
-    llama_memory_hybrid::seq_cp(seq_id_src, seq_id_dst, p0, p1);
-
     if (mem_idx) {
-        mem_idx->seq_cp(seq_id_src, seq_id_dst, p0, p1);
+        std::thread th_idx([&]() {
+            mem_idx->seq_cp(seq_id_src, seq_id_dst, p0, p1);
+        });
+        llama_memory_hybrid::seq_cp(seq_id_src, seq_id_dst, p0, p1);
+        th_idx.join();
         // a whole sequence copy gives the destination the source's pools, rep rows included: the source keeps its
         // pooled keys, the destination rebuilds its layout and re-pools into the same rows
         mem_idx_stale_set(seq_id_dst, 0);
+    } else {
+        llama_memory_hybrid::seq_cp(seq_id_src, seq_id_dst, p0, p1);
     }
 }
 

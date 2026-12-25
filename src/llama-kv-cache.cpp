@@ -692,29 +692,7 @@ void llama_kv_cache::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, ll
     sc_info.ssrc.push_back(s0);
     sc_info.sdst.push_back(s1);
 
-    v_cells[s1].reset();
-    for (uint32_t i = 0; i < v_cells[s0].size(); ++i) {
-        if (v_cells[s0].seq_has(i, seq_id_src)) {
-            llama_pos pos   = v_cells[s0].pos_get(i);
-            llama_pos shift = v_cells[s0].get_shift(i);
-
-            llama_kv_cell_ext ext = v_cells[s0].ext_get(i);
-
-            if (shift != 0) {
-                pos -= shift;
-                assert(pos >= 0);
-            }
-
-            v_cells[s1].pos_set(i, pos);
-            v_cells[s1].seq_add(i, seq_id_dst);
-
-            if (shift != 0) {
-                v_cells[s1].pos_add(i, shift);
-            }
-
-            v_cells[s1].ext_set(i, ext);
-        }
-    }
+    v_cells[s1].copy_seq_from(v_cells[s0], seq_id_src, seq_id_dst);
 
     v_heads[s1] = v_heads[s0];
 
@@ -1005,6 +983,11 @@ bool llama_kv_cache::update(llama_context * lctx, bool do_shift, const stream_co
 
         const size_t n_copy = sc_info.ssrc.size();
 
+        std::vector<ggml_tensor> srcs_storage;
+        std::vector<ggml_tensor> dsts_storage;
+        srcs_storage.reserve(n_copy * layers.size() * 2);
+        dsts_storage.reserve(n_copy * layers.size() * 2);
+
         for (size_t i = 0; i < n_copy; ++i) {
             const auto ssrc = sc_info.ssrc[i];
             const auto sdst = sc_info.sdst[i];
@@ -1016,15 +999,50 @@ bool llama_kv_cache::update(llama_context * lctx, bool do_shift, const stream_co
 
             assert(ssrc != sdst);
 
+            const uint32_t used_hi = std::min<uint32_t>(
+                (uint32_t) get_size(),
+                std::max(v_cells[ssrc].used_max_p1(), v_cells[sdst].used_max_p1()));
+            if (used_hi == 0) {
+                continue;
+            }
+
             for (uint32_t il = 0; il < layers.size(); ++il) {
                 const auto & layer = layers[il];
 
-                ggml_backend_tensor_copy(layer.k_stream[ssrc], layer.k_stream[sdst]);
+                {
+                    ggml_tensor ks = *layer.k_stream[ssrc];
+                    ggml_tensor kd = *layer.k_stream[sdst];
+                    if (used_hi < (uint32_t) ks.ne[1]) {
+                        ks.ne[1] = kd.ne[1] = used_hi;
+                        ks.nb[2] = kd.nb[2] = ks.nb[1] * used_hi;
+                        ks.nb[3] = kd.nb[3] = ks.nb[2];
+                    }
+                    srcs_storage.push_back(ks);
+                    dsts_storage.push_back(kd);
+                }
 
                 if (layer.v_stream[ssrc]) {
-                    ggml_backend_tensor_copy(layer.v_stream[ssrc], layer.v_stream[sdst]);
+                    ggml_tensor vs = *layer.v_stream[ssrc];
+                    ggml_tensor vd = *layer.v_stream[sdst];
+                    if (!v_trans && used_hi < (uint32_t) vs.ne[1]) {
+                        vs.ne[1] = vd.ne[1] = used_hi;
+                        vs.nb[2] = vd.nb[2] = vs.nb[1] * used_hi;
+                        vs.nb[3] = vd.nb[3] = vs.nb[2];
+                    }
+                    srcs_storage.push_back(vs);
+                    dsts_storage.push_back(vd);
                 }
             }
+        }
+
+        if (!srcs_storage.empty()) {
+            std::vector<const ggml_tensor *> srcs_ptr(srcs_storage.size());
+            std::vector<ggml_tensor *>       dsts_ptr(dsts_storage.size());
+            for (size_t k = 0; k < srcs_storage.size(); ++k) {
+                srcs_ptr[k] = &srcs_storage[k];
+                dsts_ptr[k] = &dsts_storage[k];
+            }
+            ggml_backend_tensor_copy_n(srcs_ptr.data(), dsts_ptr.data(), srcs_ptr.size());
         }
     }
 

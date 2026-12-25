@@ -42,6 +42,103 @@ static inline int ctz64(uint64_t x) {
 #endif
 }
 
+// number of leading zero bits, x != 0
+static inline int clz64(uint64_t x) {
+#if defined(_MSC_VER)
+    unsigned long i;
+#if defined(_WIN64)
+    _BitScanReverse64(&i, x);
+    return 63 - (int) i;
+#else
+    if (_BitScanReverse(&i, (unsigned long) (x >> 32))) {
+        return 31 - (int) i;
+    }
+    _BitScanReverse(&i, (unsigned long) x);
+    return 63 - (int) i;
+#endif
+#else
+    return __builtin_clzll(x);
+#endif
+}
+
+// Zero-allocation O(1) bitset tracking occupied KV cell indices (replaces std::set<uint32_t> heap rb-tree)
+struct llama_kv_used_bitset {
+    std::vector<uint64_t> words;
+    uint32_t              n_set = 0;
+
+    void resize(uint32_t n) {
+        words.assign((n + 63) / 64, 0ULL);
+        n_set = 0;
+    }
+
+    void clear() {
+        if (n_set > 0) {
+            std::fill(words.begin(), words.end(), 0ULL);
+            n_set = 0;
+        }
+    }
+
+    bool     empty() const { return n_set == 0; }
+    uint32_t size()  const { return n_set; }
+
+    void insert(uint32_t i) {
+        uint64_t & w = words[i >> 6];
+        const uint64_t m = 1ULL << (i & 63);
+        if (!(w & m)) {
+            w |= m;
+            ++n_set;
+        }
+    }
+
+    void erase(uint32_t i) {
+        uint64_t & w = words[i >> 6];
+        const uint64_t m = 1ULL << (i & 63);
+        if (w & m) {
+            w &= ~m;
+            --n_set;
+        }
+    }
+
+    uint32_t min_idx() const {
+        if (n_set == 0) {
+            return 0;
+        }
+        for (size_t w = 0; w < words.size(); ++w) {
+            if (words[w] != 0ULL) {
+                return (uint32_t)(w << 6) + (uint32_t) ctz64(words[w]);
+            }
+        }
+        return 0;
+    }
+
+    uint32_t max_p1() const {
+        if (n_set == 0) {
+            return 0;
+        }
+        for (size_t w = words.size(); w > 0; --w) {
+            const uint64_t v = words[w - 1];
+            if (v != 0ULL) {
+                return (uint32_t)((w - 1) << 6) + (uint32_t)(64 - clz64(v));
+            }
+        }
+        return 0;
+    }
+
+    template <typename Fn>
+    void for_each(Fn && fn) const {
+        if (n_set == 0) {
+            return;
+        }
+        for (size_t w = 0; w < words.size(); ++w) {
+            uint64_t b = words[w];
+            while (b != 0ULL) {
+                fn((uint32_t)(w << 6) + (uint32_t) ctz64(b));
+                b &= b - 1;
+            }
+        }
+    }
+};
+
 struct llama_kv_cell_ext {
     // 2D spatial positions, typically used for M-RoPE
     llama_pos x = 0;
@@ -78,20 +175,81 @@ public:
     using seq_set_t = std::bitset<LLAMA_MAX_SEQ>;
 
     void reset() {
-        for (uint32_t i = 0; i < pos.size(); ++i) {
-            pos[i]   = -1;
-            ext[i].reset();
-            shift[i] =  0;
-            seq[i].reset();
+        if (used.empty() && !has_shift) {
+            return;
         }
 
-        has_shift = false;
+        used.for_each([&](uint32_t i) {
+            pos[i] = -1;
+            ext[i].reset();
+            seq[i].reset();
+        });
+
+        if (has_shift) {
+            std::fill(shift.begin(), shift.end(), 0);
+            has_shift = false;
+        }
 
         used.clear();
 
         for (uint32_t s = 0; s < LLAMA_MAX_SEQ; ++s) {
             seq_pos[s].clear();
             std::fill(seq_bits[s].begin(), seq_bits[s].end(), 0);
+        }
+    }
+
+    void copy_seq_from(const llama_kv_cells & src, llama_seq_id seq_id_src, llama_seq_id seq_id_dst) {
+        reset();
+        if (src.used.empty() || src.seq_pos[seq_id_src].empty()) {
+            return;
+        }
+        if (seq_bits[seq_id_dst].empty()) {
+            seq_bits[seq_id_dst].assign((pos.size() + 63) / 64, 0);
+        }
+        // Fast path when src stream exclusively holds seq_id_src (always true in non-unified -np N and single-seq streams)
+        if (src.seq_pos[seq_id_src].size() == src.used.size()) {
+            const uint32_t hi = src.used_max_p1();
+            const uint32_t nw = (hi + 63) / 64;
+            std::memcpy(pos.data(), src.pos.data(), hi * sizeof(llama_pos));
+            std::memcpy(ext.data(), src.ext.data(), hi * sizeof(llama_kv_cell_ext));
+            if (src.has_shift) {
+                std::memcpy(shift.data(), src.shift.data(), hi * sizeof(llama_pos));
+                has_shift = true;
+            }
+            std::memcpy(used.words.data(), src.used.words.data(), nw * sizeof(uint64_t));
+            used.n_set = src.used.n_set;
+            std::memcpy(seq_bits[seq_id_dst].data(), src.seq_bits[seq_id_src].data(), nw * sizeof(uint64_t));
+            seq_pos[seq_id_dst] = src.seq_pos[seq_id_src];
+            seq_set_t dst_mask;
+            dst_mask.set(seq_id_dst);
+            for (uint32_t w = 0; w < nw; ++w) {
+                for (uint64_t b = used.words[w]; b != 0ULL; b &= b - 1) {
+                    seq[(w << 6) + (uint32_t) ctz64(b)] = dst_mask;
+                }
+            }
+            return;
+        }
+
+        auto & dst_sp   = seq_pos[seq_id_dst];
+        auto & dst_bits = seq_bits[seq_id_dst];
+        const uint32_t nw = (src.used_max_p1() + 63) / 64;
+        const auto & src_bits = src.seq_bits[seq_id_src];
+        for (uint32_t w = 0; w < nw && w < src_bits.size(); ++w) {
+            for (uint64_t b = src_bits[w]; b != 0ULL; b &= b - 1) {
+                const uint32_t i = (w << 6) + (uint32_t) ctz64(b);
+                const llama_pos sh = src.shift[i];
+                assert(src.pos[i] >= sh);
+                pos[i] = src.pos[i];
+                ext[i] = src.ext[i];
+                seq[i].set(seq_id_dst);
+                if (sh != 0) {
+                    shift[i]  = sh;
+                    has_shift = true;
+                }
+                used.insert(i);
+                dst_sp.insert(dst_sp.end(), { pos[i], i });
+                dst_bits[i / 64] |= (1ull << (i % 64));
+            }
         }
     }
 
@@ -108,16 +266,18 @@ public:
     }
 
     void resize(uint32_t n) {
-        pos.resize(n);
-        ext.resize(n);
-        shift.resize(n);
-        seq.resize(n);
+        pos.assign(n, -1);
+        ext.assign(n, llama_kv_cell_ext{});
+        shift.assign(n, 0);
+        seq.assign(n, seq_set_t{});
+
+        has_shift = false;
+        used.resize(n);
 
         for (uint32_t s = 0; s < LLAMA_MAX_SEQ; ++s) {
+            seq_pos[s].clear();
             seq_bits[s].clear();
         }
-
-        reset();
     }
 
     bool is_empty(uint32_t i) const {
@@ -134,13 +294,13 @@ public:
     // the index of the first cell that is used
     // return 0 if no cells are used
     uint32_t used_min() const {
-        return used.empty() ? 0 : *used.begin();
+        return used.min_idx();
     }
 
     // the index of the last cell that is used + 1
     // return 0 if no cells are used
     uint32_t used_max_p1() const {
-        return used.empty() ? 0 : *used.rbegin() + 1;
+        return used.max_p1();
     }
 
     bool get_has_shift() const {
@@ -652,7 +812,7 @@ private:
     bool has_shift = false;
 
     // set of indices of used cells (i.e. pos[i] != -1, allowed to not have any seq_id)
-    std::set<uint32_t> used;
+    llama_kv_used_bitset used;
 
     std::vector<llama_pos> pos;
 

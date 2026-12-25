@@ -904,6 +904,9 @@ extern "C" {
     // Check if the memory supports shifting
     LLAMA_API bool llama_memory_can_shift(llama_memory_t mem);
 
+    // Flush pending memory updates (e.g. deferred stream copies queued by llama_memory_seq_cp)
+    LLAMA_API bool llama_memory_update(struct llama_context * ctx, bool optimize);
+
     //
     // State / sessions
     //

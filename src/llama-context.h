@@ -552,6 +552,9 @@ private:
     // true after the prism.hadamard coverage check passes on a reserved graph
     bool hadamard_verified = false;
 
+    mutable bool in_memory_update      = false;
+    mutable bool mem_update_used_sched = false;
+
     // perf
     mutable int64_t t_start_us  = 0;
     mutable int64_t t_load_us   = 0;

@@ -1345,20 +1345,17 @@ bool llama_context::memory_update(bool optimize) {
                 }
         }
 
-        // reset the previous graph results to make sure that they won't be reused
-        // TODO: make mctx->apply() report if a graph reserve is needed, then reset graph results only if the memory module reset the scheduler
-        for (auto & res : gf_res_prev) {
-            res->reset();
-        }
-        gf_res_prev_active = nullptr;
+        in_memory_update      = true;
+        mem_update_used_sched = false;
+        const bool apply_ok   = mctx->apply();
+        in_memory_update      = false;
 
-        // the memory update graphs use the compute buffer without the MoE cache banks
-        if (moe_cache) {
-            moe_cache->borrow_invalidate();
-        }
-
-        if (!mctx->apply()) {
+        if (!apply_ok) {
             LLAMA_LOG_ERROR("%s: failed to apply memory update\n", __func__);
+        }
+
+        if (!mem_update_used_sched) {
+            return false;
         }
     }
 
@@ -3495,6 +3492,16 @@ uint32_t llama_context::graph_max_nodes() const {
 }
 
 llm_graph_result * llama_context::get_gf_res_reserve() const {
+    if (in_memory_update && !mem_update_used_sched) {
+        mem_update_used_sched = true;
+        for (auto & res : gf_res_prev) {
+            res->reset();
+        }
+        const_cast<llama_context *>(this)->gf_res_prev_active = nullptr;
+        if (moe_cache) {
+            moe_cache->borrow_invalidate();
+        }
+    }
     return static_cast<llm_graph_result *>(gf_res_reserve.get());
 }
 
@@ -6376,6 +6383,14 @@ bool llama_memory_can_shift(llama_memory_t mem) {
     }
 
     return mem->get_can_shift();
+}
+
+bool llama_memory_update(struct llama_context * ctx, bool optimize) {
+    if (!ctx) {
+        return false;
+    }
+
+    return ctx->memory_update(optimize);
 }
 
 // llama state API
