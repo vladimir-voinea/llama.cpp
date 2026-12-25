@@ -687,17 +687,14 @@ struct VoltaBatonTrainer {
                 total_lora_elems = (int64_t)tot;
                 if (tot > 0) {
                     const size_t bytes = tot * sizeof(float);
+                    // Allocate d_master + d_grad up front; lazily allocate AdamW moments d_m/d_v only when do_step!=0 (saves 1.09 GiB V100 VRAM!)
                     if (cudaMalloc(&d_master, bytes) != cudaSuccess ||
-                        cudaMalloc(&d_grad,   bytes) != cudaSuccess ||
-                        cudaMalloc(&d_m,      bytes) != cudaSuccess ||
-                        cudaMalloc(&d_v,      bytes) != cudaSuccess) {
+                        cudaMalloc(&d_grad,   bytes) != cudaSuccess) {
                         release_opt();
-                        err = "OOM FP32 LoRA optimizer states";
+                        err = "OOM FP32 LoRA master/grad buffers";
                         return false;
                     }
                     cudaMemsetAsync(d_grad, 0, bytes, stream);
-                    cudaMemsetAsync(d_m,    0, bytes, stream);
-                    cudaMemsetAsync(d_v,    0, bytes, stream);
                 }
                 opt_step = 0;
                 loss_scale = 1024.0f;
@@ -718,8 +715,29 @@ struct VoltaBatonTrainer {
                         reinterpret_cast<const half *>(st.f16_ptr), d_master + st.offset, st.n_elems);
                 }
             }
+            // Invalidate sibling prefix KV cache whenever LoRA weights reload (including external do_step=0 reloads!)
+            cached_prefix_len = 0;
+            cached_prefix_ids.clear();
             synced_lora_version = m.lora_version;
         }
+        return true;
+    }
+
+    bool ensure_opt_moments(cudaStream_t stream, std::string & err) {
+        if (total_lora_elems <= 0 || (d_m != nullptr && d_v != nullptr)) return true;
+        const size_t bytes = (size_t)total_lora_elems * sizeof(float);
+        if (!d_m && cudaMalloc(&d_m, bytes) != cudaSuccess) {
+            err = "OOM FP32 AdamW d_m";
+            return false;
+        }
+        if (!d_v && cudaMalloc(&d_v, bytes) != cudaSuccess) {
+            cudaFree(d_m);
+            d_m = nullptr;
+            err = "OOM FP32 AdamW d_v";
+            return false;
+        }
+        cudaMemsetAsync(d_m, 0, bytes, stream);
+        cudaMemsetAsync(d_v, 0, bytes, stream);
         return true;
     }
 
@@ -1398,6 +1416,8 @@ struct VoltaBatonTrainer {
         }
 
         if (!cfg.do_step) return;
+        std::string merr;
+        if (!ensure_opt_moments(stream, merr)) return;
 
         ++opt_step;
         const float bc1_inv = 1.0f / (1.0f - std::pow(cfg.beta1, (float)opt_step));
@@ -1478,11 +1498,15 @@ bool ggml_cuda_rl_baton_step(
 
     if (cfg->reset_opt && tr.total_lora_elems > 0) {
         const size_t bytes = (size_t)tr.total_lora_elems * sizeof(float);
-        cudaMemsetAsync(tr.d_m, 0, bytes, stream);
-        cudaMemsetAsync(tr.d_v, 0, bytes, stream);
+        if (tr.d_m) cudaMemsetAsync(tr.d_m, 0, bytes, stream);
+        if (tr.d_v) cudaMemsetAsync(tr.d_v, 0, bytes, stream);
         tr.opt_step = 0;
         tr.loss_scale = 1024.0f;
         tr.good_steps = 0;
+    }
+    if (cfg->do_step && !tr.ensure_opt_moments(stream, err)) {
+        snprintf(out->err, sizeof(out->err), "%s", err.c_str());
+        return false;
     }
     if (cfg->zero_grad_before && tr.total_lora_elems > 0) {
         cudaMemsetAsync(tr.d_grad, 0, (size_t)tr.total_lora_elems * sizeof(float), stream);
@@ -1668,4 +1692,50 @@ bool ggml_cuda_rl_baton_fd_check(
     out->max_rel_err = max_rel;
     out->ok = 1;
     return true;
+}
+
+bool ggml_cuda_volta_rl_baton_copy_grad(
+    ggml_backend_t backend,
+    const void   * f16_ptr,
+    float        * dst_host_f32,
+    int64_t        numel,
+    double       * out_loss_scale)
+{
+    if (!backend || !f16_ptr || !dst_host_f32 || numel <= 0) return false;
+    std::lock_guard<std::mutex> lock(g_baton_mutex);
+    auto * ctx = reinterpret_cast<ggml_backend_cuda_context *>(backend->context);
+    cudaSetDevice(ctx->device);
+    cudaStream_t stream = ctx->stream();
+
+    auto & tr = get_baton_trainer();
+    if (!tr.d_grad || tr.total_lora_elems <= 0) return false;
+
+    auto try_copy = [&](const std::vector<LoraParamState> & lst) -> bool {
+        for (const auto & st : lst) {
+            if (st.f16_ptr == f16_ptr && st.n_elems == numel) {
+                if (cudaMemcpyAsync(
+                        dst_host_f32,
+                        tr.d_grad + st.offset,
+                        (size_t)numel * sizeof(float),
+                        cudaMemcpyDeviceToHost,
+                        stream) != cudaSuccess) {
+                    return false;
+                }
+                if (cudaStreamSynchronize(stream) != cudaSuccess) {
+                    return false;
+                }
+                const float inv_ls = (tr.loss_scale > 0.0f) ? (1.0f / tr.loss_scale) : 1.0f;
+                if (inv_ls != 1.0f) {
+                    for (int64_t i = 0; i < numel; ++i) {
+                        dst_host_f32[i] *= inv_ls;
+                    }
+                }
+                if (out_loss_scale) *out_loss_scale = (double)tr.loss_scale;
+                return true;
+            }
+        }
+        return false;
+    };
+
+    return try_copy(tr.params_a) || try_copy(tr.params_b);
 }

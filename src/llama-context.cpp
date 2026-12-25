@@ -5956,17 +5956,20 @@ bool llama_context::rl_baton_export_grads_gguf(
     }
     synchronize();
 
-    if (model.arch != LLM_ARCH_NEMOCHONK) {
-        set_err("rl_baton_export_grads_gguf currently implemented for NemoChonk");
+    if (model.arch != LLM_ARCH_NEMOCHONK && model.arch != LLM_ARCH_MUSE_GLIMMER) {
+        set_err("rl_baton_export_grads_gguf supports NemoChonk and Muse Glimmer only");
         return false;
     }
     ggml_backend_dev_t dev = model.dev_output();
     ggml_backend_t backend = dev ? backend_from_dev(dev) : nullptr;
     auto * reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
     using copy_grad_fn_t = bool (*)(ggml_backend_t, const void *, float *, int64_t, double *);
-    auto fn_copy = reg ? (copy_grad_fn_t) ggml_backend_reg_get_proc_address(reg, "ggml_cuda_nemochonk_rl_baton_copy_grad") : nullptr;
+    const char * copy_proc_name = (model.arch == LLM_ARCH_NEMOCHONK)
+        ? "ggml_cuda_nemochonk_rl_baton_copy_grad"
+        : "ggml_cuda_volta_rl_baton_copy_grad";
+    auto fn_copy = reg ? (copy_grad_fn_t) ggml_backend_reg_get_proc_address(reg, copy_proc_name) : nullptr;
     if (!backend || !fn_copy) {
-        set_err("ggml_cuda_nemochonk_rl_baton_copy_grad proc not found");
+        set_err((std::string(copy_proc_name) + " proc not found").c_str());
         return false;
     }
 

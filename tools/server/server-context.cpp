@@ -3831,9 +3831,40 @@ private:
                 {
                     auto res = std::make_unique<server_task_result_rl_json>();
                     res->id = task.id;
+                    std::string tmp_b64_path;
+                    struct tmp_guard {
+                        std::string & p;
+                        ~tmp_guard() {
+                            if (!p.empty()) {
+                                std::error_code ec;
+                                std::filesystem::remove(p, ec);
+                            }
+                        }
+                    } guard{tmp_b64_path};
                     try {
                         const auto & p = task.rl_payload;
-                        const std::string path = p.at("path").get<std::string>();
+                        std::string path = p.value("path", std::string(""));
+                        if (p.contains("gguf_b64") && p.at("gguf_b64").is_string() && !p.at("gguf_b64").get<std::string>().empty()) {
+                            auto raw = rl_base64_decode(p.at("gguf_b64").get<std::string>());
+                            if (raw.empty()) {
+                                throw std::runtime_error("empty gguf_b64 in /rl/lora/load");
+                            }
+                            tmp_b64_path = (std::filesystem::temp_directory_path() /
+                                ("llama_rl_lora_" + std::to_string(ggml_time_us()) + "_" + std::to_string(task.id) + ".gguf")).string();
+                            std::ofstream ofs(tmp_b64_path, std::ios::binary);
+                            if (!ofs) {
+                                throw std::runtime_error("failed to write temp LoRA GGUF: " + tmp_b64_path);
+                            }
+                            ofs.write(reinterpret_cast<const char *>(raw.data()), (std::streamsize) raw.size());
+                            ofs.close();
+                            if (!ofs) {
+                                throw std::runtime_error("short write on temp LoRA GGUF: " + tmp_b64_path);
+                            }
+                            path = tmp_b64_path;
+                        }
+                        if (path.empty()) {
+                            throw std::runtime_error("/rl/lora/load requires 'path' or 'gguf_b64'");
+                        }
                         const bool has_scale   = p.contains("scale");
                         const float scale      = has_scale ? p.at("scale").get<float>() : 1.0f;
 
@@ -4420,9 +4451,28 @@ private:
                 {
                     auto res = std::make_unique<server_task_result_rl_json>();
                     res->id = task.id;
+                    std::string tmp_grad_path;
+                    struct tmp_guard {
+                        std::string & p;
+                        ~tmp_guard() {
+                            if (!p.empty()) {
+                                std::error_code ec;
+                                std::filesystem::remove(p, ec);
+                            }
+                        }
+                    } guard{tmp_grad_path};
                     try {
                         const auto & p = task.rl_payload;
-                        const std::string path = p.at("path").get<std::string>();
+                        const bool return_b64 = p.value("return_b64", false);
+                        std::string path = p.value("path", std::string(""));
+                        if (path.empty()) {
+                            if (!return_b64) {
+                                throw std::runtime_error("/rl/baton_grads_export requires 'path' or 'return_b64': true");
+                            }
+                            tmp_grad_path = (std::filesystem::temp_directory_path() /
+                                ("llama_rl_grads_" + std::to_string(ggml_time_us()) + "_" + std::to_string(task.id) + ".gguf")).string();
+                            path = tmp_grad_path;
+                        }
                         common_set_adapter_lora(ctx_tgt, params_base.lora_adapters);
                         double grad_norm = 0.0;
                         int32_t found_inf = 0;
@@ -4432,14 +4482,26 @@ private:
                             throw std::runtime_error(err[0] ? std::string(err) : std::string("llama_rl_baton_export_grads_gguf failed"));
                         }
                         uint64_t fbytes = std::filesystem::exists(path) ? (uint64_t) std::filesystem::file_size(path) : 0;
+                        std::string b64_out;
+                        if (return_b64 && fbytes > 0) {
+                            std::ifstream ifs(path, std::ios::binary);
+                            std::vector<uint8_t> raw((size_t) fbytes);
+                            if (!ifs || !ifs.read(reinterpret_cast<char *>(raw.data()), (std::streamsize) fbytes)) {
+                                throw std::runtime_error("failed reading exported grads GGUF for return_b64");
+                            }
+                            b64_out = rl_base64_encode(raw.data(), raw.size());
+                        }
                         res->data = json {
                             {"ok",        true},
-                            {"path",      path},
+                            {"path",      tmp_grad_path.empty() ? path : std::string("")},
                             {"n_tensors", n_tensors},
                             {"bytes",     fbytes},
                             {"grad_norm", grad_norm},
                             {"found_inf", found_inf != 0},
                         };
+                        if (return_b64) {
+                            res->data["gguf_b64"] = std::move(b64_out);
+                        }
                     } catch (const std::exception & e) {
                         res->data = json {{"ok", false}, {"error", e.what()}};
                     }

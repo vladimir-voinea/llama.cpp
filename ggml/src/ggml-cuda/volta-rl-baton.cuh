@@ -163,3 +163,10 @@ bool ggml_cuda_rl_baton_fd_check(
     int32_t                          leg_len,
     float                            fd_eps,
     volta_baton_fd_result          * out);
+
+bool ggml_cuda_volta_rl_baton_copy_grad(
+    ggml_backend_t backend,
+    const void   * f16_ptr,
+    float        * dst_host_f32,
+    int64_t        numel,
+    double       * out_loss_scale);
