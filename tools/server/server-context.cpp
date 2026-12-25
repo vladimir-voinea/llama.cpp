@@ -3808,6 +3808,8 @@ private:
                             rl_lora_idx = (int) params_base.lora_adapters.size();
                             params_base.lora_adapters.push_back(info);
                         }
+                        for (auto & s : slots) { s.lora = params_base.lora_adapters; }
+                        common_set_adapter_lora(ctx_tgt, params_base.lora_adapters);
                         clear_all_caches_for_rl();
 
                         uint64_t n_tensors = 0, n_params = 0, n_bytes = 0;
@@ -3897,6 +3899,8 @@ private:
                             info.ptr   = adapter;
                             rl_lora_idx = (int) params_base.lora_adapters.size();
                             params_base.lora_adapters.push_back(info);
+                            for (auto & s : slots) { s.lora = params_base.lora_adapters; }
+                            common_set_adapter_lora(ctx_tgt, params_base.lora_adapters);
                             clear_all_caches_for_rl();
                             res->data = json {
                                 {"ok",           true},

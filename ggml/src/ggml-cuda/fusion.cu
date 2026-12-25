@@ -2227,6 +2227,12 @@ static bool ggml_cuda_mul_mat_vec_q_group_candidate(const ggml_tensor * node) {
         }
     }
     const ggml_tensor * src0 = node->src[0];
+    const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
+    if (ggml_cuda_rl_exact_k_mode() == 1 ||
+        ggml_cuda_volta_q4k_is_repacked(src0->data, nullptr, nullptr) ||
+        ggml_cuda_volta_q4k_can_repack(src0, cc)) {
+        return false;
+    }
     // a view gets its buffer at allocation, so take the buffer of the tensor it views
     const ggml_backend_buffer_t buf = (src0->view_src ? src0->view_src : src0)->buffer;
     return ggml_cuda_mul_mat_vec_q_group_supports_type(src0->type) && ggml_is_matrix(src0) && buf &&
