@@ -4609,22 +4609,13 @@ private:
 
                             // Register forward Q4_1 KV cache pointers so Baton backward reuses
                             // the exact forward-quantized Q4_1 blocks (eliminates nibble flips).
-                            // Falls back to recompute+quantize if extraction fails.
+                            // NOTE: Disabled by default - KV cache layouts differ between
+                            // llama.cpp and Baton (Hadamard rotation, block ordering).
+                            // TODO: Implement proper layout-aware copy or direct kernel access.
+                            // Falls back to recompute+quantize.
                             {
-                                std::vector<const void *> fwd_k_ptrs, fwd_v_ptrs;
-                                int32_t fwd_max_tokens = 0;
-                                if (server_extract_fwd_q4_1_kv_cache(ctx_tgt, fwd_k_ptrs, fwd_v_ptrs, fwd_max_tokens)) {
-                                    llama_rl_baton_set_fwd_kv_cache(
-                                        ctx_tgt,
-                                        fwd_k_ptrs.empty() ? nullptr : fwd_k_ptrs.data(),
-                                        fwd_v_ptrs.empty() ? nullptr : fwd_v_ptrs.data(),
-                                        fwd_max_tokens);
-                                    SRV_INF("[rl-baton] registered forward Q4_1 KV cache pointers (%d layers, max_tokens=%d)\n",
-                                            (int) fwd_k_ptrs.size(), fwd_max_tokens);
-                                } else {
-                                    llama_rl_baton_set_fwd_kv_cache(ctx_tgt, nullptr, nullptr, 0);
-                                    SRV_INF("%s", "[rl-baton] forward Q4_1 KV cache extraction failed; using recompute+quantize fallback\n");
-                                }
+                                llama_rl_baton_set_fwd_kv_cache(ctx_tgt, nullptr, nullptr, 0);
+                                SRV_INF("%s", "[rl-baton] forward Q4_1 KV cache reuse disabled (layout mismatch); using recompute+quantize fallback\n");
                             }
 
                             if (!llama_rl_baton_step(ctx_tgt, c_eps.data(), (int32_t) c_eps.size(), &cfg, &bres) || !bres.ok) {
