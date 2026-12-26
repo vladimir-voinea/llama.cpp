@@ -385,6 +385,13 @@ private:
     llama_memory_params params_mem = {}; // kept to recreate the memory if auto flash attention resolves to disabled
     llama_moe_cache_ptr moe_cache;
 
+    // Forward-pass Q4_1 KV cache device pointers for Baton RL backward reuse.
+    // Set via llama_rl_baton_set_fwd_kv_cache() before llama_rl_baton_step().
+    // Arrays of length n_layer (model.hparams.n_layer()); nullptr disables reuse.
+    const void * const * rl_fwd_k_cache_q4_1 = nullptr; // [n_layer] device pointers
+    const void * const * rl_fwd_v_cache_q4_1 = nullptr; // [n_layer] device pointers
+    int32_t              rl_fwd_kv_max_tokens = 0;       // total token capacity
+
     // decode output (2-dimensional array: [n_outputs][n_vocab])
     buffer_view<float> logits = {nullptr, 0};
 

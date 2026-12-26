@@ -1232,10 +1232,28 @@ struct VoltaBatonTrainer {
             if (write_kv) {
                 const int64_t blk_off = (int64_t)kv_s * blks_per_tok;
                 const int64_t n_blks  = (int64_t)T    * blks_per_tok;
-                volta_bt_launch_fwht<128, float>(s_d_k,   s_d_k, (int64_t)T * H_kv, stream);
-                volta_bt_launch_fwht<64,  float>(s_v_pre, s_d_v, (int64_t)T * H_kv * (Hd / 64), stream);
-                volta_quantize_f32_to_q4_1(s_d_k, k_q4 + blk_off, n_blks, stream);
-                volta_quantize_f32_to_q4_1(s_d_v, v_q4 + blk_off, n_blks, stream);
+                // When forward Q4_1 KV cache pointers are provided (from llama.cpp KV cache
+                // populated during /rl/teacher_lp), copy the forward-quantized blocks directly.
+                // This eliminates forward-vs-backward GEMM tiling nibble flips (~1e-5 FP32
+                // difference -> ±1 nibble flip -> kl ~0.004-0.005). Zero extra VRAM, faster.
+                if (m.fwd_k_cache_q4_1 && m.fwd_v_cache_q4_1 &&
+                    m.fwd_k_cache_q4_1[il] && m.fwd_v_cache_q4_1[il] &&
+                    kv_s + T <= m.fwd_kv_max_tokens) {
+                    const size_t src_off_bytes = (size_t)kv_s * (size_t)blks_per_tok * sizeof(volta_block_q4_1);
+                    const size_t copy_bytes    = (size_t)n_blks * sizeof(volta_block_q4_1);
+                    cudaMemcpyAsync(k_q4 + blk_off,
+                        (const char *)m.fwd_k_cache_q4_1[il] + src_off_bytes,
+                        copy_bytes, cudaMemcpyDeviceToDevice, stream);
+                    cudaMemcpyAsync(v_q4 + blk_off,
+                        (const char *)m.fwd_v_cache_q4_1[il] + src_off_bytes,
+                        copy_bytes, cudaMemcpyDeviceToDevice, stream);
+                } else {
+                    // Fallback: recompute + quantize (standalone unit test without live KV cache)
+                    volta_bt_launch_fwht<128, float>(s_d_k,   s_d_k, (int64_t)T * H_kv, stream);
+                    volta_bt_launch_fwht<64,  float>(s_v_pre, s_d_v, (int64_t)T * H_kv * (Hd / 64), stream);
+                    volta_quantize_f32_to_q4_1(s_d_k, k_q4 + blk_off, n_blks, stream);
+                    volta_quantize_f32_to_q4_1(s_d_v, v_q4 + blk_off, n_blks, stream);
+                }
             }
             // 4. FlashAttention forward over Hadamard-rotated Q4_1 Global KV (saving exact LSE for STE backward) + inverse V rotation
             volta_fattn_q4_1_fwd_lse(

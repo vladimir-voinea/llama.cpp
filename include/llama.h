@@ -1332,6 +1332,20 @@ extern "C" {
             const struct llama_rl_baton_step_cfg * cfg,
             struct llama_rl_baton_step_result * out);
 
+    // Register forward-pass Q4_1 KV cache device pointers (from llama.cpp KV cache
+    // populated during /rl/teacher_lp) so the Baton backward can reuse the exact
+    // forward-quantized Q4_1 blocks instead of recomputing + re-quantizing K/V.
+    // Eliminates forward-vs-backward GEMM tiling nibble flips (kl ~0.004-0.005 -> ~0).
+    // Arrays of length n_layer; entries for SWA layers are ignored (SWA stays F16).
+    // Layout: [n_kv_total, H_kv, Hd/32] volta_block_q4_1 blocks, row-major over tokens.
+    // Pass nullptr to disable (fallback to recompute+quantize).
+    // Call before llama_rl_baton_step; pointers remain valid until next call.
+    LLAMA_API void llama_rl_baton_set_fwd_kv_cache(
+            struct llama_context * ctx,
+            const void * const * fwd_k_cache_q4_1,  // [n_layer] device pointers
+            const void * const * fwd_v_cache_q4_1,  // [n_layer] device pointers
+            int32_t fwd_kv_max_tokens);              // total token capacity
+
     LLAMA_API bool llama_rl_baton_fd_check(
             struct llama_context * ctx,
             const struct llama_rl_baton_episode * ep,

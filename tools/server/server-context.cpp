@@ -18,6 +18,8 @@
 #include "fit.h"
 #include "llama.h"
 #include "../../src/llama-ext.h" // staging API: llama_get_embeddings_pool_span
+#include "../../src/llama-kv-cache.h" // Q4_1 KV cache tensor access for Baton RL backward reuse
+#include "../../src/llama-kv-cache-iswa.h" // hybrid SWA+global KV cache access
 #include "log.h"
 #include "sampling.h"
 #include "speculative.h"
@@ -70,6 +72,52 @@ static common_speculative_output_limits server_output_limits(const common_params
     result.total   = std::max<int32_t>(1, result.total);
     result.per_seq = std::max<int32_t>(1, result.per_seq);
     return result;
+}
+
+// Extract forward-pass Q4_1 KV cache device pointers from a context's memory so the
+// Baton RL backward can reuse the exact forward-quantized Q4_1 blocks (zero nibble flips).
+// Handles both plain llama_kv_cache and hybrid llama_kv_cache_iswa (global = non-SWA layers).
+// Returns true and fills k_ptrs/v_ptrs/max_tokens on success; false -> caller keeps fallback.
+static bool server_extract_fwd_q4_1_kv_cache(
+        llama_context * ctx,
+        std::vector<const void *> & k_ptrs,
+        std::vector<const void *> & v_ptrs,
+        int32_t & max_tokens)
+{
+    k_ptrs.clear();
+    v_ptrs.clear();
+    max_tokens = 0;
+    if (!ctx) return false;
+    llama_memory_t mem = llama_get_memory(ctx);
+    if (!mem) return false;
+
+    llama_kv_cache * kv = nullptr;
+    // Try hybrid ISWA first (Glimmer has SWA + global layers)
+    if (auto * iswa = dynamic_cast<llama_kv_cache_iswa *>(mem)) {
+        kv = iswa->get_base(); // non-SWA (global) layers
+    } else if (auto * plain = dynamic_cast<llama_kv_cache *>(mem)) {
+        kv = plain;
+    }
+    if (!kv) return false;
+    if (kv->type_k() != GGML_TYPE_Q4_1 || kv->type_v() != GGML_TYPE_Q4_1) return false;
+
+    const int n_layer = (int) llama_model_n_layer(llama_get_model(ctx));
+    k_ptrs.resize(n_layer, nullptr);
+    v_ptrs.resize(n_layer, nullptr);
+    for (int il = 0; il < n_layer; ++il) {
+        ggml_tensor * k_t = kv->get_k_storage(il);
+        ggml_tensor * v_t = kv->get_v_storage(il);
+        if (k_t && v_t && k_t->data && v_t->data) {
+            k_ptrs[il] = k_t->data;
+            v_ptrs[il] = v_t->data;
+        }
+    }
+    // KV cache token capacity: use the K tensor's ne[1] (rows) if available
+    {
+        ggml_tensor * k0 = kv->get_k_storage(0);
+        if (k0) max_tokens = (int32_t) k0->ne[1];
+    }
+    return max_tokens > 0;
 }
 
 // a checkpoint restore dropped tokens the target had accepted - re-accept them rather than verify again
@@ -4532,6 +4580,26 @@ private:
                                 SRV_INF("[rl-baton] suspended idle KV/sched for Baton backward (free_vram=%.2f GiB -> %.2f GiB)\n",
                                         (double) free_b / (1024.0 * 1024.0 * 1024.0),
                                         (double) free_after / (1024.0 * 1024.0 * 1024.0));
+                            }
+
+                            // Register forward Q4_1 KV cache pointers so Baton backward reuses
+                            // the exact forward-quantized Q4_1 blocks (eliminates nibble flips).
+                            // Falls back to recompute+quantize if extraction fails.
+                            {
+                                std::vector<const void *> fwd_k_ptrs, fwd_v_ptrs;
+                                int32_t fwd_max_tokens = 0;
+                                if (server_extract_fwd_q4_1_kv_cache(ctx_tgt, fwd_k_ptrs, fwd_v_ptrs, fwd_max_tokens)) {
+                                    llama_rl_baton_set_fwd_kv_cache(
+                                        ctx_tgt,
+                                        fwd_k_ptrs.empty() ? nullptr : fwd_k_ptrs.data(),
+                                        fwd_v_ptrs.empty() ? nullptr : fwd_v_ptrs.data(),
+                                        fwd_max_tokens);
+                                    SRV_INF("[rl-baton] registered forward Q4_1 KV cache pointers (%d layers, max_tokens=%d)\n",
+                                            (int) fwd_k_ptrs.size(), fwd_max_tokens);
+                                } else {
+                                    llama_rl_baton_set_fwd_kv_cache(ctx_tgt, nullptr, nullptr, 0);
+                                    SRV_INF("[rl-baton] forward Q4_1 KV cache extraction failed; using recompute+quantize fallback\n");
+                                }
                             }
 
                             if (!llama_rl_baton_step(ctx_tgt, c_eps.data(), (int32_t) c_eps.size(), &cfg, &bres) || !bres.ok) {

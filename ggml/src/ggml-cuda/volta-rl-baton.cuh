@@ -75,6 +75,17 @@ struct volta_baton_model_desc {
     uint64_t lora_version;
     const volta_baton_layer_desc * layers; // array of length n_layer
     int global_kv_q4_1;                    // 1 -> Meta-native Split Q4_1 Global + F16 SWA KV (STE backward!)
+
+    // Optional: forward-pass Q4_1 KV cache device pointers (from llama.cpp KV cache).
+    // When non-null and global_kv_q4_1 != 0, forward_layer copies the forward-quantized
+    // Q4_1 K/V blocks directly into the Baton KV cache instead of recomputing + re-quantizing
+    // (eliminates forward-vs-backward GEMM tiling nibble flips).
+    // Arrays of length n_layer; entries for SWA layers are ignored (SWA stays F16).
+    // Layout matches llama.cpp KV cache: [n_kv_total, H_kv, Hd/32] volta_block_q4_1 blocks,
+    // row-major over tokens. blk index for token t, head h, block b = ((t * H_kv + h) * (Hd/32) + b).
+    const void * const * fwd_k_cache_q4_1; // [n_layer] device pointers (nullable)
+    const void * const * fwd_v_cache_q4_1; // [n_layer] device pointers (nullable)
+    int fwd_kv_max_tokens;                 // total tokens capacity of the forward KV cache
 };
 
 struct volta_baton_mm_span {

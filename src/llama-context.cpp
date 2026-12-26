@@ -6013,6 +6013,15 @@ bool llama_context::rl_baton_step(
     }
     mdesc.global_kv_q4_1 = (params_mem.type_k == GGML_TYPE_Q4_1 && params_mem.type_v == GGML_TYPE_Q4_1) ? 1 : 0;
 
+    // Wire forward Q4_1 KV cache pointers for zero-nibble-flip backward reuse.
+    // Set via llama_rl_baton_set_fwd_kv_cache() by the server before this call.
+    // When null, forward_layer falls back to recompute+quantize (standalone tests).
+    if (mdesc.global_kv_q4_1 && rl_fwd_k_cache_q4_1 && rl_fwd_v_cache_q4_1 && rl_fwd_kv_max_tokens > 0) {
+        mdesc.fwd_k_cache_q4_1  = rl_fwd_k_cache_q4_1;
+        mdesc.fwd_v_cache_q4_1  = rl_fwd_v_cache_q4_1;
+        mdesc.fwd_kv_max_tokens = rl_fwd_kv_max_tokens;
+    }
+
     const bool ok = fn_step(backend, &mdesc, episodes, n_episodes, cfg, out);
     if (ok && cfg && cfg->do_step && !out->found_inf && active_lora) {
         active_lora->version += 1;
@@ -6218,6 +6227,17 @@ bool llama_rl_baton_step(
         const struct llama_rl_baton_step_cfg * cfg,
         struct llama_rl_baton_step_result * out) {
     return ctx->rl_baton_step(episodes, n_episodes, cfg, out);
+}
+
+void llama_rl_baton_set_fwd_kv_cache(
+        struct llama_context * ctx,
+        const void * const * fwd_k_cache_q4_1,
+        const void * const * fwd_v_cache_q4_1,
+        int32_t fwd_kv_max_tokens) {
+    if (!ctx) return;
+    ctx->rl_fwd_k_cache_q4_1  = fwd_k_cache_q4_1;
+    ctx->rl_fwd_v_cache_q4_1  = fwd_v_cache_q4_1;
+    ctx->rl_fwd_kv_max_tokens = fwd_kv_max_tokens;
 }
 
 bool llama_rl_baton_fd_check(
