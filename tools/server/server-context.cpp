@@ -104,18 +104,43 @@ static bool server_extract_fwd_q4_1_kv_cache(
     const int n_layer = (int) llama_model_n_layer(llama_get_model(ctx));
     k_ptrs.resize(n_layer, nullptr);
     v_ptrs.resize(n_layer, nullptr);
+    // Build a set of valid layer IDs to avoid map_layer_ids.at() throwing on hybrid caches
+    std::vector<uint32_t> valid_layer_ids;
+    try {
+        valid_layer_ids = kv->get_layer_ids();
+    } catch (...) {
+        return false;
+    }
     for (int il = 0; il < n_layer; ++il) {
-        ggml_tensor * k_t = kv->get_k_storage(il);
-        ggml_tensor * v_t = kv->get_v_storage(il);
-        if (k_t && v_t && k_t->data && v_t->data) {
-            k_ptrs[il] = k_t->data;
-            v_ptrs[il] = v_t->data;
+        // Only extract for layers present in the KV cache (global layers in hybrid ISWA)
+        bool found = false;
+        for (uint32_t lid : valid_layer_ids) {
+            if ((int)lid == il) { found = true; break; }
+        }
+        if (!found) continue; // SWA layer or not in cache -> skip (fallback will handle)
+        try {
+            ggml_tensor * k_t = kv->get_k_storage(il);
+            ggml_tensor * v_t = kv->get_v_storage(il);
+            if (k_t && v_t && k_t->data && v_t->data) {
+                k_ptrs[il] = k_t->data;
+                v_ptrs[il] = v_t->data;
+            }
+        } catch (...) {
+            continue; // layer not mapped -> skip
         }
     }
     // KV cache token capacity: use the K tensor's ne[1] (rows) if available
-    {
+    try {
         ggml_tensor * k0 = kv->get_k_storage(0);
         if (k0) max_tokens = (int32_t) k0->ne[1];
+    } catch (...) {
+        // try first valid layer
+        for (uint32_t lid : valid_layer_ids) {
+            try {
+                ggml_tensor * k0 = kv->get_k_storage((int32_t)lid);
+                if (k0) { max_tokens = (int32_t) k0->ne[1]; break; }
+            } catch (...) {}
+        }
     }
     return max_tokens > 0;
 }
