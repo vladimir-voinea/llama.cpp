@@ -6235,9 +6235,7 @@ void llama_rl_baton_set_fwd_kv_cache(
         const void * const * fwd_v_cache_q4_1,
         int32_t fwd_kv_max_tokens) {
     if (!ctx) return;
-    ctx->rl_fwd_k_cache_q4_1  = fwd_k_cache_q4_1;
-    ctx->rl_fwd_v_cache_q4_1  = fwd_v_cache_q4_1;
-    ctx->rl_fwd_kv_max_tokens = fwd_kv_max_tokens;
+    ctx->set_rl_fwd_kv_cache(fwd_k_cache_q4_1, fwd_v_cache_q4_1, fwd_kv_max_tokens);
 }
 
 bool llama_rl_baton_fd_check(

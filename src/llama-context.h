@@ -88,6 +88,14 @@ struct llama_context {
 
     void  set_rl_capture_lse(bool enable) { rl_capture_lse = enable; }
     bool  get_rl_capture_lse() const      { return rl_capture_lse; }
+
+    // Forward Q4_1 KV cache pointers for Baton RL backward reuse (zero nibble flips).
+    // Set by llama_rl_baton_set_fwd_kv_cache() before llama_rl_baton_step().
+    void set_rl_fwd_kv_cache(const void * const * k_ptrs, const void * const * v_ptrs, int32_t max_tokens) {
+        rl_fwd_k_cache_q4_1  = k_ptrs;
+        rl_fwd_v_cache_q4_1  = v_ptrs;
+        rl_fwd_kv_max_tokens = max_tokens;
+    }
     void  set_rl_skip_host_logits(bool enable) { rl_skip_host_logits = enable; }
     bool  get_rl_skip_host_logits() const      { return rl_skip_host_logits; }
     float get_rl_lse_ith    (int32_t i);
