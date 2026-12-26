@@ -4598,7 +4598,7 @@ private:
                                             (int) fwd_k_ptrs.size(), fwd_max_tokens);
                                 } else {
                                     llama_rl_baton_set_fwd_kv_cache(ctx_tgt, nullptr, nullptr, 0);
-                                    SRV_INF("[rl-baton] forward Q4_1 KV cache extraction failed; using recompute+quantize fallback\n");
+                                    SRV_INF("%s", "[rl-baton] forward Q4_1 KV cache extraction failed; using recompute+quantize fallback\n");
                                 }
                             }
 
