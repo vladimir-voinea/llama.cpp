@@ -70,6 +70,7 @@ struct llama_adapter_lora {
     std::vector<ggml_backend_buffer_ptr> bufs;
 
     float alpha;
+    uint64_t version = 1;
 
     // gguf metadata
     std::unordered_map<std::string, std::string> gguf_kv;

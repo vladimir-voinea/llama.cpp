@@ -4,8 +4,15 @@
 
 #include "common.h"
 
+#include <functional>
 #include <string>
 #include <vector>
+
+// Skip per-call llama_synchronize() on worker threads when caller already synchronized ctx.
+void common_sampler_set_skip_sync(bool skip);
+
+// Run fn(0..n-1) in parallel across a persistent lightweight worker pool (no-op serial for n <= 1).
+void common_parallel_for(int n, const std::function<void(int)> & fn);
 
 // common_sampler extends llama_sampler with additional functionality:
 //
@@ -83,7 +90,10 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
 //
 // returns at least 1 token, up to idxs.size()
 //
-std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sampler * gsmpl, struct llama_context * ctx, const std::vector<int> & idxs, const llama_tokens & draft, bool grammar_first = false);
+std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sampler * gsmpl, struct llama_context * ctx, const std::vector<int> & idxs, const llama_tokens & draft, bool grammar_first = false, std::vector<float> * out_probs = nullptr);
+
+// as above, but verifies by rejection sampling; draft_q holds the draft's candidates per token
+std::vector<llama_token> common_sampler_sample_and_accept_n_rejection(struct common_sampler * gsmpl, struct llama_context * ctx, const std::vector<int> & idxs, const llama_tokens & draft, const std::vector<std::vector<llama_token_data>> & draft_q, bool grammar_first = false, std::vector<float> * out_probs = nullptr);
 
 // assume idxs == [ 0, 1, 2, ..., draft.size() ]
 std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sampler * gsmpl, struct llama_context * ctx, const llama_tokens & draft, bool grammar_first = false);
@@ -92,6 +102,11 @@ uint32_t common_sampler_get_seed(const struct common_sampler * gsmpl);
 
 // force the reasoning budget sampler (if any) to begin forcing its end sequence now.
 bool common_sampler_reasoning_budget_force(struct common_sampler * gsmpl);
+
+// GPU fast-path inspection & RNG transaction helpers for common_sampler
+bool common_sampler_get_gpu_fast_params(const struct common_sampler * gsmpl, llama_rl_gpu_sample_req * req_out, bool * out_has_dist);
+bool common_sampler_gpu_peek_uniforms  (const struct common_sampler * gsmpl, int32_t n, double * out_u);
+bool common_sampler_gpu_commit_draws   (      struct common_sampler * gsmpl, int32_t n);
 
 // helpers
 
@@ -114,6 +129,12 @@ std::string common_sampler_type_to_str(enum common_sampler_type cnstr);
 
 std::vector<enum common_sampler_type> common_sampler_types_from_names(const std::vector<std::string> & names);
 std::vector<enum common_sampler_type> common_sampler_types_from_chars(const std::string & chars);
+
+// add the strings that are a single token in the vocab to the preserved tokens
+void common_sampling_add_preserved_tokens(common_params_sampling & sampling, const llama_vocab * vocab, const std::vector<std::string> & tokens);
+
+// add grammar triggers, a trigger word that is a single token becomes a token trigger and must be a preserved token
+void common_sampling_add_grammar_triggers(common_params_sampling & sampling, const llama_vocab * vocab, std::vector<common_grammar_trigger> triggers);
 
 llama_sampler * llama_sampler_init_llg(const llama_vocab * vocab,
                 const char * grammar_kind, const char * grammar_data);

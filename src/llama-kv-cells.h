@@ -3,12 +3,142 @@
 #include "llama.h"
 #include "llama-cparams.h"
 
+#include <algorithm>
+#include <atomic>
 #include <bitset>
 #include <cassert>
+#include <cstdint>
 #include <cstring>
-#include <map>
+#include <iterator>
+#include <limits>
 #include <set>
 #include <vector>
+
+#if defined(__GNUC__)
+#    define LLAMA_ATTRIBUTE_NOINLINE __attribute__((noinline))
+#else
+#    define LLAMA_ATTRIBUTE_NOINLINE
+#endif
+
+#if defined(_MSC_VER)
+#    include <intrin.h>
+#endif
+
+// index of the lowest set bit, x != 0
+static inline int ctz64(uint64_t x) {
+#if defined(_MSC_VER)
+    unsigned long i;
+#if defined(_WIN64)
+    _BitScanForward64(&i, x);
+    return (int) i;
+#else
+    if (_BitScanForward(&i, (unsigned long) x)) {
+        return (int) i;
+    }
+    _BitScanForward(&i, (unsigned long) (x >> 32));
+    return (int) i + 32;
+#endif
+#else
+    return __builtin_ctzll(x);
+#endif
+}
+
+// number of leading zero bits, x != 0
+static inline int clz64(uint64_t x) {
+#if defined(_MSC_VER)
+    unsigned long i;
+#if defined(_WIN64)
+    _BitScanReverse64(&i, x);
+    return 63 - (int) i;
+#else
+    if (_BitScanReverse(&i, (unsigned long) (x >> 32))) {
+        return 31 - (int) i;
+    }
+    _BitScanReverse(&i, (unsigned long) x);
+    return 63 - (int) i;
+#endif
+#else
+    return __builtin_clzll(x);
+#endif
+}
+
+// Zero-allocation O(1) bitset tracking occupied KV cell indices (replaces std::set<uint32_t> heap rb-tree)
+struct llama_kv_used_bitset {
+    std::vector<uint64_t> words;
+    uint32_t              n_set = 0;
+
+    void resize(uint32_t n) {
+        words.assign((n + 63) / 64, 0ULL);
+        n_set = 0;
+    }
+
+    void clear() {
+        if (n_set > 0) {
+            std::fill(words.begin(), words.end(), 0ULL);
+            n_set = 0;
+        }
+    }
+
+    bool     empty() const { return n_set == 0; }
+    uint32_t size()  const { return n_set; }
+
+    void insert(uint32_t i) {
+        uint64_t & w = words[i >> 6];
+        const uint64_t m = 1ULL << (i & 63);
+        if (!(w & m)) {
+            w |= m;
+            ++n_set;
+        }
+    }
+
+    void erase(uint32_t i) {
+        uint64_t & w = words[i >> 6];
+        const uint64_t m = 1ULL << (i & 63);
+        if (w & m) {
+            w &= ~m;
+            --n_set;
+        }
+    }
+
+    uint32_t min_idx() const {
+        if (n_set == 0) {
+            return 0;
+        }
+        for (size_t w = 0; w < words.size(); ++w) {
+            if (words[w] != 0ULL) {
+                return (uint32_t)(w << 6) + (uint32_t) ctz64(words[w]);
+            }
+        }
+        return 0;
+    }
+
+    uint32_t max_p1() const {
+        if (n_set == 0) {
+            return 0;
+        }
+        for (size_t w = words.size(); w > 0; --w) {
+            const uint64_t v = words[w - 1];
+            if (v != 0ULL) {
+                return (uint32_t)((w - 1) << 6) + (uint32_t)(64 - clz64(v));
+            }
+        }
+        return 0;
+    }
+
+    template <typename Fn>
+    void for_each(Fn && fn) const {
+        if (n_set == 0) {
+            return;
+        }
+        for (size_t w = 0; w < words.size(); ++w) {
+            uint64_t b = words[w];
+            while (b != 0ULL) {
+                fn((uint32_t)(w << 6) + (uint32_t) ctz64(b));
+                b &= b - 1;
+            }
+        }
+    }
+};
 
 struct llama_kv_cell_ext {
     // 2D spatial positions, typically used for M-RoPE
@@ -31,25 +161,103 @@ struct llama_kv_cell_ext {
     }
 };
 
+// the data of one slice of a ubatch, used to build the cell rows of the kv_rows attention (see ggml_flash_attn_ext_rows)
+struct llama_kv_rows_slice {
+    std::vector<llama_seq_id> seq_ids; // the sequences whose cells form the list of the slice
+
+    // min position of the cells that are not masked by the SWA (-1 if all cells are kept)
+    llama_pos p_min = -1;
+};
+
 // meta information about KV cells that can be part of multiple sequences at the same time
 // TODO: add unit tests
 class llama_kv_cells {
 public:
+    using seq_set_t = std::bitset<LLAMA_MAX_SEQ>;
+
     void reset() {
-        for (uint32_t i = 0; i < pos.size(); ++i) {
-            pos[i]   = -1;
-            ext[i].reset();
-            shift[i] =  0;
-            seq[i].reset();
+        if (used.empty() && !has_shift) {
+            return;
         }
 
-        has_shift = false;
+        used.for_each([&](uint32_t i) {
+            pos[i] = -1;
+            ext[i].reset();
+            seq[i].reset();
+        });
+
+        if (has_shift) {
+            std::fill(shift.begin(), shift.end(), 0);
+            has_shift = false;
+        }
 
         used.clear();
 
         for (uint32_t s = 0; s < LLAMA_MAX_SEQ; ++s) {
             seq_pos[s].clear();
+            std::fill(seq_bits[s].begin(), seq_bits[s].end(), 0);
         }
+
+        max_seq_seen = 0;
+        gpu_rotate_uid();
+    }
+
+    void copy_seq_from(const llama_kv_cells & src, llama_seq_id seq_id_src, llama_seq_id seq_id_dst) {
+        reset();
+        if (src.used.empty() || src.seq_pos[seq_id_src].empty()) {
+            return;
+        }
+        if (seq_bits[seq_id_dst].empty()) {
+            seq_bits[seq_id_dst].assign((pos.size() + 63) / 64, 0);
+        }
+        max_seq_seen = std::max<uint32_t>(max_seq_seen, (uint32_t) seq_id_dst + 1u);
+        // Fast path when src stream exclusively holds seq_id_src (always true in non-unified -np N and single-seq streams)
+        if (src.seq_pos[seq_id_src].size() == src.used.size()) {
+            const uint32_t hi = src.used_max_p1();
+            const uint32_t nw = (hi + 63) / 64;
+            std::memcpy(pos.data(), src.pos.data(), hi * sizeof(llama_pos));
+            std::memcpy(ext.data(), src.ext.data(), hi * sizeof(llama_kv_cell_ext));
+            if (src.has_shift) {
+                std::memcpy(shift.data(), src.shift.data(), hi * sizeof(llama_pos));
+                has_shift = true;
+            }
+            std::memcpy(used.words.data(), src.used.words.data(), nw * sizeof(uint64_t));
+            used.n_set = src.used.n_set;
+            std::memcpy(seq_bits[seq_id_dst].data(), src.seq_bits[seq_id_src].data(), nw * sizeof(uint64_t));
+            seq_pos[seq_id_dst] = src.seq_pos[seq_id_src];
+            seq_set_t dst_mask;
+            dst_mask.set(seq_id_dst);
+            for (uint32_t w = 0; w < nw; ++w) {
+                for (uint64_t b = used.words[w]; b != 0ULL; b &= b - 1) {
+                    seq[(w << 6) + (uint32_t) ctz64(b)] = dst_mask;
+                }
+            }
+            gpu_rotate_uid();
+            return;
+        }
+
+        auto & dst_sp   = seq_pos[seq_id_dst];
+        auto & dst_bits = seq_bits[seq_id_dst];
+        const uint32_t nw = (src.used_max_p1() + 63) / 64;
+        const auto & src_bits = src.seq_bits[seq_id_src];
+        for (uint32_t w = 0; w < nw && w < src_bits.size(); ++w) {
+            for (uint64_t b = src_bits[w]; b != 0ULL; b &= b - 1) {
+                const uint32_t i = (w << 6) + (uint32_t) ctz64(b);
+                const llama_pos sh = src.shift[i];
+                assert(src.pos[i] >= sh);
+                pos[i] = src.pos[i];
+                ext[i] = src.ext[i];
+                seq[i].set(seq_id_dst);
+                if (sh != 0) {
+                    shift[i]  = sh;
+                    has_shift = true;
+                }
+                used.insert(i);
+                dst_sp.insert(dst_sp.end(), { pos[i], i });
+                dst_bits[i / 64] |= (1ull << (i % 64));
+            }
+        }
+        gpu_rotate_uid();
     }
 
     void reset_shift() {
@@ -65,12 +273,22 @@ public:
     }
 
     void resize(uint32_t n) {
-        pos.resize(n);
-        ext.resize(n);
-        shift.resize(n);
-        seq.resize(n);
+        pos.assign(n, -1);
+        ext.assign(n, llama_kv_cell_ext{});
+        shift.assign(n, 0);
+        seq.assign(n, seq_set_t{});
 
-        reset();
+        has_shift = false;
+        used.resize(n);
+
+        for (uint32_t s = 0; s < LLAMA_MAX_SEQ; ++s) {
+            seq_pos[s].clear();
+            seq_bits[s].clear();
+        }
+
+        max_seq_seen = 0;
+        gpu_word_is_dirty.assign((n + 63) / 64, 0);
+        gpu_rotate_uid();
     }
 
     bool is_empty(uint32_t i) const {
@@ -87,13 +305,13 @@ public:
     // the index of the first cell that is used
     // return 0 if no cells are used
     uint32_t used_min() const {
-        return used.empty() ? 0 : *used.begin();
+        return used.min_idx();
     }
 
     // the index of the last cell that is used + 1
     // return 0 if no cells are used
     uint32_t used_max_p1() const {
-        return used.empty() ? 0 : *used.rbegin() + 1;
+        return used.max_p1();
     }
 
     bool get_has_shift() const {
@@ -187,6 +405,8 @@ public:
                 seq_pos_add(i + j);
             }
 
+            gpu_mark_cell_dirty(idx);
+
             assert(shift[idx] == 0);
         }
     }
@@ -218,6 +438,8 @@ public:
                 seq_pos_add(idx);
             }
 
+            gpu_mark_cell_dirty(idx);
+
             assert(shift[idx] == 0);
         }
     }
@@ -235,6 +457,7 @@ public:
         shift[i] = 0;
 
         used.erase(i);
+        gpu_mark_cell_dirty(i);
     }
 
     // note: call only if the cell has seq_id
@@ -246,7 +469,7 @@ public:
         assert(seq_id >= 0);
 
         seq[i].reset(seq_id);
-        seq_pos_dec(seq_id, pos[i]);
+        seq_pos_dec(seq_id, i);
 
         if (seq[i].none()) {
             pos[i] = -1;
@@ -254,11 +477,34 @@ public:
             shift[i] = 0;
 
             used.erase(i);
+            gpu_mark_cell_dirty(i);
 
             return true;
         }
 
+        gpu_mark_cell_dirty(i);
         return false;
+    }
+
+    // remove seq_id from its cells at positions in [p0, p1)
+    // return the lowest index of a cell that becomes empty, or size() if none does
+    uint32_t seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
+        assert(seq_id >= 0);
+        assert(seq_id < LLAMA_MAX_SEQ);
+
+        uint32_t res = size();
+
+        const auto & sp = seq_pos[seq_id];
+        for (auto it = sp.lower_bound({ p0, 0 }); it != sp.end() && it->first < p1; ) {
+            const uint32_t i = it->second;
+            ++it; // advance first: seq_rm(i, seq_id) erases this entry from sp
+
+            if (seq_rm(i, seq_id)) {
+                res = std::min(res, i);
+            }
+        }
+
+        return res;
     }
 
     // return true if the cell becomes empty (i.e. it did not contain seq_id before the call)
@@ -270,7 +516,8 @@ public:
             seq[i].reset();
 
             seq[i].set(seq_id);
-            seq_pos_inc(seq_id, pos[i]);
+            seq_pos_inc(seq_id, i);
+            gpu_mark_cell_dirty(i);
 
             return false;
         }
@@ -284,6 +531,7 @@ public:
             shift[i] = 0;
 
             used.erase(i);
+            gpu_mark_cell_dirty(i);
 
             return true;
         }
@@ -301,6 +549,13 @@ public:
         return seq[i].count();
     }
 
+    // the full set of sequences this cell is visible to
+    const seq_set_t & seq_get_all(uint32_t i) const {
+        assert(i < pos.size());
+
+        return seq[i];
+    }
+
     // check if the cell contains seq_id
     bool seq_has(uint32_t i, llama_seq_id seq_id) const {
         assert(i < pos.size());
@@ -309,27 +564,30 @@ public:
         return seq[i].test(seq_id);
     }
 
-    // gather the token ids of the cells in `seqs` with position in [p0, p1)
-    // the callback receives (seq_id, pos, token) for every such (cell, seq) pair
+    // the (pos, cell) pairs of sequence seq_id, ordered by position
+    const std::set<std::pair<llama_pos, uint32_t>> & seq_pos_get(llama_seq_id seq_id) const {
+        assert(seq_id >= 0);
+        assert(seq_id < LLAMA_MAX_SEQ);
+
+        return seq_pos[seq_id];
+    }
+
+    // the token of the cell of sequence seq_id at the largest position <= p
+    // when several cells share that position, the one with the highest index wins
+    // return LLAMA_TOKEN_NULL if the sequence has no cell at or before p
     // note: used by n-gram input embeddings to recover the tokens preceding a ubatch
-    template<typename F>
-    void for_each_token_in(const std::bitset<LLAMA_MAX_SEQ> & seqs, llama_pos p0, llama_pos p1, F && f) const {
-        for (const auto & i : used) {
-            if (pos[i] < p0 || pos[i] >= p1) {
-                continue;
-            }
+    llama_token seq_pos_tok_le(llama_seq_id seq_id, llama_pos p) const {
+        assert(seq_id >= 0);
+        assert(seq_id < LLAMA_MAX_SEQ);
 
-            const auto m = seq[i] & seqs;
-            if (m.none()) {
-                continue;
-            }
+        const auto & sp = seq_pos[seq_id];
 
-            for (llama_seq_id s = 0; s < LLAMA_MAX_SEQ; ++s) {
-                if (m.test(s)) {
-                    f(s, pos[i], ext[i].tok);
-                }
-            }
+        auto it = sp.upper_bound({ p, std::numeric_limits<uint32_t>::max() });
+        if (it == sp.begin()) {
+            return LLAMA_TOKEN_NULL;
         }
+
+        return ext[(--it)->second].tok;
     }
 
     // note: call only if the cell is not empty and the seq_id is not in the cell
@@ -339,7 +597,8 @@ public:
         assert(!seq[i].test(seq_id));
 
         seq[i].set(seq_id);
-        seq_pos_inc(seq_id, pos[i]);
+        seq_pos_inc(seq_id, i);
+        gpu_mark_cell_dirty(i);
     }
 
     // return the sequence id of this cell
@@ -356,6 +615,98 @@ public:
         return -1;
     }
 
+    // number of cells that contain seq_id
+    uint32_t seq_n_cells(llama_seq_id seq_id) const {
+        assert(seq_id >= 0);
+        assert(seq_id < LLAMA_MAX_SEQ);
+
+        return seq_pos[seq_id].size();
+    }
+
+    // number of cells that contain seq_id at a position >= p_min
+    uint32_t seq_n_cells(llama_seq_id seq_id, llama_pos p_min) const {
+        assert(seq_id >= 0);
+        assert(seq_id < LLAMA_MAX_SEQ);
+
+        const auto & sp = seq_pos[seq_id];
+
+        return std::distance(sp.lower_bound({ p_min, 0 }), sp.end());
+    }
+
+    // list cells in position order for a single sequence, in cell order for a union of sequences
+    // one list of max `n_per_seq` for each slice, padded with -1
+    // the cells of slice s at a position below slices[s].p_min are skipped
+    LLAMA_ATTRIBUTE_NOINLINE
+    void get_seq_cells(const std::vector<llama_kv_rows_slice> & slices, int32_t * data, int64_t n_per_seq) const {
+        assert(slices.size() >= 1);
+
+        const int64_t n_slices = (int64_t) slices.size();
+
+        const uint32_t n_words = (used_max_p1() + 63)/64;
+
+        for (int64_t s = 0; s < n_slices; ++s) {
+            const llama_pos pm = slices[s].p_min;
+
+            int32_t * dst = data + s*n_per_seq;
+            int32_t * end = dst + n_per_seq;
+
+            // reusing a freed cell must not change the order of the attention sum
+            if (slices[s].seq_ids.size() == 1) {
+                const llama_seq_id seq_id = slices[s].seq_ids.front();
+                const auto & sp = seq_pos[seq_id];
+
+                std::fill(dst, end, -1);
+                if (sp.empty()) {
+                    continue;
+                }
+
+                const llama_pos base = sp.begin()->first;
+                bool dense = base >= pm && int64_t(sp.rbegin()->first) - base + 1 == int64_t(sp.size());
+                if (dense) {
+                    GGML_ASSERT(sp.size() <= (size_t) n_per_seq);
+                    const auto & bits = seq_bits[seq_id];
+                    for (uint32_t w = 0; w < n_words; ++w) {
+                        for (uint64_t b = bits[w]; b != 0; b &= b - 1) {
+                            const int32_t i = 64*w + ctz64(b);
+                            const int32_t j = pos[i] - base;
+                            dense &= dst[j] < 0;
+                            dst[j] = i;
+                        }
+                    }
+                }
+
+                // gaps and repeated positions can cancel out in the range check above
+                if (!dense) {
+                    for (auto it = sp.lower_bound({ pm, 0 }); it != sp.end(); ++it) {
+                        GGML_ASSERT(dst < end);
+                        *dst++ = it->second;
+                    }
+                }
+                continue;
+            }
+
+            for (uint32_t w = 0; w < n_words; ++w) {
+                uint64_t word = 0;
+                for (const llama_seq_id seq_id : slices[s].seq_ids) {
+                    const auto & bits = seq_bits[seq_id];
+                    if (w < bits.size()) {
+                        word |= bits[w];
+                    }
+                }
+
+                for (uint64_t b = word; b != 0; b &= b - 1) {
+                    const int32_t i = 64*w + ctz64(b);
+                    if (pos[i] >= pm) {
+                        GGML_ASSERT(dst < end);
+                        *dst++ = i;
+                    }
+                }
+            }
+
+            std::fill(dst, end, -1);
+        }
+    }
+
     // the minimum position of sequence seq_id currently present in any of the cells
     // return -1 if the sequence is not present
     llama_pos seq_pos_min(llama_seq_id seq_id) const {
@@ -365,8 +716,6 @@ public:
         if (seq_pos[seq_id].empty()) {
             return -1;
         }
-
-        assert(seq_pos[seq_id].begin()->second > 0);
 
         return seq_pos[seq_id].begin()->first;
     }
@@ -380,8 +729,6 @@ public:
         if (seq_pos[seq_id].empty()) {
             return -1;
         }
-
-        assert(seq_pos[seq_id].rbegin()->second > 0);
 
         return seq_pos[seq_id].rbegin()->first;
     }
@@ -427,6 +774,7 @@ public:
         pos[i] = p;
 
         used.insert(i);
+        gpu_mark_cell_dirty(i);
     }
 
     void ext_set(uint32_t i, llama_kv_cell_ext p) {
@@ -454,11 +802,13 @@ public:
             shift[i] = 0;
 
             used.erase(i);
+            gpu_mark_cell_dirty(i);
 
             return true;
         }
 
         seq_pos_add(i);
+        gpu_mark_cell_dirty(i);
 
         return false;
     }
@@ -480,13 +830,44 @@ public:
         seq_pos_add(i);
 
         has_shift = true;
+        gpu_mark_cell_dirty(i);
+    }
+
+    // GPU KQ_mask mirror metadata accessors (const; gpu_mirror_uid lazily rotates if copy-constructed)
+    uint64_t get_gpu_mirror_uid() const {
+        if (gpu_mirror_uid == 0 || gpu_uid_bound_ptr != pos.data()) {
+            gpu_rotate_uid();
+        }
+        return gpu_mirror_uid;
+    }
+
+    uint64_t                      get_gpu_mut_gen()      const { return gpu_mut_gen; }
+    uint32_t                      get_max_seq_seen()     const { return max_seq_seen; }
+    const std::vector<uint32_t> & get_gpu_dirty_words()  const { return gpu_dirty_words; }
+    const llama_pos *             pos_data()             const { return pos.data(); }
+    const uint64_t *              seq_bits_data(llama_seq_id s) const {
+        if (s < 0 || s >= LLAMA_MAX_SEQ || seq_bits[s].empty()) {
+            return nullptr;
+        }
+        return seq_bits[s].data();
+    }
+
+    void gpu_ack_synced(uint64_t synced_gen) const {
+        if (synced_gen == gpu_mut_gen) {
+            for (uint32_t w : gpu_dirty_words) {
+                if (w < gpu_word_is_dirty.size()) {
+                    gpu_word_is_dirty[w] = 0;
+                }
+            }
+            gpu_dirty_words.clear();
+        }
     }
 
 private:
     bool has_shift = false;
 
     // set of indices of used cells (i.e. pos[i] != -1, allowed to not have any seq_id)
-    std::set<uint32_t> used;
+    llama_kv_used_bitset used;
 
     std::vector<llama_pos> pos;
 
@@ -510,41 +891,94 @@ private:
     //
     std::vector<llama_pos> shift;
 
-    using seq_set_t = std::bitset<LLAMA_MAX_SEQ>;
-
     // the bitset seq[i] tells us which sequences are currently occupying the i-th cell
     std::vector<seq_set_t> seq;
 
-    // the set seq_pos[s][p] tells us how many times the position p is currently present for sequence s
-    // if the position p is not present, seq_pos[s][p] is not set
+    // the set seq_pos[s] holds one (pos, cell) pair per cell that carries sequence s, ordered by position
     // this way seq_pos[s].begin() and seq_pos[s].rbegin() give us the min/max positions currently in the cache
+    // and upper_bound() on a position finds the nearest cell of the sequence in logarithmic time
     //
-    // note that we cannot a use an std::set because in some cases a position can occur more than once for the same seq:
+    // the cell index is part of the key because a position can occur more than once for the same seq:
     //  - during performing a cache reuse via (rm + add)
     //  - some vision models have input embeddings with repeating positions
     //
-    std::map<llama_pos, int> seq_pos[LLAMA_MAX_SEQ];
+    std::set<std::pair<llama_pos, uint32_t>> seq_pos[LLAMA_MAX_SEQ];
 
-    // helper functions for updating `seq_pos`, once cell at a time:
+    // bit i of seq_bits[s] is set if cell i carries sequence s (the transpose of `seq`), used to build the cell lists
+    // allocated on the first cell of the sequence, so the copies made by cp() never allocate it
+    std::vector<uint64_t> seq_bits[LLAMA_MAX_SEQ];
 
-    void seq_pos_dec(llama_seq_id s, llama_pos p) {
-        auto it = seq_pos[s].find(p);
-        assert(it != seq_pos[s].end());
+    uint32_t max_seq_seen = 0;
 
-        if (--it->second == 0) {
-            seq_pos[s].erase(it);
-        }
+    mutable uint64_t              gpu_mirror_uid    = 0;
+    mutable const llama_pos *     gpu_uid_bound_ptr = nullptr;
+    mutable uint64_t              gpu_mut_gen       = 1;
+    mutable std::vector<uint32_t> gpu_dirty_words;
+    mutable std::vector<uint8_t>  gpu_word_is_dirty;
+
+    static uint64_t next_global_gpu_uid() {
+        static std::atomic<uint64_t> s_uid{1};
+        return s_uid.fetch_add(1, std::memory_order_relaxed);
     }
 
-    void seq_pos_inc(llama_seq_id s, llama_pos p) {
-        seq_pos[s][p]++;
+    void gpu_rotate_uid() const {
+        gpu_mirror_uid    = next_global_gpu_uid();
+        gpu_uid_bound_ptr = pos.data();
+        ++gpu_mut_gen;
+        for (uint32_t w : gpu_dirty_words) {
+            if (w < gpu_word_is_dirty.size()) {
+                gpu_word_is_dirty[w] = 0;
+            }
+        }
+        gpu_dirty_words.clear();
+    }
+
+    void gpu_mark_cell_dirty(uint32_t i) {
+        if (gpu_mirror_uid == 0 || gpu_uid_bound_ptr != pos.data()) {
+            gpu_rotate_uid();
+            return;
+        }
+        const uint32_t w = i >> 6;
+        const uint32_t nw = (uint32_t)((pos.size() + 63) / 64);
+        if (gpu_word_is_dirty.size() != nw) {
+            gpu_word_is_dirty.assign(nw, 0);
+        }
+        if (w < nw && !gpu_word_is_dirty[w]) {
+            gpu_word_is_dirty[w] = 1;
+            gpu_dirty_words.push_back(w);
+        }
+        ++gpu_mut_gen;
+    }
+
+    // helper functions for updating `seq_pos` and `seq_bits`, once cell at a time:
+
+    void seq_pos_dec(llama_seq_id s, uint32_t i) {
+        const auto n = seq_pos[s].erase({ pos[i], i });
+        assert(n == 1);
+        GGML_UNUSED(n);
+
+        seq_bits[s][i/64] &= ~(1ull << (i%64));
+    }
+
+    void seq_pos_inc(llama_seq_id s, uint32_t i) {
+        seq_pos[s].insert({ pos[i], i });
+
+        if (seq_bits[s].empty()) {
+            seq_bits[s].assign((pos.size() + 63)/64, 0);
+        }
+
+        if ((uint32_t) s >= max_seq_seen) {
+            max_seq_seen = (uint32_t) s + 1u;
+        }
+
+        seq_bits[s][i/64] |= 1ull << (i%64);
     }
 
     // remove cell i
     void seq_pos_rm(uint32_t i) {
         for (int s = 0; s < LLAMA_MAX_SEQ; ++s) {
             if (seq[i].test(s)) {
-                seq_pos_dec(s, pos[i]);
+                seq_pos_dec(s, i);
             }
         }
     }
@@ -553,7 +987,7 @@ private:
     void seq_pos_add(uint32_t i) {
         for (int s = 0; s < LLAMA_MAX_SEQ; ++s) {
             if (seq[i].test(s)) {
-                seq_pos_inc(s, pos[i]);
+                seq_pos_inc(s, i);
             }
         }
     }

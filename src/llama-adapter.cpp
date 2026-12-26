@@ -6,7 +6,14 @@
 
 #include <map>
 #include <cassert>
+#include <cerrno>
+#include <cstring>
 #include <sstream>
+#include <algorithm>
+#include <cmath>
+#include <cinttypes>
+#include <cstdio>
+#include <random>
 #include <stdexcept>
 
 // vec
@@ -146,21 +153,22 @@ llama_adapter_lora_weight * llama_adapter_lora::get_weight(ggml_tensor * w) {
     return nullptr;
 }
 
-static void llama_adapter_lora_init_impl(llama_model & model, const char * path_lora, llama_adapter_lora & adapter) {
-    LLAMA_LOG_INFO("%s: loading lora adapter from '%s' ...\n", __func__, path_lora);
-
+static void llama_adapter_lora_init_impl(llama_model & model, FILE * file, llama_adapter_lora & adapter) {
     ggml_context * ctx_init;
     gguf_init_params meta_gguf_params = {
         /* .no_alloc = */ true,
         /* .ctx      = */ &ctx_init,
     };
 
-    gguf_context_ptr ctx_gguf { gguf_init_from_file(path_lora, meta_gguf_params) };
+    gguf_context_ptr ctx_gguf { gguf_init_from_file_ptr(file, meta_gguf_params) };
     if (!ctx_gguf) {
-        throw std::runtime_error("failed to load lora adapter file from " + std::string(path_lora));
+        throw std::runtime_error("failed to load lora adapter from file");
     }
 
     ggml_context_ptr ctx { ctx_init };
+
+    // must come after gguf_init_from_file_ptr, the llama_file constructor moves the file position
+    llama_file gguf_file(file);
 
     // check metadata
     {
@@ -176,13 +184,13 @@ static void llama_adapter_lora_init_impl(llama_model & model, const char * path_
                 ? format("%s[%s,%zu]", gguf_type_name(type), gguf_type_name(gguf_get_arr_type(gguf_ctx, i)), gguf_get_arr_n(gguf_ctx, i))
                 : gguf_type_name(type);
             const char * name = gguf_get_key(gguf_ctx, i);
-            const std::string value = gguf_kv_to_str(gguf_ctx, i);
+            const size_t MAX_VALUE_LEN = 40;
+            const std::string value = gguf_kv_to_str(gguf_ctx, i, MAX_VALUE_LEN);
 
             if (type != GGUF_TYPE_ARRAY) {
                 adapter.gguf_kv.emplace(name, value);
             }
 
-            const size_t MAX_VALUE_LEN = 40;
             std::string print_value = value.size() > MAX_VALUE_LEN ? format("%s...", value.substr(0, MAX_VALUE_LEN - 3).c_str()) : value;
             replace_all(print_value, "\n", "\\n");
 
@@ -331,6 +339,11 @@ static void llama_adapter_lora_init_impl(llama_model & model, const char * path_
         if (!model_tensor) {
             throw std::runtime_error("LoRA tensor '" + name + "' does not exist in base model (hint: maybe wrong base model?)");
         }
+        // build_lora_mm feeds a folded weight's LoRA delta the primal input, so folded matmul weights are fine;
+        // a latent lookup table (token_embd, also the head when the output is tied) stores rotated rows, refuse it
+        if (model.hdmd.inverse_blocks.count(name)) {
+            throw std::runtime_error("LoRA tensor '" + name + "' targets a prism.hadamard latent lookup table, which is not supported");
+        }
 
         auto * buft = ggml_backend_buffer_get_type(model_tensor->buffer);
 
@@ -365,6 +378,10 @@ static void llama_adapter_lora_init_impl(llama_model & model, const char * path_
             if (w.a->ne[1] != w.b->ne[0]) {
                 throw std::runtime_error("lora_a tensor is not transposed (hint: adapter from \"finetune\" example is no longer supported)");
             }
+            // the expert ids of the base tensor are reused for the lora tensors, see build_lora_mm_id()
+            if (model_tensor->ne[2] != w.a->ne[2] || model_tensor->ne[2] != w.b->ne[2]) {
+                throw std::runtime_error("tensor '" + name + "' has incorrect expert count (hint: maybe wrong base model?)");
+            }
         }
 
         // save tensor to adapter
@@ -393,7 +410,6 @@ static void llama_adapter_lora_init_impl(llama_model & model, const char * path_
 
     // set tensor data
     {
-        llama_file gguf_file(path_lora, "rb");
         std::vector<uint8_t> read_buf;
         auto set_tensor = [&](ggml_tensor * orig, ggml_tensor * dev) {
             const size_t offs = gguf_get_data_offset(ctx_gguf.get()) + gguf_get_tensor_offset(ctx_gguf.get(), gguf_find_tensor(ctx_gguf.get(), orig->name));
@@ -421,10 +437,30 @@ static void llama_adapter_lora_init_impl(llama_model & model, const char * path_
 }
 
 llama_adapter_lora * llama_adapter_lora_init(llama_model * model, const char * path_lora) {
+    LLAMA_LOG_INFO("%s: loading lora adapter from '%s' ...\n", __func__, path_lora);
+
+    FILE * file = ggml_fopen(path_lora, "rb");
+    if (!file) {
+        LLAMA_LOG_ERROR("%s: failed to open '%s': %s\n", __func__, path_lora, strerror(errno));
+        return nullptr;
+    }
+
+    llama_adapter_lora * adapter = llama_adapter_lora_init_from_file_ptr(model, file);
+    fclose(file);
+
+    return adapter;
+}
+
+llama_adapter_lora * llama_adapter_lora_init_from_file_ptr(llama_model * model, FILE * file) {
+    if (!file) {
+        LLAMA_LOG_ERROR("%s: file is NULL\n", __func__);
+        return nullptr;
+    }
+
     llama_adapter_lora * adapter = new llama_adapter_lora(model);
 
     try {
-        llama_adapter_lora_init_impl(*model, path_lora, *adapter);
+        llama_adapter_lora_init_impl(*model, file, *adapter);
         return adapter;
     } catch (const std::exception & err) {
         LLAMA_LOG_ERROR("%s: failed to apply lora adapter: %s\n", __func__, err.what());
@@ -497,4 +533,389 @@ uint64_t llama_adapter_get_alora_n_invocation_tokens(const struct llama_adapter_
 const llama_token * llama_adapter_get_alora_invocation_tokens(const llama_adapter_lora * adapter) {
     GGML_ASSERT(adapter);
     return adapter->alora_invocation_tokens.data();
+}
+
+
+// =========================================================================
+// RL Training LoRA APIs (Volta Baton RL M1)
+// =========================================================================
+
+llama_adapter_lora * llama_adapter_lora_init_rl(
+        llama_model * model,
+        int32_t r_att,
+        int32_t r_ffn,
+        float alpha,
+        uint64_t seed,
+        enum ggml_type dtype) {
+    return llama_adapter_lora_init_rl_ext(model, r_att, r_ffn, 0, alpha, seed, dtype);
+}
+
+llama_adapter_lora * llama_adapter_lora_init_rl_ext(
+        llama_model * model,
+        int32_t r_att,
+        int32_t r_ffn,
+        int32_t r_exp,
+        float alpha,
+        uint64_t seed,
+        enum ggml_type dtype) {
+    if (!model || (r_att <= 0 && r_ffn <= 0 && r_exp <= 0)) {
+        LLAMA_LOG_ERROR("%s: invalid args (r_att=%d, r_ffn=%d, r_exp=%d)\n", __func__, r_att, r_ffn, r_exp);
+        return nullptr;
+    }
+    if (dtype != GGML_TYPE_F16 && dtype != GGML_TYPE_F32) {
+        dtype = GGML_TYPE_F16;
+    }
+
+    auto * adapter = new llama_adapter_lora(model);
+    adapter->alpha   = alpha;
+    adapter->version = 1;
+
+    static const char * k_att_projs[] = {
+        "attn_q.weight", "attn_k.weight", "attn_v.weight", "attn_gate.weight", "attn_output.weight",
+        "ssm_alpha.weight", "ssm_beta.weight"
+    };
+    static const char * k_ffn_projs[] = {
+        "ffn_gate.weight", "ffn_up.weight", "ffn_down.weight",
+        "ffn_up_shexp.weight", "ffn_down_shexp.weight",
+        "ffn_latent_down.weight", "ffn_latent_up.weight"
+    };
+    static const char * k_exp_projs[] = {
+        "ffn_up_exps.weight", "ffn_down_exps.weight"
+    };
+
+    try {
+        struct target_spec {
+            std::string name;
+            const ggml_tensor * base_w;
+            int32_t rank;
+            bool is_3d;
+        };
+        std::vector<target_spec> targets;
+        const uint32_t n_layer = model->hparams.n_layer();
+        targets.reserve((size_t)n_layer * 12);
+
+        for (uint32_t il = 0; il < n_layer; ++il) {
+            if (r_att > 0) {
+                for (const char * p : k_att_projs) {
+                    const std::string tname = format("blk.%u.%s", il, p);
+                    const ggml_tensor * w = model->get_tensor(tname.c_str());
+                    if (w && w->ne[2] == 1 && w->ne[3] == 1) {
+                        targets.push_back({tname, w, r_att, false});
+                    }
+                }
+            }
+            if (r_ffn > 0) {
+                for (const char * p : k_ffn_projs) {
+                    const std::string tname = format("blk.%u.%s", il, p);
+                    const ggml_tensor * w = model->get_tensor(tname.c_str());
+                    if (w && w->ne[2] == 1 && w->ne[3] == 1) {
+                        targets.push_back({tname, w, r_ffn, false});
+                    }
+                }
+            }
+            if (r_exp > 0) {
+                for (const char * p : k_exp_projs) {
+                    const std::string tname = format("blk.%u.%s", il, p);
+                    const ggml_tensor * w = model->get_tensor(tname.c_str());
+                    if (w && w->ne[2] > 1 && w->ne[3] == 1) {
+                        targets.push_back({tname, w, r_exp, true});
+                    }
+                }
+            }
+        }
+
+        if (targets.empty()) {
+            throw std::runtime_error("no matching dense projection tensors found for RL LoRA");
+        }
+
+        std::map<ggml_backend_buffer_type_t, ggml_context *> ctx_map;
+        const size_t n_tensors = targets.size() * 2;
+        auto ctx_for_buft = [&](ggml_backend_buffer_type_t buft) -> ggml_context * {
+            auto it = ctx_map.find(buft);
+            if (it == ctx_map.end()) {
+                ggml_init_params params = {
+                    /*.mem_size   =*/ n_tensors * ggml_tensor_overhead() + 4096,
+                    /*.mem_buffer =*/ nullptr,
+                    /*.no_alloc   =*/ true,
+                };
+                ggml_context * buft_ctx = ggml_init(params);
+                if (!buft_ctx) {
+                    throw std::runtime_error("ggml_init failed for RL LoRA");
+                }
+                ctx_map[buft] = buft_ctx;
+                adapter->ctxs.emplace_back(buft_ctx);
+                return buft_ctx;
+            }
+            return it->second;
+        };
+
+        for (const auto & tg : targets) {
+            auto * buft = ggml_backend_buffer_get_type(tg.base_w->buffer);
+            ggml_context * dev_ctx = ctx_for_buft(buft);
+            // llama.cpp build_lora_mm / build_lora_mm_id convention:
+            //   base_w has shape [in_f, out_f] (or [in_f, out_f, n_exp] for 3D MoE experts)
+            //   lora_a has shape [in_f, rank]  (or [in_f, rank, n_exp])
+            //   lora_b has shape [rank, out_f] (or [rank, out_f, n_exp])
+            ggml_tensor * ta = tg.is_3d
+                ? ggml_new_tensor_3d(dev_ctx, dtype, tg.base_w->ne[0], tg.rank, tg.base_w->ne[2])
+                : ggml_new_tensor_2d(dev_ctx, dtype, tg.base_w->ne[0], tg.rank);
+            ggml_tensor * tb = tg.is_3d
+                ? ggml_new_tensor_3d(dev_ctx, dtype, tg.rank, tg.base_w->ne[1], tg.base_w->ne[2])
+                : ggml_new_tensor_2d(dev_ctx, dtype, tg.rank, tg.base_w->ne[1]);
+            ggml_set_name(ta, (tg.name + ".lora_a").c_str());
+            ggml_set_name(tb, (tg.name + ".lora_b").c_str());
+            adapter->ab_map[tg.name] = llama_adapter_lora_weight(ta, tb);
+        }
+
+        adapter->bufs.reserve(ctx_map.size());
+        for (auto & it : ctx_map) {
+            ggml_backend_buffer_ptr buf { ggml_backend_alloc_ctx_tensors_from_buft(it.second, it.first) };
+            if (!buf) {
+                throw std::runtime_error("failed to allocate GPU buffer for RL LoRA");
+            }
+            ggml_backend_buffer_clear(buf.get(), 0);
+            LLAMA_LOG_INFO("%s: %10s RL LoRA buffer = %8.2f MiB (%zu pairs, r_att=%d, r_ffn=%d, dtype=%s)\n",
+                    __func__, ggml_backend_buffer_name(buf.get()),
+                    ggml_backend_buffer_get_size(buf.get()) / 1024.0 / 1024.0,
+                    targets.size(), r_att, r_ffn, ggml_type_name(dtype));
+            adapter->bufs.emplace_back(std::move(buf));
+        }
+
+        // Deterministic Kaiming-uniform init for A: U(-1/sqrt(in_f), +1/sqrt(in_f)); B stays 0.0
+        std::mt19937_64 rng(seed);
+        std::vector<float> tmp_f32;
+        std::vector<ggml_fp16_t> tmp_f16;
+
+        for (const auto & tg : targets) {
+            auto & w = adapter->ab_map.at(tg.name);
+            const int64_t in_f = w.a->ne[0];
+            const int64_t ne_a = ggml_nelements(w.a);
+            const float bound = 1.0f / std::sqrt((float)in_f);
+            std::uniform_real_distribution<float> dist(-bound, bound);
+
+            tmp_f32.resize((size_t)ne_a);
+            for (int64_t i = 0; i < ne_a; ++i) {
+                tmp_f32[(size_t)i] = dist(rng);
+            }
+            if (dtype == GGML_TYPE_F16) {
+                tmp_f16.resize((size_t)ne_a);
+                ggml_fp32_to_fp16_row(tmp_f32.data(), tmp_f16.data(), ne_a);
+                ggml_backend_tensor_set(w.a, tmp_f16.data(), 0, (size_t)ne_a * sizeof(ggml_fp16_t));
+            } else {
+                ggml_backend_tensor_set(w.a, tmp_f32.data(), 0, (size_t)ne_a * sizeof(float));
+            }
+        }
+
+        model->loras.insert(adapter);
+        return adapter;
+    } catch (const std::exception & err) {
+        LLAMA_LOG_ERROR("%s: failed: %s\n", __func__, err.what());
+        delete adapter;
+        return nullptr;
+    }
+}
+
+bool llama_adapter_lora_reload_inplace(llama_adapter_lora * adapter, const char * path_lora) {
+    if (!adapter || !adapter->model || !path_lora) {
+        return false;
+    }
+    FILE * file = std::fopen(path_lora, "rb");
+    if (!file) {
+        LLAMA_LOG_ERROR("%s: failed to open '%s'\n", __func__, path_lora);
+        return false;
+    }
+
+    try {
+        ggml_context * ctx_init = nullptr;
+        gguf_init_params meta_params = { /*.no_alloc=*/ true, /*.ctx=*/ &ctx_init };
+        gguf_context_ptr ctx_gguf { gguf_init_from_file_ptr(file, meta_params) };
+        if (!ctx_gguf) {
+            std::fclose(file);
+            LLAMA_LOG_ERROR("%s: failed to parse GGUF '%s'\n", __func__, path_lora);
+            return false;
+        }
+        ggml_context_ptr ctx { ctx_init };
+        llama_file gguf_file(file);
+
+        LLM_KV llm_kv(LLM_ARCH_UNKNOWN);
+        int aid = gguf_find_key(ctx_gguf.get(), llm_kv(LLM_KV_ADAPTER_LORA_ALPHA).c_str());
+        const float new_alpha = (aid >= 0) ? gguf_get_val_f32(ctx_gguf.get(), aid) : adapter->alpha;
+
+        auto str_endswith = [](const std::string & str, const std::string & suffix) {
+            return str.size() >= suffix.size() && str.compare(str.size() - suffix.size(), suffix.size(), suffix) == 0;
+        };
+
+        std::vector<uint8_t> raw_buf;
+        std::vector<float> tmp_f32;
+        std::vector<ggml_fp16_t> tmp_f16;
+        size_t updated = 0;
+
+        for (ggml_tensor * cur = ggml_get_first_tensor(ctx.get()); cur; cur = ggml_get_next_tensor(ctx.get(), cur)) {
+            std::string name(cur->name);
+            bool is_a = false;
+            if (str_endswith(name, ".lora_a")) {
+                replace_all(name, ".lora_a", "");
+                is_a = true;
+            } else if (str_endswith(name, ".lora_b")) {
+                replace_all(name, ".lora_b", "");
+                is_a = false;
+            } else {
+                continue;
+            }
+
+            auto it = adapter->ab_map.find(name);
+            if (it == adapter->ab_map.end()) {
+                throw std::runtime_error("tensor '" + name + "' not present in target RL LoRA adapter");
+            }
+            ggml_tensor * dst = is_a ? it->second.a : it->second.b;
+            if (!dst || dst->ne[0] != cur->ne[0] || dst->ne[1] != cur->ne[1] || dst->ne[2] != cur->ne[2]) {
+                throw std::runtime_error("shape mismatch reloading '" + std::string(cur->name) + "'");
+            }
+
+            const int tidx = gguf_find_tensor(ctx_gguf.get(), cur->name);
+            const size_t offs = gguf_get_data_offset(ctx_gguf.get()) + gguf_get_tensor_offset(ctx_gguf.get(), tidx);
+            const size_t src_bytes = ggml_nbytes(cur);
+            raw_buf.resize(src_bytes);
+            gguf_file.seek(offs, SEEK_SET);
+            gguf_file.read_raw(raw_buf.data(), src_bytes);
+
+            if (cur->type == dst->type) {
+                ggml_backend_tensor_set(dst, raw_buf.data(), 0, src_bytes);
+            } else if (cur->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F16) {
+                const int64_t ne = ggml_nelements(cur);
+                tmp_f16.resize((size_t)ne);
+                ggml_fp32_to_fp16_row(reinterpret_cast<const float *>(raw_buf.data()), tmp_f16.data(), ne);
+                ggml_backend_tensor_set(dst, tmp_f16.data(), 0, (size_t)ne * sizeof(ggml_fp16_t));
+            } else if (cur->type == GGML_TYPE_F16 && dst->type == GGML_TYPE_F32) {
+                const int64_t ne = ggml_nelements(cur);
+                tmp_f32.resize((size_t)ne);
+                ggml_fp16_to_fp32_row(reinterpret_cast<const ggml_fp16_t *>(raw_buf.data()), tmp_f32.data(), ne);
+                ggml_backend_tensor_set(dst, tmp_f32.data(), 0, (size_t)ne * sizeof(float));
+            } else {
+                throw std::runtime_error("unsupported type conversion reloading '" + std::string(cur->name) + "'");
+            }
+            ++updated;
+        }
+
+        std::fclose(file);
+        adapter->alpha = new_alpha;
+        adapter->version += 1;
+        LLAMA_LOG_INFO("%s: hot-swapped %zu tensors in-place from '%s' (version=%" PRIu64 ", alpha=%.2f)\n",
+                __func__, updated, path_lora, adapter->version, adapter->alpha);
+        return updated > 0;
+    } catch (const std::exception & err) {
+        std::fclose(file);
+        LLAMA_LOG_ERROR("%s: failed: %s\n", __func__, err.what());
+        return false;
+    }
+}
+
+bool llama_adapter_lora_export_gguf(const llama_adapter_lora * adapter, const char * path_out) {
+    if (!adapter || !adapter->model || !path_out || !path_out[0]) {
+        return false;
+    }
+
+    gguf_context_ptr ctx_gguf { gguf_init_empty() };
+    if (!ctx_gguf) {
+        return false;
+    }
+
+    LLM_KV llm_kv(adapter->model->arch);
+    gguf_set_val_str(ctx_gguf.get(), llm_kv(LLM_KV_GENERAL_TYPE).c_str(), "adapter");
+    gguf_set_val_str(ctx_gguf.get(), llm_kv(LLM_KV_GENERAL_ARCHITECTURE).c_str(), llm_arch_name(adapter->model->arch));
+    gguf_set_val_str(ctx_gguf.get(), llm_kv(LLM_KV_ADAPTER_TYPE).c_str(), "lora");
+    gguf_set_val_f32(ctx_gguf.get(), llm_kv(LLM_KV_ADAPTER_LORA_ALPHA).c_str(), adapter->alpha);
+    gguf_set_val_u64(ctx_gguf.get(), "adapter.rl.version", adapter->version);
+
+    std::vector<std::string> names;
+    names.reserve(adapter->ab_map.size());
+    for (const auto & kv : adapter->ab_map) {
+        names.push_back(kv.first);
+    }
+    std::sort(names.begin(), names.end());
+
+    std::vector<ggml_tensor *> ordered;
+    ordered.reserve(names.size() * 2);
+    for (const auto & name : names) {
+        const auto & w = adapter->ab_map.at(name);
+        if (w.a && w.b) {
+            gguf_add_tensor(ctx_gguf.get(), w.a);
+            gguf_add_tensor(ctx_gguf.get(), w.b);
+            ordered.push_back(w.a);
+            ordered.push_back(w.b);
+        }
+    }
+
+    const std::string tmp_path = std::string(path_out) + ".tmp";
+    FILE * fp = std::fopen(tmp_path.c_str(), "wb");
+    if (!fp) {
+        LLAMA_LOG_ERROR("%s: failed to open '%s' for writing\n", __func__, tmp_path.c_str());
+        return false;
+    }
+
+    if (!gguf_write_to_file_ptr(ctx_gguf.get(), fp, /*only_meta=*/ true)) {
+        std::fclose(fp);
+        std::remove(tmp_path.c_str());
+        LLAMA_LOG_ERROR("%s: failed to write GGUF metadata to '%s'\n", __func__, tmp_path.c_str());
+        return false;
+    }
+
+    const size_t align = gguf_get_alignment(ctx_gguf.get());
+    std::vector<uint8_t> staging;
+    std::vector<uint8_t> zeros(align, 0);
+
+    for (ggml_tensor * t : ordered) {
+        const size_t nb = ggml_nbytes(t);
+        staging.resize(nb);
+        ggml_backend_tensor_get(t, staging.data(), 0, nb);
+        if (std::fwrite(staging.data(), 1, nb, fp) != nb) {
+            std::fclose(fp);
+            std::remove(tmp_path.c_str());
+            return false;
+        }
+        const size_t rem = nb % align;
+        if (rem != 0) {
+            const size_t pad = align - rem;
+            if (std::fwrite(zeros.data(), 1, pad, fp) != pad) {
+                std::fclose(fp);
+                std::remove(tmp_path.c_str());
+                return false;
+            }
+        }
+    }
+
+    if (std::fflush(fp) != 0 || std::fclose(fp) != 0) {
+        std::remove(tmp_path.c_str());
+        return false;
+    }
+    if (std::rename(tmp_path.c_str(), path_out) != 0) {
+        std::remove(tmp_path.c_str());
+        return false;
+    }
+    return true;
+}
+
+uint64_t llama_adapter_lora_get_version(const llama_adapter_lora * adapter) {
+    return adapter ? adapter->version : 0;
+}
+
+float llama_adapter_lora_get_alpha(const llama_adapter_lora * adapter) {
+    return adapter ? adapter->alpha : 0.0f;
+}
+
+void llama_adapter_lora_get_stats(
+        const llama_adapter_lora * adapter,
+        uint64_t * n_tensors,
+        uint64_t * n_params,
+        uint64_t * n_bytes) {
+    uint64_t nt = 0, np = 0, nb = 0;
+    if (adapter) {
+        for (const auto & kv : adapter->ab_map) {
+            if (kv.second.a) { nt++; np += (uint64_t)ggml_nelements(kv.second.a); nb += (uint64_t)ggml_nbytes(kv.second.a); }
+            if (kv.second.b) { nt++; np += (uint64_t)ggml_nelements(kv.second.b); nb += (uint64_t)ggml_nbytes(kv.second.b); }
+        }
+    }
+    if (n_tensors) *n_tensors = nt;
+    if (n_params)  *n_params  = np;
+    if (n_bytes)   *n_bytes   = nb;
 }
