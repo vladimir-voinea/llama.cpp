@@ -5575,6 +5575,11 @@ struct vb_model_desc {
     uint64_t lora_version;
     const vb_layer_desc * layers;
     int global_kv_q4_1;
+    // Forward Q4_1 KV cache device pointers for zero-nibble-flip backward reuse.
+    // Must match volta_baton_model_desc in ggml/src/ggml-cuda/volta-rl-baton.cuh.
+    const void * const * fwd_k_cache_q4_1; // [n_layer] device pointers (nullable)
+    const void * const * fwd_v_cache_q4_1; // [n_layer] device pointers (nullable)
+    int fwd_kv_max_tokens;                 // total tokens capacity of the forward KV cache
 };
 } // namespace
 
