@@ -543,7 +543,8 @@ static __global__ void lightning_indexer_kernel_mma_tok(
         size_t nbk1, size_t nbk2, size_t nbk3,
         size_t nbw1, size_t nbw2, size_t nbw3,
         size_t nbm1, size_t nbm2, size_t nbm3,
-        int64_t nem3) {
+        int64_t nem3,
+        const int32_t * __restrict__ kv_rows = nullptr, size_t nbr1 = 0, int64_t n_kv_cache = 0) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     GGML_UNUSED_VARS(n_stream, nb2, nbk1, nbw2, nbm2);
     constexpr int BT  = 32;
@@ -614,8 +615,14 @@ static __global__ void lightning_indexer_kernel_mma_tok(
         const int ik = start_kv + r;
         half2 lo = make_half2(0.0f, 0.0f);
         half2 hi = lo;
-        if (ik < n_kv) {
-            const char * k_row = K + ik * nbk2 + i_stream * nbk3;
+        int64_t k_idx = ik;
+        int64_t k_str = i_stream;
+        if (kv_rows != nullptr && ik < n_kv) {
+            k_idx = __ldg((const int32_t *) ((const char *) kv_rows + i_stream * nbr1) + ik);
+            k_str = 0;
+        }
+        if (ik < n_kv && k_idx >= 0 && (kv_rows == nullptr || k_idx < n_kv_cache)) {
+            const char * k_row = K + (size_t) k_idx * nbk2 + k_str * nbk3;
             if constexpr (TYPE_K == GGML_TYPE_F16) {
                 const uint2 raw = __ldg(reinterpret_cast<const uint2 *>(k_row) + c4);
                 lo = *reinterpret_cast<const half2 *>(&raw.x);
@@ -736,7 +743,7 @@ static __global__ void lightning_indexer_kernel_mma_tok(
         }
     }
 #else
-    GGML_UNUSED_VARS(Q, K, W, M, dst, n_stream, n_batch, n_kv, nb1, nb2, nb3, nbq1, nbq2, nbq3, nbk1, nbk2, nbk3, nbw1, nbw2, nbw3, nbm1, nbm2, nbm3, nem3);
+    GGML_UNUSED_VARS(Q, K, W, M, dst, n_stream, n_batch, n_kv, nb1, nb2, nb3, nbq1, nbq2, nbq3, nbk1, nbk2, nbk3, nbw1, nbw2, nbw3, nbm1, nbm2, nbm3, nem3, kv_rows, nbr1, n_kv_cache);
     NO_DEVICE_CODE;
 #endif
 }
@@ -755,7 +762,8 @@ static __global__ void lightning_indexer_kernel_mma_small(
         size_t nbk1, size_t nbk2, size_t nbk3,
         size_t nbw1, size_t nbw2, size_t nbw3,
         size_t nbm1, size_t nbm2, size_t nbm3,
-        int64_t nem3) {
+        int64_t nem3,
+        const int32_t * __restrict__ kv_rows = nullptr, size_t nbr1 = 0, int64_t n_kv_cache = 0) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     GGML_UNUSED_VARS(n_stream, nb2, nbk1, nbw2, nbm2);
     constexpr int BT  = 4;
@@ -853,8 +861,14 @@ static __global__ void lightning_indexer_kernel_mma_small(
             const int c16 = (i & 7) << 4;
             const int ik  = start_kv + r;
             half2 h[8];
-            if (ik < n_kv) {
-                const char * k_row = K + ik * nbk2 + i_stream * nbk3;
+            int64_t k_idx = ik;
+            int64_t k_str = i_stream;
+            if (kv_rows != nullptr && ik < n_kv) {
+                k_idx = __ldg((const int32_t *) ((const char *) kv_rows + i_stream * nbr1) + ik);
+                k_str = 0;
+            }
+            if (ik < n_kv && k_idx >= 0 && (kv_rows == nullptr || k_idx < n_kv_cache)) {
+                const char * k_row = K + (size_t) k_idx * nbk2 + k_str * nbk3;
                 const uint4 raw = __ldg(reinterpret_cast<const uint4 *>(k_row) + (i & 7));
                 const uint32_t w[4] = { raw.x, raw.y, raw.z, raw.w };
 #pragma unroll
@@ -883,8 +897,14 @@ static __global__ void lightning_indexer_kernel_mma_small(
             const int c8 = (i & 15) << 3;
             const int ik = start_kv + r;
             uint4 v = make_uint4(0u, 0u, 0u, 0u);
-            if (ik < n_kv) {
-                const char * k_row = K + ik * nbk2 + i_stream * nbk3;
+            int64_t k_idx = ik;
+            int64_t k_str = i_stream;
+            if (kv_rows != nullptr && ik < n_kv) {
+                k_idx = __ldg((const int32_t *) ((const char *) kv_rows + i_stream * nbr1) + ik);
+                k_str = 0;
+            }
+            if (ik < n_kv && k_idx >= 0 && (kv_rows == nullptr || k_idx < n_kv_cache)) {
+                const char * k_row = K + (size_t) k_idx * nbk2 + k_str * nbk3;
                 v = __ldg(reinterpret_cast<const uint4 *>(k_row) + (i & 15));
             }
             *reinterpret_cast<uint4 *>(&sK[r][c8]) = v;
@@ -968,7 +988,7 @@ static __global__ void lightning_indexer_kernel_mma_small(
         }
     }
 #else
-    GGML_UNUSED_VARS(Q, K, W, M, dst, n_stream, n_batch, n_kv, nb1, nb2, nb3, nbq1, nbq2, nbq3, nbk1, nbk2, nbk3, nbw1, nbw2, nbw3, nbm1, nbm2, nbm3, nem3);
+    GGML_UNUSED_VARS(Q, K, W, M, dst, n_stream, n_batch, n_kv, nb1, nb2, nb3, nbq1, nbq2, nbq3, nbk1, nbk2, nbk3, nbw1, nbw2, nbw3, nbm1, nbm2, nbm3, nem3, kv_rows, nbr1, n_kv_cache);
     NO_DEVICE_CODE;
 #endif
 }
@@ -1004,15 +1024,22 @@ static __global__ void lightning_indexer_kernel_mma_small(
     } else
 
 void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
-    const ggml_tensor * q = dst->src[0];
-    const ggml_tensor * k = dst->src[1];
-    const ggml_tensor * w = dst->src[2]; // weights
-    const ggml_tensor * m = dst->src[3]; // mask
+    const ggml_tensor * q       = dst->src[0];
+    const ggml_tensor * k       = dst->src[1];
+    const ggml_tensor * w       = dst->src[2]; // weights
+    const ggml_tensor * m       = dst->src[3]; // mask
+    const ggml_tensor * kv_rows = dst->src[4]; // optional per-slice KV cell lists [n_kv_rows, n_stream]
 
     GGML_ASSERT(dst->type == GGML_TYPE_F32);
     GGML_ASSERT(  q->type == GGML_TYPE_F32);
     GGML_ASSERT(  w->type == GGML_TYPE_F32);
     GGML_ASSERT(  m->type == GGML_TYPE_F16);
+    if (kv_rows != nullptr) {
+        GGML_ASSERT(kv_rows->type == GGML_TYPE_I32);
+        GGML_ASSERT(kv_rows->nb[0] == sizeof(int32_t));
+        GGML_ASSERT(k->ne[3] == 1);
+        GGML_ASSERT(kv_rows->ne[0] == m->ne[0] && kv_rows->ne[1] == q->ne[3]);
+    }
 
     GGML_TENSOR_LOCALS(int64_t, neq,  q, ne)
     GGML_TENSOR_LOCALS(size_t,  nbq,  q, nb)
@@ -1041,7 +1068,10 @@ void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * 
     const int n_head   = q->ne[1];
     const int n_batch  = q->ne[2];
     const int n_stream = q->ne[3];
-    const int n_kv     = k->ne[2];
+    const int n_kv     = kv_rows ? (int) kv_rows->ne[0] : (int) k->ne[2];
+    const int64_t n_kv_cache    = k->ne[2];
+    const int32_t * kv_rows_d   = kv_rows ? (const int32_t *) kv_rows->data : nullptr;
+    const size_t nbr1           = kv_rows ? kv_rows->nb[1] : 0;
 
     const float *   q_d = (const float *)   q->data;
     const char  *   k_d = (const char  *)   k->data;
@@ -1174,11 +1204,13 @@ void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * 
         if (k->type == GGML_TYPE_F8_E4M3) {
             lightning_indexer_kernel_mma_tok<GGML_TYPE_F8_E4M3><<<grid, block, 0, ctx.stream()>>>(
                 q_d, k_d, w_d, m_d, dst_d, n_stream, n_batch, n_kv,
-                nb1, nb2, nb3, nbq1, nbq2, nbq3, nbk1, nbk2, nbk3, nbw1, nbw2, nbw3, nbm1, nbm2, nbm3, nem3);
+                nb1, nb2, nb3, nbq1, nbq2, nbq3, nbk1, nbk2, nbk3, nbw1, nbw2, nbw3, nbm1, nbm2, nbm3, nem3,
+                kv_rows_d, nbr1, n_kv_cache);
         } else {
             lightning_indexer_kernel_mma_tok<GGML_TYPE_F16><<<grid, block, 0, ctx.stream()>>>(
                 q_d, k_d, w_d, m_d, dst_d, n_stream, n_batch, n_kv,
-                nb1, nb2, nb3, nbq1, nbq2, nbq3, nbk1, nbk2, nbk3, nbw1, nbw2, nbw3, nbm1, nbm2, nbm3, nem3);
+                nb1, nb2, nb3, nbq1, nbq2, nbq3, nbk1, nbk2, nbk3, nbw1, nbw2, nbw3, nbm1, nbm2, nbm3, nem3,
+                kv_rows_d, nbr1, n_kv_cache);
         }
     } else if (ggml_cuda_rl_exact_k_mode() != 1 && ampere_mma_available(cc) && n_embd == 128 && n_head == 4 && n_batch >= 1 && n_batch <= 8 &&
                (k->type == GGML_TYPE_F8_E4M3 || k->type == GGML_TYPE_F16)) {
@@ -1188,11 +1220,13 @@ void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * 
         if (k->type == GGML_TYPE_F8_E4M3) {
             lightning_indexer_kernel_mma_small<GGML_TYPE_F8_E4M3><<<grid, block, 0, ctx.stream()>>>(
                 q_d, k_d, w_d, m_d, dst_d, n_stream, n_batch, n_kv,
-                nb1, nb2, nb3, nbq1, nbq2, nbq3, nbk1, nbk2, nbk3, nbw1, nbw2, nbw3, nbm1, nbm2, nbm3, nem3);
+                nb1, nb2, nb3, nbq1, nbq2, nbq3, nbk1, nbk2, nbk3, nbw1, nbw2, nbw3, nbm1, nbm2, nbm3, nem3,
+                kv_rows_d, nbr1, n_kv_cache);
         } else {
             lightning_indexer_kernel_mma_small<GGML_TYPE_F16><<<grid, block, 0, ctx.stream()>>>(
                 q_d, k_d, w_d, m_d, dst_d, n_stream, n_batch, n_kv,
-                nb1, nb2, nb3, nbq1, nbq2, nbq3, nbk1, nbk2, nbk3, nbw1, nbw2, nbw3, nbm1, nbm2, nbm3, nem3);
+                nb1, nb2, nb3, nbq1, nbq2, nbq3, nbk1, nbk2, nbk3, nbw1, nbw2, nbw3, nbm1, nbm2, nbm3, nem3,
+                kv_rows_d, nbr1, n_kv_cache);
         }
     } else if (ggml_cuda_rl_exact_k_mode() != 1 && n_embd == 128 && n_head == 4 && n_batch >= 2 && n_batch <= 4) {
         // Specialized 4-token tile (4 warps, 0-shuffle, 2 keys/thread, direct uint32 FP8->half2): cuts dead warps at B=1 mtp=2!
@@ -1331,4 +1365,36 @@ bool ggml_cuda_lightning_indexer_supported(int device, const ggml_tensor * dst) 
         default:
             return false;
     }
+}
+
+bool ggml_cuda_internal_lightning_indexer_rows_supported(const ggml_tensor * op) {
+    if (op->type != GGML_TYPE_F32) {
+        return false;
+    }
+    const ggml_tensor * q       = op->src[0];
+    const ggml_tensor * k       = op->src[1];
+    const ggml_tensor * w       = op->src[2];
+    const ggml_tensor * m       = op->src[3];
+    const ggml_tensor * kv_rows = op->src[4];
+    if (!q || !k || !w || !m || !kv_rows) {
+        return false;
+    }
+    const int device = ggml_cuda_get_device();
+    const int cc     = ggml_cuda_info().devices[device].cc;
+    if (!ampere_mma_available(cc) || ggml_cuda_rl_exact_k_mode() == 1) {
+        return false;
+    }
+    if (q->ne[0] != 128 || q->ne[1] != 4 || q->ne[2] < 1 || k->ne[3] != 1) {
+        return false;
+    }
+    if (k->type != GGML_TYPE_F8_E4M3 && k->type != GGML_TYPE_F16) {
+        return false;
+    }
+    if (q->type != GGML_TYPE_F32 || w->type != GGML_TYPE_F32 || m->type != GGML_TYPE_F16 || kv_rows->type != GGML_TYPE_I32) {
+        return false;
+    }
+    if (kv_rows->nb[0] != sizeof(int32_t) || kv_rows->ne[0] != m->ne[0] || kv_rows->ne[1] != q->ne[3]) {
+        return false;
+    }
+    return ggml_cuda_lightning_indexer_supported(device, op);
 }

@@ -10,6 +10,7 @@ static ggml_tensor * nemochonk_top_k_rows(
         ggml_context * ctx,
         ggml_tensor  * top_k,
         ggml_tensor  * score,
+        ggml_tensor  * slice_rows,
         int64_t        n_kv,
         int64_t        n_res,
         int64_t        n_group,
@@ -17,18 +18,39 @@ static ggml_tensor * nemochonk_top_k_rows(
     GGML_ASSERT(type == GGML_TYPE_I32 || type == GGML_TYPE_F16 || type == GGML_TYPE_F32);
     GGML_ASSERT(top_k->type == GGML_TYPE_I32 && score->type == GGML_TYPE_F32);
     GGML_ASSERT(score->ne[1] == top_k->ne[1] && score->ne[2] == top_k->ne[2] && score->ne[3] == top_k->ne[3]);
+    GGML_ASSERT(!slice_rows || (slice_rows->type == GGML_TYPE_I32 && slice_rows->ne[0] == 1 && slice_rows->ne[1] == score->ne[0]));
     GGML_ASSERT(n_kv > 0 && n_kv <= INT32_MAX);
     GGML_ASSERT(n_group >= 1 && n_group <= 8);
 
     const int64_t n_grp1 = (top_k->ne[1] + n_group - 1) / n_group;
     const int64_t ne1    = (type == GGML_TYPE_I32) ? n_grp1 : n_grp1 * n_group;
 
-    ggml_tensor * args[] = { top_k, score };
-    ggml_tensor * res = ggml_custom_4d(ctx, type, n_res, ne1, top_k->ne[2], top_k->ne[3], args, 2,
+    ggml_tensor * args[] = { top_k, score, slice_rows };
+    const int n_args = slice_rows ? 3 : 2;
+    ggml_tensor * res = ggml_custom_4d(ctx, type, n_res, ne1, top_k->ne[2], top_k->ne[3], args, n_args,
             nullptr, GGML_N_TASKS_MAX, const_cast<char *>("ggml_internal_top_k_rows"));
     const int32_t params[2] = { (int32_t) n_kv, (int32_t) n_group };
     std::memcpy(&res->op_params[GGML_INTERNAL_OP_PARAMS], params, sizeof(params));
     return res;
+}
+
+static ggml_tensor * nemochonk_lightning_indexer_rows(
+        ggml_context * ctx,
+        ggml_tensor  * q,
+        ggml_tensor  * k,
+        ggml_tensor  * weights,
+        ggml_tensor  * mask,
+        ggml_tensor  * kv_rows) {
+    GGML_ASSERT(q->type == GGML_TYPE_F32 && weights->type == GGML_TYPE_F32 && mask->type == GGML_TYPE_F16);
+    GGML_ASSERT(kv_rows && kv_rows->type == GGML_TYPE_I32);
+    GGML_ASSERT(q->ne[0] == k->ne[0] && k->ne[1] == 1 && k->ne[3] == 1);
+    GGML_ASSERT(kv_rows->ne[0] == mask->ne[0] && kv_rows->ne[1] == q->ne[3]);
+    GGML_ASSERT(mask->ne[1] == q->ne[2] && mask->ne[2] == 1 && q->ne[3] % mask->ne[3] == 0);
+    GGML_ASSERT(q->ne[1] == weights->ne[0] && q->ne[2] == weights->ne[1] && weights->ne[2] == 1 && weights->ne[3] == q->ne[3]);
+
+    ggml_tensor * args[] = { q, k, weights, mask, kv_rows };
+    return ggml_custom_4d(ctx, GGML_TYPE_F32, kv_rows->ne[0], q->ne[2], 1, q->ne[3], args, 5,
+            nullptr, GGML_N_TASKS_MAX, const_cast<char *>("ggml_internal_lightning_indexer_rows"));
 }
 
 void llama_model_nemochonk::load_arch_hparams(llama_model_loader & ml) {
@@ -370,6 +392,10 @@ ggml_tensor * llama_model_nemochonk::graph::build_mqa(llm_graph_input_mem_hybrid
         const char * e = std::getenv("LLAMA_NEMOCHONK_DISABLE_KV_ROWS");
         return e && e[0] != '\0' && e[0] != '0';
     }();
+    static const bool disable_sliced_idx = []() {
+        const char * e = std::getenv("LLAMA_NEMOCHONK_DISABLE_SLICED_IDX");
+        return e && e[0] != '\0' && e[0] != '0';
+    }();
     static const bool rl_exact_k = []() {
         const char * e1 = std::getenv("RL_EXACT_K");
         const char * e2 = std::getenv("VOLTA_RL_EXACT_K");
@@ -393,46 +419,66 @@ ggml_tensor * llama_model_nemochonk::graph::build_mqa(llm_graph_input_mem_hybrid
     k_idx = ggml_reshape_3d(ctx0, k_idx, dim, 1, n_tokens);
     ggml_build_forward_expand(gf, cache->cpy_k(ctx0, k_idx, attn->get_k_idxs(), il));
 
-    if (cache->get_n_kv() <= hparams.indexer_top_k) {
+    ggml_tensor * kv_rows_in = attn->self_attn_mask.rows;
+    const int64_t n_kv_eff   = kv_rows_in ? kv_rows_in->ne[0] : (int64_t) cache->get_n_kv();
+
+    if (n_kv_eff <= hparams.indexer_top_k) {
         return build_attn(attn, l.wo, nullptr, q, k, v, nullptr, nullptr, nullptr, kq_scale, il, nullptr, nullptr);
     }
 
     auto * keys = cache->get_k(ctx0, il);
-    const int64_t streams = keys->ne[3];
-    const int64_t tokens  = n_tokens / streams;
+    const bool use_sliced_idx = kv_rows_in != nullptr && !disable_sliced_idx && !disable_kv_rows &&
+        !rl_exact_k && !cparams.training && cparams.flash_attn && keys->ne[3] == 1 &&
+        hparams.indexer_top_k <= 2048;
+
+    const int64_t slices = use_sliced_idx ? kv_rows_in->ne[1] : keys->ne[3];
+    const int64_t tokens = n_tokens / slices;
     auto * q_idx = build_norm(x, l.indexer_q_norm, l.indexer_q_norm_b, LLM_NORM, il);
-    q_idx = ggml_reshape_4d(ctx0, build_lora_mm(l.indexer_attn_q_b, q_idx), dim, heads, tokens, streams);
+    q_idx = ggml_reshape_4d(ctx0, build_lora_mm(l.indexer_attn_q_b, q_idx), dim, heads, tokens, slices);
     auto * weights = ggml_scale(ctx0, build_lora_mm(l.indexer_proj, x), 1.0f / sqrtf(float(dim * heads)));
-    weights = ggml_reshape_4d(ctx0, weights, heads, tokens, 1, streams);
+    weights = ggml_reshape_4d(ctx0, weights, heads, tokens, 1, slices);
 
     auto * mask = attn->self_attn_mask.raw;
-    auto * scores = ggml_lightning_indexer(ctx0, q_idx, keys, weights,
-            mask->type == GGML_TYPE_F16 ? mask : ggml_cast(ctx0, mask, GGML_TYPE_F16));
+    auto * mask_f16 = mask->type == GGML_TYPE_F16 ? mask : ggml_cast(ctx0, mask, GGML_TYPE_F16);
+
+    ggml_tensor * scores = nullptr;
+    if (use_sliced_idx) {
+        scores = nemochonk_lightning_indexer_rows(ctx0, q_idx, keys, weights, mask_f16, kv_rows_in);
+        res->add_fused_node({LLM_FUSED_OP_FLASH_ATTN_KV_ROWS, scores, il});
+    } else {
+        scores = ggml_lightning_indexer(ctx0, q_idx, keys, weights, mask_f16);
+    }
     cb(scores, "indexer_score", il);
     auto * top_k = ggml_top_k(ctx0, scores, hparams.indexer_top_k);
     cb(top_k, "indexer_top_k", il);
 
-    const bool use_kv_rows = !disable_kv_rows && !rl_exact_k &&
+    const bool use_kv_rows = use_sliced_idx || (!disable_kv_rows && !rl_exact_k &&
         !cparams.training && cparams.flash_attn && cparams.fused_top_k_mask &&
-        streams == 1 && attn->self_attn_mask.rows == nullptr &&
-        hparams.indexer_top_k <= 2048;
+        keys->ne[3] == 1 && kv_rows_in == nullptr &&
+        hparams.indexer_top_k <= 2048);
 
     if (!use_kv_rows) {
         return build_attn(attn, l.wo, nullptr, q, k, v, nullptr, nullptr, nullptr, kq_scale, il, nullptr, top_k);
     }
 
     const int64_t n_kv    = keys->ne[2];
-    const int64_t n_group = (n_tokens <= 64) ? 1 : 4;
+    const int64_t n_group = (n_tokens <= 64 || (slices > 1 && tokens % 4 != 0)) ? 1 : 4;
     const int64_t n_res   = n_group * GGML_PAD(hparams.indexer_top_k, 256);
-    const int64_t n_grp1  = (n_tokens + n_group - 1) / n_group;
+    const int64_t n_grp1  = (tokens + n_group - 1) / n_group;
+    const int64_t n_groups_total = n_grp1 * slices;
 
-    ggml_tensor * sel_rows = nemochonk_top_k_rows(ctx0, top_k, scores, n_kv, n_res, n_group, GGML_TYPE_I32);
+    ggml_tensor * slice_rows = use_sliced_idx
+        ? ggml_reshape_4d(ctx0, kv_rows_in, 1, kv_rows_in->ne[0], 1, slices)
+        : nullptr;
+
+    ggml_tensor * sel_rows = nemochonk_top_k_rows(ctx0, top_k, scores, slice_rows, n_kv, n_res, n_group, GGML_TYPE_I32);
     cb(sel_rows, "indexer_sel_rows", il);
-    ggml_tensor * sel_mask = nemochonk_top_k_rows(ctx0, top_k, scores, n_kv, n_res, n_group, GGML_TYPE_F16);
+    ggml_tensor * sel_mask = nemochonk_top_k_rows(ctx0, top_k, scores, slice_rows, n_kv, n_res, n_group, GGML_TYPE_F16);
     cb(sel_mask, "indexer_sel_mask", il);
 
-    res->add_fused_node({LLM_FUSED_OP_TOP_K_MASK, sel_rows, il});
-    res->add_fused_node({LLM_FUSED_OP_TOP_K_MASK, sel_mask, il});
+    const llm_fused_op probe_op = use_sliced_idx ? LLM_FUSED_OP_FLASH_ATTN_KV_ROWS : LLM_FUSED_OP_TOP_K_MASK;
+    res->add_fused_node({probe_op, sel_rows, il});
+    res->add_fused_node({probe_op, sel_mask, il});
 
     if (attn->self_k_rot[il]) {
         q = llama_mul_mat_hadamard(ctx0, q, attn->self_k_rot[il]);
@@ -462,10 +508,11 @@ ggml_tensor * llama_model_nemochonk::graph::build_mqa(llm_graph_input_mem_hybrid
     ggml_tensor * k_cache = mctx_cur->get_k(ctx0, il);
     ggml_tensor * v_cache = mctx_cur->get_v(ctx0, il);
 
-    sel_mask = ggml_reshape_4d(ctx0, sel_mask, n_res, n_group, 1, n_grp1);
+    sel_rows = ggml_reshape_2d(ctx0, sel_rows, n_res, n_groups_total);
+    sel_mask = ggml_reshape_4d(ctx0, sel_mask, n_res, n_group, 1, n_groups_total);
     cb(sel_mask, "kq_mask_dsa", il);
 
-    ggml_tensor * q_pad = ggml_pad(ctx0, q, 0, 0, (int) (n_group * n_grp1 - n_tokens), 0);
+    ggml_tensor * q_pad = ggml_pad(ctx0, q, 0, 0, (int) (n_group * n_groups_total - n_tokens), 0);
     ggml_tensor * cur = build_attn_mha(q_pad, k_cache, v_cache, sel_mask, sel_rows,
             nullptr, nullptr, nullptr, nullptr, 0, kq_scale, il,
             mctx_cur->get_k_scale(il), mctx_cur->get_v_scale(il));

@@ -12074,7 +12074,7 @@ static void ggml_compute_forward_top_k_rows_grouped(
                 continue;
             }
             for (int64_t i = 0; i < n_blk; ++i) {
-                const int32_t c = blocks ? *(const int32_t *) ((const char *) blocks->data + i*blocks->nb[0] + p*blocks->nb[1]) : (int32_t) p;
+                const int32_t c = blocks ? *(const int32_t *) ((const char *) blocks->data + i*blocks->nb[0] + p*blocks->nb[1] + (i3 % blocks->ne[3])*blocks->nb[3]) : (int32_t) p;
                 emit(e++, c, rows_of[p]);
             }
         }
@@ -12149,7 +12149,7 @@ static void ggml_compute_forward_top_k_rows(
                     live = s > -INFINITY;
                 }
                 if (live) {
-                    c = blocks ? *(const int32_t *) ((const char *) blocks->data + (e % n_blk)*blocks->nb[0] + p*blocks->nb[1]) : p;
+                    c = blocks ? *(const int32_t *) ((const char *) blocks->data + (e % n_blk)*blocks->nb[0] + p*blocks->nb[1] + (i3 % blocks->ne[3])*blocks->nb[3]) : p;
                 }
             } else if (e < n_top*n_blk + n_extra) {
                 c = *(const int32_t *) (extra_row + (e - n_top*n_blk)*extra->nb[0]);
@@ -12458,14 +12458,73 @@ static void ggml_compute_forward_internal_saxpy(
     }
 }
 
+static void ggml_compute_forward_lightning_indexer_rows(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    const ggml_tensor * q       = dst->src[0];
+    const ggml_tensor * k       = dst->src[1];
+    const ggml_tensor * w       = dst->src[2];
+    const ggml_tensor * m       = dst->src[3];
+    const ggml_tensor * kv_rows = dst->src[4];
+
+    GGML_ASSERT(dst->type == GGML_TYPE_F32 && q->type == GGML_TYPE_F32 && w->type == GGML_TYPE_F32 && m->type == GGML_TYPE_F16);
+    GGML_ASSERT(kv_rows && kv_rows->type == GGML_TYPE_I32 && kv_rows->nb[0] == sizeof(int32_t));
+
+    const int n_embd   = (int) q->ne[0];
+    const int n_head   = (int) q->ne[1];
+    const int n_tokens = (int) q->ne[2];
+    const int n_stream = (int) q->ne[3];
+    const int n_kv     = (int) kv_rows->ne[0];
+    const int n_kv_cap = (int) k->ne[2];
+
+    ggml_to_float_t const k_to_float = ggml_get_type_traits(k->type)->to_float;
+    GGML_ASSERT((k->type == GGML_TYPE_F32 || k_to_float) && "lightning indexer rows: unsupported K-type");
+
+    std::vector<float> k_buf(n_embd, 0.0f);
+    const int dr  = (n_kv + params->nth - 1) / params->nth;
+    const int ir0 = dr * params->ith;
+    const int ir1 = MIN(ir0 + dr, n_kv);
+
+    for (int s = 0; s < n_stream; ++s) {
+        const int32_t * rows_s = (const int32_t *) ((const char *) kv_rows->data + s * kv_rows->nb[1]);
+        for (int t = 0; t < n_tokens; ++t) {
+            const float       * w_row   = (const float *)       ((const char *) w->data   + t * w->nb[1]   + s * w->nb[3]);
+            const ggml_fp16_t * m_row   = (const ggml_fp16_t *) ((const char *) m->data   + t * m->nb[1]   + (s % m->ne[3]) * m->nb[3]);
+            float             * dst_row = (float *)             ((char *)       dst->data + t * dst->nb[1] + s * dst->nb[3]);
+            for (int ik = ir0; ik < ir1; ++ik) {
+                const int32_t cell = rows_s[ik];
+                float score = 0.0f;
+                if (cell >= 0 && cell < n_kv_cap) {
+                    const char * k_row = (const char *) k->data + (size_t) cell * k->nb[2];
+                    const float * kf = nullptr;
+                    if (k_to_float) {
+                        k_to_float(k_row, k_buf.data(), n_embd);
+                        kf = k_buf.data();
+                    } else {
+                        kf = (const float *) k_row;
+                    }
+                    for (int h = 0; h < n_head; ++h) {
+                        float qk = 0.0f;
+                        const float * q_row = (const float *) ((const char *) q->data + h * q->nb[1] + t * q->nb[2] + s * q->nb[3]);
+                        ggml_vec_dot_f32(n_embd, &qk, 0, q_row, 0, kf, 0, 1);
+                        score += MAX(qk, 0.0f) * w_row[h];
+                    }
+                }
+                dst_row[ik] = score + GGML_CPU_FP16_TO_FP32(m_row[ik]);
+            }
+        }
+    }
+}
+
 typedef void (*ggml_internal_op_fun)(const ggml_compute_params * params, ggml_tensor * dst);
 
 static const struct {
     const char         * id;
     ggml_internal_op_fun fun;
 } ggml_internal_ops[] = {
-    { "ggml_internal_saxpy",      ggml_compute_forward_internal_saxpy },
-    { "ggml_internal_top_k_rows", ggml_compute_forward_top_k_rows     },
+    { "ggml_internal_saxpy",                  ggml_compute_forward_internal_saxpy     },
+    { "ggml_internal_top_k_rows",             ggml_compute_forward_top_k_rows         },
+    { "ggml_internal_lightning_indexer_rows", ggml_compute_forward_lightning_indexer_rows },
 };
 
 static ggml_internal_op_fun ggml_internal_op_find(const char * id) {

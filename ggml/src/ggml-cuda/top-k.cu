@@ -628,7 +628,7 @@ void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
         }
     }
 
-    if (nrows > GGML_CUDA_TOP_K_NROWS_THRESHOLD) {
+    if (nrows > GGML_CUDA_TOP_K_NROWS_THRESHOLD || (ncols >= 32768 && k >= 256)) {
         top_k_radix_cuda(pool, src0_d, dst_d, ncols, nrows, k, stream);
         return;
     }

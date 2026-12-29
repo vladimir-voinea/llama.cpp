@@ -432,10 +432,19 @@ llama_context::llama_context(
         cparams.fused_kv_rows = false;
 
         const char * LLAMA_KV_ROWS_DISABLE = getenv("LLAMA_KV_ROWS_DISABLE");
+        const char * LLAMA_NEMOCHONK_DISABLE_SLICED_IDX = getenv("LLAMA_NEMOCHONK_DISABLE_SLICED_IDX");
+        const char * LLAMA_NEMOCHONK_DISABLE_KV_ROWS = getenv("LLAMA_NEMOCHONK_DISABLE_KV_ROWS");
+        const char * e_rl1 = getenv("RL_EXACT_K");
+        const char * e_rl2 = getenv("VOLTA_RL_EXACT_K");
+        const bool rl_exact_k = (e_rl1 && (e_rl1[0] == '1' || e_rl1[0] == '2')) || (e_rl2 && e_rl2[0] == '1');
+        const bool nemochonk_fkvr_ok = model.arch != LLM_ARCH_NEMOCHONK || (
+            !(LLAMA_NEMOCHONK_DISABLE_SLICED_IDX && LLAMA_NEMOCHONK_DISABLE_SLICED_IDX[0] != '\0' && LLAMA_NEMOCHONK_DISABLE_SLICED_IDX[0] != '0') &&
+            !(LLAMA_NEMOCHONK_DISABLE_KV_ROWS && LLAMA_NEMOCHONK_DISABLE_KV_ROWS[0] != '\0' && LLAMA_NEMOCHONK_DISABLE_KV_ROWS[0] != '0') &&
+            !rl_exact_k && hparams.indexer_top_k <= 2048);
         if (!LLAMA_KV_ROWS_DISABLE) {
             // a unified cache attends to the cells of each sequence only
             // the k-pool (QSA) selection attends through row lists whenever the cache has a single stream
-            cparams.auto_fkvr = (cparams.kv_unified && model.arch != LLM_ARCH_NEMOCHONK) ||
+            cparams.auto_fkvr = (cparams.kv_unified && nemochonk_fkvr_ok) ||
                                 (hparams.indexer_kpool > 0 && cparams.n_seq_max == 1);
         } else {
             LLAMA_LOG_INFO("%s: LLAMA_KV_ROWS_DISABLE set, disabling kv_rows\n", __func__);
