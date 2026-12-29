@@ -168,6 +168,13 @@ struct llama_kv_rows_slice {
     llama_pos p_min = -1;
 };
 
+struct llama_kv_rows_dense_info {
+    bool         is_dense = false;
+    llama_seq_id seq_id   = -1;
+    llama_pos    base     = 0;
+    int64_t      count    = 0;
+};
+
 // meta information about KV cells that can be part of multiple sequences at the same time
 // TODO: add unit tests
 class llama_kv_cells {
@@ -612,6 +619,81 @@ public:
         return std::distance(sp.lower_bound({ p_min, 0 }), sp.end());
     }
 
+    LLAMA_ATTRIBUTE_NOINLINE
+    llama_kv_rows_dense_info get_seq_cells_slice(const llama_kv_rows_slice & slice, int32_t * data, int64_t n_per_seq, uint32_t n_words) const {
+        const llama_pos pm = slice.p_min;
+
+        int32_t * dst = data;
+        int32_t * end = dst + n_per_seq;
+
+        // reusing a freed cell must not change the order of the attention sum
+        if (slice.seq_ids.size() == 1) {
+            const llama_seq_id seq_id = slice.seq_ids.front();
+            const auto & sp = seq_pos[seq_id];
+
+            if (sp.empty()) {
+                std::fill(dst, end, -1);
+                return {};
+            }
+
+            const llama_pos base = sp.begin()->first;
+            const int64_t   cnt  = (int64_t) sp.size();
+            bool dense = base >= pm && int64_t(sp.rbegin()->first) - base + 1 == cnt;
+            if (dense) {
+                GGML_ASSERT(cnt <= n_per_seq);
+                std::fill(dst, dst + cnt, -1);
+                const auto & bits = seq_bits[seq_id];
+                const uint32_t nw = std::min<uint32_t>(n_words, (uint32_t) bits.size());
+                for (uint32_t w = 0; w < nw; ++w) {
+                    for (uint64_t b = bits[w]; b != 0; b &= b - 1) {
+                        const int32_t i = 64*w + ctz64(b);
+                        const int32_t j = pos[i] - base;
+                        if (j >= 0 && j < cnt && dst[j] < 0) {
+                            dst[j] = i;
+                        } else {
+                            dense = false;
+                        }
+                    }
+                }
+                if (dense) {
+                    if (cnt < n_per_seq) {
+                        std::fill(dst + cnt, end, -1);
+                    }
+                    return { true, seq_id, base, cnt };
+                }
+            }
+
+            // gaps and repeated positions can cancel out in the range check above
+            std::fill(dst, end, -1);
+            for (auto it = sp.lower_bound({ pm, 0 }); it != sp.end(); ++it) {
+                GGML_ASSERT(dst < end);
+                *dst++ = it->second;
+            }
+            return {};
+        }
+
+        for (uint32_t w = 0; w < n_words; ++w) {
+            uint64_t word = 0;
+            for (const llama_seq_id seq_id : slice.seq_ids) {
+                const auto & bits = seq_bits[seq_id];
+                if (w < bits.size()) {
+                    word |= bits[w];
+                }
+            }
+
+            for (uint64_t b = word; b != 0; b &= b - 1) {
+                const int32_t i = 64*w + ctz64(b);
+                if (pos[i] >= pm) {
+                    GGML_ASSERT(dst < end);
+                    *dst++ = i;
+                }
+            }
+        }
+
+        std::fill(dst, end, -1);
+        return {};
+    }
+
     // list cells in position order for a single sequence, in cell order for a union of sequences
     // one list of max `n_per_seq` for each slice, padded with -1
     // the cells of slice s at a position below slices[s].p_min are skipped
@@ -620,69 +702,10 @@ public:
         assert(slices.size() >= 1);
 
         const int64_t n_slices = (int64_t) slices.size();
-
         const uint32_t n_words = (used_max_p1() + 63)/64;
 
         for (int64_t s = 0; s < n_slices; ++s) {
-            const llama_pos pm = slices[s].p_min;
-
-            int32_t * dst = data + s*n_per_seq;
-            int32_t * end = dst + n_per_seq;
-
-            // reusing a freed cell must not change the order of the attention sum
-            if (slices[s].seq_ids.size() == 1) {
-                const llama_seq_id seq_id = slices[s].seq_ids.front();
-                const auto & sp = seq_pos[seq_id];
-
-                std::fill(dst, end, -1);
-                if (sp.empty()) {
-                    continue;
-                }
-
-                const llama_pos base = sp.begin()->first;
-                bool dense = base >= pm && int64_t(sp.rbegin()->first) - base + 1 == int64_t(sp.size());
-                if (dense) {
-                    GGML_ASSERT(sp.size() <= (size_t) n_per_seq);
-                    const auto & bits = seq_bits[seq_id];
-                    for (uint32_t w = 0; w < n_words; ++w) {
-                        for (uint64_t b = bits[w]; b != 0; b &= b - 1) {
-                            const int32_t i = 64*w + ctz64(b);
-                            const int32_t j = pos[i] - base;
-                            dense &= dst[j] < 0;
-                            dst[j] = i;
-                        }
-                    }
-                }
-
-                // gaps and repeated positions can cancel out in the range check above
-                if (!dense) {
-                    for (auto it = sp.lower_bound({ pm, 0 }); it != sp.end(); ++it) {
-                        GGML_ASSERT(dst < end);
-                        *dst++ = it->second;
-                    }
-                }
-                continue;
-            }
-
-            for (uint32_t w = 0; w < n_words; ++w) {
-                uint64_t word = 0;
-                for (const llama_seq_id seq_id : slices[s].seq_ids) {
-                    const auto & bits = seq_bits[seq_id];
-                    if (w < bits.size()) {
-                        word |= bits[w];
-                    }
-                }
-
-                for (uint64_t b = word; b != 0; b &= b - 1) {
-                    const int32_t i = 64*w + ctz64(b);
-                    if (pos[i] >= pm) {
-                        GGML_ASSERT(dst < end);
-                        *dst++ = i;
-                    }
-                }
-            }
-
-            std::fill(dst, end, -1);
+            get_seq_cells_slice(slices[s], data + s*n_per_seq, n_per_seq, n_words);
         }
     }
 

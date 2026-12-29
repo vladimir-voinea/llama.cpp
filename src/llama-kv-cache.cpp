@@ -1867,6 +1867,9 @@ struct args_set_input_attn_mask {
     // cell of each mask column per stream, nullptr if the columns are the cells
     const int32_t * rows;
 
+    // optional per-slice dense monotonic position metadata from get_seq_cells_slice
+    const llama_kv_rows_dense_info * dense_slices;
+
     // every token of a sequence reuses the mask row of the first one (dspark draft blocks)
     bool block_uniform;
 };
@@ -1996,6 +1999,46 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
 
     auto fill_stream = [&](int s_i, int seq_filter) {
         const uint32_t s = (uint32_t) s_i;
+
+        if constexpr (!swa && !is_2d && !alibi) {
+            if (seq_filter < 0 && args.dense_slices != nullptr && args.dense_slices[s].is_dense) {
+                const auto & dinfo = args.dense_slices[s];
+                bool all_same_seq = true;
+                for (uint32_t ii = 0; ii < n_tps; ++ii) {
+                    const uint32_t i = s*n_tps + ii;
+                    if (ubatch->n_seq_id[i] != 1 || ubatch->seq_id[i][0] != dinfo.seq_id) {
+                        all_same_seq = false;
+                        break;
+                    }
+                }
+                if (all_same_seq) {
+                    auto fill_dense_row = [&](uint32_t ii) {
+                        const uint32_t  i   = s*n_tps + ii;
+                        const uint32_t  iq  = args.block_uniform ? seq_first[dinfo.seq_id] : i;
+                        const llama_pos p1  = ubatch->pos[iq];
+                        const int64_t   keep_len = causal
+                            ? std::max<int64_t>(0, std::min<int64_t>((int64_t) p1 - (int64_t) dinfo.base + 1, dinfo.count))
+                            : dinfo.count;
+                        const uint64_t  idst = (uint64_t) n_kv * i;
+                        if (keep_len > 0) {
+                            std::fill(data + idst, data + idst + keep_len, mask_keep);
+                        }
+                        if (keep_len < n_kv) {
+                            std::fill(data + idst + keep_len, data + idst + n_kv, mask_drop);
+                        }
+                    };
+                    if (n_stream == 1 && n_tps >= 16 && (int64_t) n_tps * n_kv >= 65536) {
+                        get_kv_mask_pool().run((int) n_tps, [&](int ii) { fill_dense_row((uint32_t) ii); });
+                    } else {
+                        for (uint32_t ii = 0; ii < n_tps; ++ii) {
+                            fill_dense_row(ii);
+                        }
+                    }
+                    return;
+                }
+            }
+        }
+
         // bookkeeping of the KQ mask cells that could change for other tokens of the same sequence
         std::unordered_map<llama_seq_id, uint32_t>              seq_srct;
         std::unordered_map<llama_seq_id, std::vector<uint32_t>> seq_idxs;
@@ -2193,6 +2236,8 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
 }
 
 void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const llama_ubatch * ubatch, bool causal_attn) const {
+    std::vector<llama_kv_rows_dense_info> dense_slices;
+
     // fill the cell rows of each slice
     if (attn_mask.rows && attn_mask.rows->buffer) {
         GGML_ASSERT(ggml_backend_buffer_is_host(attn_mask.rows->buffer));
@@ -2204,7 +2249,18 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const 
         const auto & cells = v_cells[0];
         int32_t * data = (int32_t *) attn_mask.rows->data;
 
-        cells.get_seq_cells(get_kv_rows_slices(*ubatch, n_slices, n_swa, swa_type), data, n_rows);
+        const auto slices = get_kv_rows_slices(*ubatch, n_slices, n_swa, swa_type);
+        const uint32_t n_words = (cells.used_max_p1() + 63)/64;
+        dense_slices.resize(n_slices);
+        if (n_slices >= 2 && (int64_t) n_slices * n_rows >= 4096) {
+            get_kv_mask_pool().run((int) n_slices, [&](int s) {
+                dense_slices[s] = cells.get_seq_cells_slice(slices[s], data + (int64_t) s * n_rows, n_rows, n_words);
+            });
+        } else {
+            for (int64_t s = 0; s < n_slices; ++s) {
+                dense_slices[s] = cells.get_seq_cells_slice(slices[s], data + s * n_rows, n_rows, n_words);
+            }
+        }
     }
 
     // the mask is left unallocated when the graph only stores K/V without attending
@@ -2250,6 +2306,7 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const 
             /*.n_stream         =*/ n_stream,
             /*.n_tps            =*/ n_tps,
             /*.rows             =*/ rows,
+            /*.dense_slices     =*/ (rows && (int64_t) dense_slices.size() == n_stream) ? dense_slices.data() : nullptr,
             /*.block_uniform    =*/ attn_mask.block_uniform,
         };
 
