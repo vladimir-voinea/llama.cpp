@@ -33,13 +33,36 @@
 
 // Rebuild seq_id's draft sampler at the target's temperature: rejection weighs q against p, so
 // both have to sample alike. Only temp and seed carry over; the draft keeps its own top_k.
+static int32_t spec_draft_top_k_default() {
+    static const int32_t k = []() {
+        if (const char * e = std::getenv("LLAMA_SPEC_DRAFT_TOP_K"); e && e[0]) {
+            return std::clamp(std::atoi(e), 1, 64);
+        }
+        return 16;
+    }();
+    return k;
+}
+
 static void spec_retune(
         std::vector<common_sampler_ptr> & smpls,
         std::vector<common_params_sampling> & cfg,
         const llama_model * model,
         llama_seq_id seq_id,
         float temp,
-        uint32_t seed) {
+        uint32_t seed,
+        float top_p = 1.0f,
+        float min_p = 0.0f) {
+    static const bool match_filters = []() {
+        if (const char * e = std::getenv("LLAMA_SPEC_DRAFT_MATCH_FILTERS"); e && e[0]) {
+            return e[0] != '0';
+        }
+        return true;
+    }();
+    if (!match_filters) {
+        top_p = 1.0f;
+        min_p = 0.0f;
+    }
+
     if (cfg.size() != smpls.size()) {
         const size_t n_old = cfg.size();
         cfg.resize(smpls.size());
@@ -52,20 +75,31 @@ static void spec_retune(
 
     auto & cur = cfg[seq_id];
 
-    if (cur.temp == temp && cur.seed == seed) {
+    if (cur.temp == temp && cur.seed == seed && cur.top_p == top_p && cur.min_p == min_p) {
         return;
     }
 
-    cur.temp = temp;
-    cur.seed = seed;
+    cur.temp  = temp;
+    cur.seed  = seed;
+    cur.top_p = top_p;
+    cur.min_p = min_p;
 
     common_params_sampling sparams;
     sparams.no_perf  = false;
-    sparams.top_k    = 10;
+    sparams.top_k    = spec_draft_top_k_default();
+    sparams.top_p    = cur.top_p;
+    sparams.min_p    = cur.min_p;
     sparams.temp     = cur.temp;
     // must be explicit, the default reseeds at random; mixed so it differs from the target's
     sparams.seed     = cur.seed == LLAMA_DEFAULT_SEED ? cur.seed : cur.seed ^ 0x85ebca6bu;
-    sparams.samplers = { COMMON_SAMPLER_TYPE_TOP_K, COMMON_SAMPLER_TYPE_TEMPERATURE };
+    sparams.samplers = { COMMON_SAMPLER_TYPE_TOP_K };
+    if (cur.top_p < 1.0f) {
+        sparams.samplers.push_back(COMMON_SAMPLER_TYPE_TOP_P);
+    }
+    if (cur.min_p > 0.0f) {
+        sparams.samplers.push_back(COMMON_SAMPLER_TYPE_MIN_P);
+    }
+    sparams.samplers.push_back(COMMON_SAMPLER_TYPE_TEMPERATURE);
 
     smpls[seq_id].reset(common_sampler_init(model, sparams));
 }
@@ -382,7 +416,7 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
 
             // result_q is only set when the caller wants rejection, so it also gates the retune
             if (dp.result_q) {
-                spec_retune(smpls, smpls_cfg, llama_get_model(ctx_dft), seq_id, dp.temp, dp.seed);
+                spec_retune(smpls, smpls_cfg, llama_get_model(ctx_dft), seq_id, dp.temp, dp.seed, dp.top_p, dp.min_p);
             }
 
             // a reset reseeds the chain, which breaks probabilistic drafting
@@ -618,11 +652,12 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
         batch     = common_batch(ctx_dft);
         batch_enc = common_batch(ctx_dft);
 
+        const int32_t dft_top_k = spec_draft_top_k_default();
         smpls.resize(n_seq);
         for (auto & s : smpls) {
             common_params_sampling sparams;
             sparams.no_perf  = false;
-            sparams.top_k    = 10;
+            sparams.top_k    = dft_top_k;
             sparams.samplers = { COMMON_SAMPLER_TYPE_TOP_K };
             s.reset(common_sampler_init(llama_get_model(ctx_dft), sparams));
         }
@@ -632,7 +667,7 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
         if (this->params.backend_sampling) {
             for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
                 llama_sampler * chain = llama_sampler_chain_init(llama_sampler_chain_default_params());
-                llama_sampler_chain_add(chain, llama_sampler_init_top_k(10));
+                llama_sampler_chain_add(chain, llama_sampler_init_top_k(dft_top_k));
 
                 if (!llama_set_sampler(ctx_dft, seq_id, chain)) {
                     SPC_WRN("backend offload failed for seq_id=%d; using CPU sampler\n", (int) seq_id);
@@ -2094,11 +2129,12 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
         batch = common_batch(ctx_dft);
 
+        const int32_t dft_top_k = spec_draft_top_k_default();
         smpls.resize(n_seq);
         for (auto & s : smpls) {
             common_params_sampling sparams;
             sparams.no_perf  = false;
-            sparams.top_k    = 10;
+            sparams.top_k    = dft_top_k;
             sparams.samplers = { COMMON_SAMPLER_TYPE_TOP_K };
             s.reset(common_sampler_init(llama_get_model(ctx_dft), sparams));
         }
@@ -2108,7 +2144,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         if (this->params.backend_sampling) {
             for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
                 llama_sampler * chain = llama_sampler_chain_init(llama_sampler_chain_default_params());
-                llama_sampler_chain_add(chain, llama_sampler_init_top_k(10));
+                llama_sampler_chain_add(chain, llama_sampler_init_top_k(dft_top_k));
 
                 if (!llama_set_sampler(ctx_dft, seq_id, chain)) {
                     SPC_WRN("backend offload failed for seq_id=%d; using CPU sampler\n", (int) seq_id);
@@ -2398,7 +2434,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
             // result_q is only set when the caller wants rejection, so it also gates the retune
             if (dp.result_q) {
-                spec_retune(smpls, smpls_cfg, llama_get_model(ctx_dft), seq_id, dp.temp, dp.seed);
+                spec_retune(smpls, smpls_cfg, llama_get_model(ctx_dft), seq_id, dp.temp, dp.seed, dp.top_p, dp.min_p);
             }
 
             // a reset reseeds the chain, which breaks probabilistic drafting

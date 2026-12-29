@@ -1689,6 +1689,15 @@ static int ggml_cuda_mmq_few_min_ncols(const ggml_type type, const int cc, const
         return 0;
     }
     if (cc == GGML_CUDA_CC_GB10) { // tuned on DGX Spark GB10, also for MUL_MAT_ID
+        if (has_ids && type == GGML_TYPE_MXFP4) {
+            static const int env_id_min = []() {
+                if (const char * e = std::getenv("GGML_CUDA_GB10_MXFP4_ID_MIN_NCOLS"); e && e[0]) {
+                    return std::max(1, std::atoi(e));
+                }
+                return 8;
+            }();
+            return env_id_min;
+        }
         return type == GGML_TYPE_IQ4_XS || type == GGML_TYPE_IQ4_NL || type == GGML_TYPE_MXFP4 ? 8 : 2;
     }
     if (has_ids) { // after MMVQ, which is faster up to its max. batch size
