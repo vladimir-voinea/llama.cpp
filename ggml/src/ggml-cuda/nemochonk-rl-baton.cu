@@ -2876,8 +2876,10 @@ struct nemochonk_baton_state {
     nb_buf b_orec, b_wg, b_unorm, b_Hseg, b_Sdec, b_delta, b_err;
     nb_buf b_dq, b_dk, b_dv, b_dmixed, b_dqn, b_dkn, b_dvp, b_dgraw, b_dbraw, b_dglog, b_dbsig, b_dorec, b_dwg, b_dunorm;
     // Cross-leg GDP carries: [n_gdp_layers, ...]
-    nb_buf b_H_legs;    // [n_legs+1, 32, 24, 64, 128]
-    nb_buf b_conv_legs; // [n_legs+1, 32, 3, 16896]
+    nb_buf b_H_legs;    // [h_stride+1 (or n_legs+1), 32, 24, 64, 128]
+    nb_buf b_conv_legs; // [h_stride+1 (or n_legs+1), 32, 3, 16896]
+    nb_buf b_H_ckpt;    // [n_ckpt, 32, 24, 64, 128] when h_stride > 1
+    nb_buf b_conv_ckpt; // [n_ckpt, 32, 3, 16896] when h_stride > 1
     nb_buf b_dH_carry;  // [32, 24, 64, 128]
     nb_buf b_dconv_carry; // [32, 3, 16896]
     // Cross-leg MQA carries: [8, N_total, 256]
@@ -2946,7 +2948,7 @@ struct nemochonk_baton_state {
         b_orec.release(); b_wg.release(); b_unorm.release(); b_Hseg.release(); b_Sdec.release(); b_delta.release(); b_err.release();
         b_dq.release(); b_dk.release(); b_dv.release(); b_dmixed.release(); b_dqn.release(); b_dkn.release(); b_dvp.release();
         b_dgraw.release(); b_dbraw.release(); b_dglog.release(); b_dbsig.release(); b_dorec.release(); b_dwg.release(); b_dunorm.release();
-        b_H_legs.release(); b_conv_legs.release(); b_dH_carry.release(); b_dconv_carry.release();
+        b_H_legs.release(); b_conv_legs.release(); b_H_ckpt.release(); b_conv_ckpt.release(); b_dH_carry.release(); b_dconv_carry.release();
         b_K_all.release(); b_V_all.release(); b_dK_all.release(); b_dV_all.release(); b_mqa_O.release(); b_mqa_LSE.release();
         b_idx_k_all.release(); b_idx_q.release(); b_idx_w.release(); b_idx_ln.release(); b_idx_scores.release(); b_idx_topk.release(); b_idx_topk_all.release();
         b_ffn_u.release(); b_ffn_a.release(); b_ffn_du.release(); b_ffn_da.release();
@@ -3683,7 +3685,23 @@ static bool nb_run_episode(
         st.b_mc_lora_tmp_up.cap + st.b_mc_lora_tmp_dn.cap +
         st.b_mc_mqa_q.cap + st.b_mc_mqa_O.cap + st.b_mc_mqa_LSE.cap + st.b_mc_mqa_att.cap;
     const size_t already_cached_bytes = st.b_S_in_layers.cap + st.b_S_final_legs.cap + cur_mc_cap;
-    const size_t unified_cache_cap = nb_dynamic_uma_cache_budget_bytes() + already_cached_bytes;
+    const size_t H_one_sz_pre    = size_t(H_gdp) * 64 * 128;
+    const size_t conv_one_sz_pre = size_t(3) * C_gdp;
+    const int h_stride_env_pre = std::getenv("NB_H_STRIDE") ? std::max(1, std::atoi(std::getenv("NB_H_STRIDE"))) : 0;
+    const int h_stride_pre = (!bctx && n_legs > 64) ? (h_stride_env_pre > 0 ? h_stride_env_pre : 8) : ((h_stride_env_pre > 1 && !bctx) ? h_stride_env_pre : 1);
+    const int n_h_slots_pre = (h_stride_pre > 1) ? (h_stride_pre + 1) : (n_legs + 1);
+    const int n_h_ckpts_pre = (h_stride_pre > 1) ? ((n_legs + h_stride_pre - 1) / h_stride_pre + 1) : 0;
+    const bool need_sparse_pre = (!bctx) && (N > K_sp);
+    const int idx_score_chunk_pre = std::min(Tmax, std::getenv("NB_IDX_SCORE_CHUNK") ? std::max(16, std::atoi(std::getenv("NB_IDX_SCORE_CHUNK"))) : 128);
+    const size_t mandatory_n_bytes =
+        size_t(n_h_slots_pre + n_h_ckpts_pre) * n_gdp * (H_one_sz_pre + conv_one_sz_pre) * sizeof(float) +
+        size_t(n_mqa) * N * Hd * 4ULL * sizeof(float) +
+        (need_sparse_pre ? (size_t(n_mqa) * N * m.idx_head_dim + size_t(idx_score_chunk_pre) * N) * sizeof(float) : 0ULL) +
+        (want_mtp ? size_t(N) * D * sizeof(float) : 0ULL) +
+        (size_t(3) << 30);
+    const size_t raw_cache_budget = nb_dynamic_uma_cache_budget_bytes();
+    const size_t eff_cache_budget = (raw_cache_budget > mandatory_n_bytes) ? (raw_cache_budget - mandatory_n_bytes) : 0ULL;
+    const size_t unified_cache_cap = eff_cache_budget + already_cached_bytes;
     const size_t full_slot_bytes = one_leg_S_bytes + one_leg_Sfin_bytes + (want_mc ? per_leg_mc_bytes : 0);
     const int n_active_legs = trunk_bwd ? std::max(1, last_active_leg + 1) : 1;
     const int n_s_cache_legs = trunk_bwd
@@ -3776,8 +3794,17 @@ static bool nb_run_episode(
 
     const size_t H_one_sz    = size_t(H_gdp) * 64 * 128;
     const size_t conv_one_sz = size_t(3) * C_gdp;
-    auto * H_legs      = st.b_H_legs.ensure<float>(size_t(n_legs + 1) * n_gdp * H_one_sz);
-    auto * conv_legs   = st.b_conv_legs.ensure<float>(size_t(n_legs + 1) * n_gdp * conv_one_sz);
+    // Strided GDP state checkpointing for long trajectories (>64 legs, e.g. 524k -> 256 legs):
+    // saves ~6.3 GiB at 524k with 100% bit-exact block replay in PASS 2!
+    const int h_stride_env = std::getenv("NB_H_STRIDE") ? std::max(1, std::atoi(std::getenv("NB_H_STRIDE"))) : 0;
+    const int h_stride = (!bctx && n_legs > 64) ? (h_stride_env > 0 ? h_stride_env : 8) : ((h_stride_env > 1 && !bctx) ? h_stride_env : 1);
+    const int n_h_slots = (h_stride > 1) ? (h_stride + 1) : (n_legs + 1);
+    const int n_h_ckpts = (h_stride > 1) ? ((n_legs + h_stride - 1) / h_stride + 1) : 0;
+    auto * H_legs      = st.b_H_legs.ensure<float>(size_t(n_h_slots) * n_gdp * H_one_sz);
+    auto * conv_legs   = st.b_conv_legs.ensure<float>(size_t(n_h_slots) * n_gdp * conv_one_sz);
+    auto * H_ckpt      = (n_h_ckpts > 0) ? st.b_H_ckpt.ensure<float>(size_t(n_h_ckpts) * n_gdp * H_one_sz) : nullptr;
+    auto * conv_ckpt   = (n_h_ckpts > 0) ? st.b_conv_ckpt.ensure<float>(size_t(n_h_ckpts) * n_gdp * conv_one_sz) : nullptr;
+    if (h_stride <= 1 && st.b_H_ckpt.cap > 0) { st.b_H_ckpt.release(); st.b_conv_ckpt.release(); }
     auto * dH_carry    = st.b_dH_carry.ensure<float>(size_t(n_gdp) * H_one_sz);
     auto * dconv_carry = st.b_dconv_carry.ensure<float>(size_t(n_gdp) * conv_one_sz);
 
@@ -3789,17 +3816,21 @@ static bool nb_run_episode(
     auto * mqa_LSE = st.b_mqa_LSE.ensure<float>(size_t(Tmax) * H_mqa);
 
     const bool need_sparse = (!bctx) && (N > K_sp);
-    if (!need_sparse && st.b_idx_topk_all.cap > 0) {
+    if (!need_sparse && st.b_idx_k_all.cap > 0) {
         st.b_idx_k_all.release(); st.b_idx_q.release(); st.b_idx_w.release();
         st.b_idx_ln.release(); st.b_idx_scores.release(); st.b_idx_topk.release(); st.b_idx_topk_all.release();
     }
+    // 524k fix: NEVER materialize n_mqa * N * K_sp * 4B (32 GiB at 524k!) in b_idx_topk_all;
+    // recompute deterministic top-K per leg into b_idx_topk (16 MiB) and chunk b_idx_scores (4 GiB -> 256 MiB)!
+    if (st.b_idx_topk_all.cap > 0) st.b_idx_topk_all.release();
+    const int idx_score_chunk = std::min(Tmax, std::getenv("NB_IDX_SCORE_CHUNK") ? std::max(16, std::atoi(std::getenv("NB_IDX_SCORE_CHUNK"))) : 128);
     float   * idx_k_all     = need_sparse ? st.b_idx_k_all.ensure<float>(size_t(n_mqa) * N * m.idx_head_dim) : nullptr;
     float   * idx_q         = need_sparse ? st.b_idx_q.ensure<float>(size_t(Tmax) * m.idx_n_head * m.idx_head_dim) : nullptr;
     float   * idx_w         = need_sparse ? st.b_idx_w.ensure<float>(size_t(Tmax) * m.idx_n_head) : nullptr;
     float   * idx_ln        = need_sparse ? st.b_idx_ln.ensure<float>(size_t(Tmax) * D) : nullptr;
-    float   * idx_scores    = need_sparse ? st.b_idx_scores.ensure<float>(size_t(Tmax) * N) : nullptr;
+    float   * idx_scores    = need_sparse ? st.b_idx_scores.ensure<float>(size_t(idx_score_chunk) * N) : nullptr;
     int32_t * idx_topk      = need_sparse ? st.b_idx_topk.ensure<int32_t>(size_t(Tmax) * K_sp) : nullptr;
-    int32_t * idx_topk_all  = (need_sparse && trunk_bwd) ? st.b_idx_topk_all.ensure<int32_t>(size_t(n_mqa) * N * K_sp) : nullptr;
+    int32_t * idx_topk_all  = nullptr;
 
     auto * ffn_u   = st.b_ffn_u.ensure<float>(size_t(Tmax) * m.dense_ff);
     auto * ffn_a   = st.b_ffn_a.ensure<float>(size_t(Tmax) * m.dense_ff);
@@ -3893,7 +3924,7 @@ static bool nb_run_episode(
     auto * lm_dlogits_bf16 = fast_tc ? st.b_lm_dlogits_bf16.ensure<__nv_bfloat16>(size_t(LM_CHUNK) * m.V) : nullptr;
 
     float * h_last_ep = want_mtp ? st.b_h_last_ep.ensure<float>(size_t(N) * D) : nullptr;
-    if (!S_in_layers || !H_legs || !conv_legs || !uexp_b || !lm_logits || (!fast_tc && !lm_dlogits) || (fast_tc && !lm_dlogits_bf16) || (want_mtp && !h_last_ep)) {
+    if (!S_in_layers || !H_legs || !conv_legs || (h_stride > 1 && (!H_ckpt || !conv_ckpt)) || (need_sparse && (!idx_k_all || !idx_scores || !idx_topk)) || !uexp_b || !lm_logits || (!fast_tc && !lm_dlogits) || (fast_tc && !lm_dlogits_bf16) || (want_mtp && !h_last_ep)) {
         snprintf(err_buf, err_cap, "OOM allocating NemoChonk Baton scratch buffers");
         return false;
     }
@@ -3950,8 +3981,14 @@ static bool nb_run_episode(
             nemochonk_rl_exact_f32_mm(reinterpret_cast<const float *>(L.idx_proj), x_a, idx_w, ih, T, D, D, D, ih, 1.0f / std::sqrt(float(ih * id)), 0.0f, stream);
         }
         const float * k_all_mi = idx_k_all + size_t(mi) * N * id;
-        k_nb_indexer_scores<<<dim3((N_kv_cur + 63) / 64, T), dim3(32, 8), 0, stream>>>(idx_q, k_all_mi, idx_w, idx_scores, T, N_kv_cur, p0);
-        k_nb_sparse_topk_radix<<<T, 256, 0, stream>>>(idx_scores, dst_tk, T, N_kv_cur, p0, K_sp);
+        for (int t0 = 0; t0 < T; t0 += idx_score_chunk) {
+            const int Tc = std::min(idx_score_chunk, T - t0);
+            k_nb_indexer_scores<<<dim3((N_kv_cur + 63) / 64, Tc), dim3(32, 8), 0, stream>>>(
+                idx_q + size_t(t0) * ih * id, k_all_mi, idx_w + size_t(t0) * ih,
+                idx_scores, Tc, N_kv_cur, p0 + t0);
+            k_nb_sparse_topk_radix<<<Tc, 256, 0, stream>>>(
+                idx_scores, dst_tk + size_t(t0) * K_sp, Tc, N_kv_cur, p0 + t0, K_sp);
+        }
         return dst_tk;
     };
 
@@ -4015,8 +4052,9 @@ static bool nb_run_episode(
             dense_fwd(L, NB_PROJ_K, x_att, k_buf, T, true);
             dense_fwd(L, NB_PROJ_V, x_att, v_buf, T, true);
 
-            const float * c_in  = conv_legs + (size_t(lg) * n_gdp + gi) * conv_one_sz;
-            float       * c_out = (save_next_leg_state && !is_batched) ? (conv_legs + (size_t(lg + 1) * n_gdp + gi) * conv_one_sz) : nullptr;
+            const int h_slot_f = (h_stride > 1) ? (lg % h_stride) : lg;
+            const float * c_in  = conv_legs + (size_t(h_slot_f) * n_gdp + gi) * conv_one_sz;
+            float       * c_out = (save_next_leg_state && !is_batched) ? (conv_legs + (size_t(h_slot_f + 1) * n_gdp + gi) * conv_one_sz) : nullptr;
             if (is_batched) {
                 k_nb_conv1d_silu_fused_fwd_batch<<<dim3((C_gdp + 255) / 256, bctx->g), 256, 0, stream>>>(
                     q_buf, k_buf, v_buf, c_in, L.ssm_conv1d, bctx->d_suf_off, cpre_buf, mix_buf, 3072, 9216, 4608);
@@ -4031,8 +4069,8 @@ static bool nb_run_episode(
                 mix_buf, graw_buf, braw_buf, L.ssm_a, L.ssm_dt_b,
                 qn_buf, kn_buf, vp_buf, glog_buf, bsig_buf, T, H_gdp, m.ssm_decay_min);
 
-            const float * h_in_ptr  = H_legs + (size_t(lg) * n_gdp + gi) * H_one_sz;
-            float       * h_out_ptr = (save_next_leg_state && !is_batched) ? (H_legs + (size_t(lg + 1) * n_gdp + gi) * H_one_sz) : nullptr;
+            const float * h_in_ptr  = H_legs + (size_t(h_slot_f) * n_gdp + gi) * H_one_sz;
+            float       * h_out_ptr = (save_next_leg_state && !is_batched) ? (H_legs + (size_t(h_slot_f + 1) * n_gdp + gi) * H_one_sz) : nullptr;
             if (write_kv_cache) p1_tic();
             if (is_batched) {
                 k_nb_gdp_recurrence_fwd_batch<<<dim3(H_gdp, bctx->g), dim3(32, 16), 0, stream>>>(
@@ -4240,7 +4278,7 @@ static bool nb_run_episode(
     // Cross-episode shared-prefix PASS 1 cache (skips shared mask==0 prompt prefix legs across g=8 episodes!)
     int p1_start_leg = 0;
     int p1_save_pfx_legs = 0;
-    const bool allow_ep_pfx = (trunk_bwd && fast_tc && !bctx && router_id_mode == 0 && leg_len >= 256);
+    const bool allow_ep_pfx = (trunk_bwd && fast_tc && !bctx && router_id_mode == 0 && leg_len >= 256 && h_stride == 1);
     if (allow_ep_pfx) {
         int first_mm_pos = N;
         for (int ms = 0; ms < ep.n_mm_spans; ++ms) {
@@ -4291,6 +4329,15 @@ static bool nb_run_episode(
     for (int lg = p1_start_leg; lg <= fwd_end_leg; ++lg) {
         const int p0 = leg_p0[lg];
         const int T  = leg_T[lg];
+        if (h_stride > 1 && (lg % h_stride) == 0) {
+            const int blk = lg / h_stride;
+            if (lg > 0) {
+                CUDA_CHECK(cudaMemcpyAsync(H_legs, H_legs + size_t(h_stride) * n_gdp * H_one_sz, size_t(n_gdp) * H_one_sz * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+                CUDA_CHECK(cudaMemcpyAsync(conv_legs, conv_legs + size_t(h_stride) * n_gdp * conv_one_sz, size_t(n_gdp) * conv_one_sz * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+            }
+            CUDA_CHECK(cudaMemcpyAsync(H_ckpt + size_t(blk) * n_gdp * H_one_sz, H_legs, size_t(n_gdp) * H_one_sz * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+            CUDA_CHECK(cudaMemcpyAsync(conv_ckpt + size_t(blk) * n_gdp * conv_one_sz, conv_legs, size_t(n_gdp) * conv_one_sz * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+        }
         const bool cache_this_leg = trunk_bwd && (lg >= eff_win_start && lg <= last_active_leg);
         const int s_slot = cache_this_leg ? (lg - s_win_start) : 0;
         const int p1_mc_slot = (moe_cache_ok && cache_this_leg) ? (lg - mc_leg_start) : -1;
@@ -4406,9 +4453,28 @@ static bool nb_run_episode(
     CUDA_CHECK(cudaMemsetAsync(dK_all,      0, size_t(n_mqa) * N * Hd      * sizeof(float), stream));
     CUDA_CHECK(cudaMemsetAsync(dV_all,      0, size_t(n_mqa) * N * Hd      * sizeof(float), stream));
 
+    int h_blk_loaded = (h_stride > 1) ? (last_active_leg / h_stride) : -1;
     for (int lg = last_active_leg; lg >= 0; --lg) {
         const int p0 = leg_p0[lg];
         const int T  = leg_T[lg];
+        if (h_stride > 1) {
+            const int blk = lg / h_stride;
+            if (blk != h_blk_loaded) {
+                const int rb0 = blk * h_stride;
+                const int rb1 = std::min(last_active_leg + 1, rb0 + h_stride);
+                CUDA_CHECK(cudaMemcpyAsync(H_legs, H_ckpt + size_t(blk) * n_gdp * H_one_sz, size_t(n_gdp) * H_one_sz * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+                CUDA_CHECK(cudaMemcpyAsync(conv_legs, conv_ckpt + size_t(blk) * n_gdp * conv_one_sz, size_t(n_gdp) * conv_one_sz * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+                for (int r = rb0; r < rb1; ++r) {
+                    const int rp0 = leg_p0[r];
+                    const int rT  = leg_T[r];
+                    load_leg_embd(rp0, rT);
+                    for (int ril = 0; ril < m.n_layer; ++ril) {
+                        layer_fwd(ril, r, rp0, rT, /*save_next_leg_state=*/true, /*save_H_seg=*/false, /*write_kv_cache=*/false, /*mc_leg_slot=*/-1);
+                    }
+                }
+                h_blk_loaded = blk;
+            }
+        }
         const bool is_batched = leg_is_batch[lg];
         if (leg_has_active[lg]) stats.legs_grad += 1;
         else                    stats.legs_nograd += 1;
@@ -4592,7 +4658,8 @@ static bool nb_run_episode(
                 dense_fwd_recomp(L, NB_PROJ_Q, x_att, q_buf, T, false);
                 dense_fwd_recomp(L, NB_PROJ_K, x_att, k_buf, T, true);
                 dense_fwd_recomp(L, NB_PROJ_V, x_att, v_buf, T, true);
-                const float * c_in = conv_legs + (size_t(lg) * n_gdp + gi) * conv_one_sz;
+                const int h_slot_b = (h_stride > 1) ? (lg % h_stride) : lg;
+                const float * c_in = conv_legs + (size_t(h_slot_b) * n_gdp + gi) * conv_one_sz;
                 if (is_batched) {
                     k_nb_conv1d_silu_fused_fwd_batch<<<dim3((C_gdp + 255) / 256, bctx->g), 256, 0, stream>>>(
                         q_buf, k_buf, v_buf, c_in, L.ssm_conv1d, bctx->d_suf_off, cpre_buf, mix_buf, 3072, 9216, 4608);
@@ -4605,7 +4672,7 @@ static bool nb_run_episode(
                 k_nb_gdp_prep_qk_gb_fwd<<<dim3(H_gdp, T), 32, 0, stream>>>(
                     mix_buf, graw_buf, braw_buf, L.ssm_a, L.ssm_dt_b,
                     qn_buf, kn_buf, vp_buf, glog_buf, bsig_buf, T, H_gdp, m.ssm_decay_min);
-                const float * h_in_ptr = H_legs + (size_t(lg) * n_gdp + gi) * H_one_sz;
+                const float * h_in_ptr = H_legs + (size_t(h_slot_b) * n_gdp + gi) * H_one_sz;
                 if (is_batched) {
                     k_nb_gdp_recurrence_fwd_batch<<<dim3(H_gdp, bctx->g), dim3(32, 16), 0, stream>>>(
                         qn_buf, kn_buf, vp_buf, glog_buf, bsig_buf,
@@ -5141,7 +5208,8 @@ static bool nb_run_mtp_rider_episode(
     float   * idx_q      = need_sparse ? st.b_idx_q.ensure<float>(size_t(Tmax) * m.idx_n_head * m.idx_head_dim) : nullptr;
     float   * idx_w      = need_sparse ? st.b_idx_w.ensure<float>(size_t(Tmax) * m.idx_n_head) : nullptr;
     float   * idx_ln     = need_sparse ? st.b_idx_ln.ensure<float>(size_t(Tmax) * D) : nullptr;
-    float   * idx_scores = need_sparse ? st.b_idx_scores.ensure<float>(size_t(Tmax) * N_mtp) : nullptr;
+    const int idx_score_chunk_mtp = std::min(Tmax, std::getenv("NB_IDX_SCORE_CHUNK") ? std::max(16, std::atoi(std::getenv("NB_IDX_SCORE_CHUNK"))) : 128);
+    float   * idx_scores = need_sparse ? st.b_idx_scores.ensure<float>(size_t(idx_score_chunk_mtp) * N_mtp) : nullptr;
     int32_t * idx_topk   = need_sparse ? st.b_idx_topk.ensure<int32_t>(size_t(Tmax) * K_sp) : nullptr;
 
     auto * sh_u    = st.b_sh_u.ensure<float>(size_t(Tmax) * m.moe_ff);
@@ -5275,8 +5343,14 @@ static bool nb_run_mtp_rider_episode(
             nemochonk_rl_exact_bf16_mm(L40.idx_wq_b, idx_ln, idx_q, ih * id, T, D, D, D, ih * id, 1.0f, 0.0f, stream);
             nemochonk_rl_exact_f32_mm(reinterpret_cast<const float *>(L40.idx_proj), x_att, idx_w, ih, T, D, D, D, ih, 1.0f / std::sqrt(float(ih * id)), 0.0f, stream);
         }
-        k_nb_indexer_scores<<<dim3((N_kv_cur + 63) / 64, T), dim3(32, 8), 0, stream>>>(idx_q, idx_k_mtp, idx_w, idx_scores, T, N_kv_cur, p0);
-        k_nb_sparse_topk_radix<<<T, 256, 0, stream>>>(idx_scores, idx_topk, T, N_kv_cur, p0, K_sp);
+        for (int t0 = 0; t0 < T; t0 += idx_score_chunk_mtp) {
+            const int Tc = std::min(idx_score_chunk_mtp, T - t0);
+            k_nb_indexer_scores<<<dim3((N_kv_cur + 63) / 64, Tc), dim3(32, 8), 0, stream>>>(
+                idx_q + size_t(t0) * ih * id, idx_k_mtp, idx_w + size_t(t0) * ih,
+                idx_scores, Tc, N_kv_cur, p0 + t0);
+            k_nb_sparse_topk_radix<<<Tc, 256, 0, stream>>>(
+                idx_scores, idx_topk + size_t(t0) * K_sp, Tc, N_kv_cur, p0 + t0, K_sp);
+        }
         return idx_topk;
     };
 
