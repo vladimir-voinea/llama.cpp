@@ -185,6 +185,9 @@ public:
     std::vector<uint32_t> get_layer_ids() const;
     ggml_tensor * get_k_storage(int32_t il) const;
     ggml_tensor * get_v_storage(int32_t il) const;
+    bool          get_v_trans() const { return v_trans; }
+    uint32_t      get_n_rot_k() const { return n_rot_k; }
+    uint32_t      get_n_rot_v() const { return n_rot_v; }
 
     const llama_kv_cells & get_cells(llama_seq_id seq_id) const;
 

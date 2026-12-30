@@ -1,5 +1,4 @@
 #include "volta-rl-lse.cuh"
-#include "fattn-volta-q4_1.cuh"
 #include "ggml-backend-impl.h"
 #include "common.cuh"
 #include "common-context.cuh"
@@ -1585,7 +1584,6 @@ bool ggml_cuda_fill_kq_mask(
         }
     }
     CUDA_CHECK(cudaGetLastError());
-    ggml_cuda_volta_fattn_q4_1_reset_mask_cache(cuda_ctx->device);
     return true;
 }
 
@@ -1596,7 +1594,6 @@ void ggml_cuda_rl_release_lse_scratch(ggml_backend_t backend) {
         return;
     }
     ggml_cuda_set_device(cuda_ctx->device);
-    ggml_cuda_volta_fattn_q4_1_free_mask_cache(cuda_ctx->device);
     std::lock_guard<std::mutex> lock(g_rl_lse_mutex);
     auto & sc = g_rl_lse_scratch[cuda_ctx->device];
     if (sc.d_f32_a) { cudaFree(sc.d_f32_a); sc.d_f32_a = nullptr; }

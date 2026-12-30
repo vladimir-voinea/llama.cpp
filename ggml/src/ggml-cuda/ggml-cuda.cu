@@ -4438,6 +4438,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     if (strcmp(name, "ggml_cuda_volta_rl_baton_copy_grad") == 0) {
         return (void *)ggml_cuda_volta_rl_baton_copy_grad;
     }
+    if (strcmp(name, "ggml_cuda_volta_rl_baton_release_vram") == 0) {
+        return (void *)ggml_cuda_volta_rl_baton_release_vram;
+    }
     if (strcmp(name, "ggml_cuda_nemochonk_rl_baton_step") == 0) {
         return (void *)ggml_cuda_nemochonk_rl_baton_step;
     }

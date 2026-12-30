@@ -5575,11 +5575,10 @@ struct vb_model_desc {
     uint64_t lora_version;
     const vb_layer_desc * layers;
     int global_kv_q4_1;
-    // Forward Q4_1 KV cache device pointers for zero-nibble-flip backward reuse.
-    // Must match volta_baton_model_desc in ggml/src/ggml-cuda/volta-rl-baton.cuh.
-    const void * const * fwd_k_cache_q4_1; // [n_layer] device pointers (nullable)
-    const void * const * fwd_v_cache_q4_1; // [n_layer] device pointers (nullable)
-    int fwd_kv_max_tokens;                 // total tokens capacity of the forward KV cache
+    // Must match volta_baton_model_desc in ggml/src/ggml-cuda/volta-rl-baton.cuh
+    const void * const * fwd_k_cache_q4_1;
+    const void * const * fwd_v_cache_q4_1;
+    int fwd_kv_max_tokens;
 };
 } // namespace
 
@@ -6017,10 +6016,6 @@ bool llama_context::rl_baton_step(
         return false;
     }
     mdesc.global_kv_q4_1 = (params_mem.type_k == GGML_TYPE_Q4_1 && params_mem.type_v == GGML_TYPE_Q4_1) ? 1 : 0;
-
-    // Wire forward Q4_1 KV cache pointers for zero-nibble-flip backward reuse.
-    // Set via llama_rl_baton_set_fwd_kv_cache() by the server before this call.
-    // When null, forward_layer falls back to recompute+quantize (standalone tests).
     if (mdesc.global_kv_q4_1 && rl_fwd_k_cache_q4_1 && rl_fwd_v_cache_q4_1 && rl_fwd_kv_max_tokens > 0) {
         mdesc.fwd_k_cache_q4_1  = rl_fwd_k_cache_q4_1;
         mdesc.fwd_v_cache_q4_1  = rl_fwd_v_cache_q4_1;
@@ -6292,6 +6287,15 @@ void llama_context::suspend_for_rl_baton() {
 
 void llama_context::resume_after_rl_baton() {
     if (model.hparams.vocab_only) return;
+    for (auto & b : backends) {
+        ggml_backend_dev_t dev = ggml_backend_get_device(b.get());
+        if (dev && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU) {
+            auto * reg = ggml_backend_dev_backend_reg(dev);
+            using rl_rel_fn_t = void (*)(ggml_backend_t);
+            auto fn_rel = reg ? (rl_rel_fn_t) ggml_backend_reg_get_proc_address(reg, "ggml_cuda_volta_rl_baton_release_vram") : nullptr;
+            if (fn_rel) fn_rel(b.get());
+        }
+    }
     if (!memory) {
         memory.reset(model.create_memory(params_mem, cparams));
     }

@@ -324,24 +324,10 @@ struct mmq_args {
     ggml_cuda_mm_fusion_args_device fusion = {}; // gate != nullptr selects the fused gate/up/GLU path
 };
 
-static __host__ bool ggml_cuda_mmq_q4k_double_y_host(const ggml_type type, const int cc) {
-    return type == GGML_TYPE_Q4_K && ampere_mma_available(cc);
-}
-
-static constexpr __device__ bool ggml_cuda_mmq_q4k_double_y_dev(const ggml_type type) {
-#if defined(AMPERE_MMA_AVAILABLE)
-    return type == GGML_TYPE_Q4_K;
-#else
-    GGML_UNUSED(type);
-    return false;
-#endif
-}
-
 static size_t mmq_get_nbytes_shared(const ggml_cuda_mmq_config & config, const int cc) {
     const size_t nbs_ids = config.J*sizeof(int);
     const size_t nbs_x = ggml_cuda_mmq_get_nbytes_shared_x(config, cc);
-    const size_t y_mult = ggml_cuda_mmq_q4k_double_y_host(config.type, cc) ? 2 : 1;
-    const size_t nbs_y = y_mult * config.J * (sizeof(block_q8_1_mmq));
+    const size_t nbs_y = config.J * (sizeof(block_q8_1_mmq));
     return nbs_ids + nbs_x + GGML_PAD(nbs_y, config.nthreads*sizeof(int));
 }
 

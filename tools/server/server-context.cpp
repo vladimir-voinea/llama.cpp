@@ -18,8 +18,8 @@
 #include "fit.h"
 #include "llama.h"
 #include "../../src/llama-ext.h" // staging API: llama_get_embeddings_pool_span
-#include "../../src/llama-kv-cache.h" // Q4_1 KV cache tensor access for Baton RL backward reuse
-#include "../../src/llama-kv-cache-iswa.h" // hybrid SWA+global KV cache access
+#include "../../src/llama-kv-cache.h"
+#include "../../src/llama-kv-cache-iswa.h" 
 #include "log.h"
 #include "sampling.h"
 #include "speculative.h"
@@ -74,75 +74,77 @@ static common_speculative_output_limits server_output_limits(const common_params
     return result;
 }
 
-// Extract forward-pass Q4_1 KV cache device pointers from a context's memory so the
-// Baton RL backward can reuse the exact forward-quantized Q4_1 blocks (zero nibble flips).
-// Handles both plain llama_kv_cache and hybrid llama_kv_cache_iswa (global = non-SWA layers).
-// Returns true and fills k_ptrs/v_ptrs/max_tokens on success; false -> caller keeps fallback.
+// Strictly validate and extract device pointers for global Q4_1 KV cache rows [0, need_tokens)
+// when they match seq_id's identity-mapped cells (cell idx == pos) and Baton's FWHT<128>/<64> layout.
 static bool server_extract_fwd_q4_1_kv_cache(
         llama_context * ctx,
+        llama_seq_id seq_id,
+        int32_t need_tokens,
         std::vector<const void *> & k_ptrs,
         std::vector<const void *> & v_ptrs,
-        int32_t & max_tokens)
-{
+        int32_t & max_tokens) {
     k_ptrs.clear();
     v_ptrs.clear();
     max_tokens = 0;
-    if (!ctx) return false;
+    if (!ctx || seq_id < 0 || need_tokens <= 0) return false;
     llama_memory_t mem = llama_get_memory(ctx);
     if (!mem) return false;
 
     llama_kv_cache * kv = nullptr;
-    // Try hybrid ISWA first (Glimmer has SWA + global layers)
     if (auto * iswa = dynamic_cast<llama_kv_cache_iswa *>(mem)) {
-        kv = iswa->get_base(); // non-SWA (global) layers
+        kv = iswa->get_base();
     } else if (auto * plain = dynamic_cast<llama_kv_cache *>(mem)) {
         kv = plain;
     }
     if (!kv) return false;
     if (kv->type_k() != GGML_TYPE_Q4_1 || kv->type_v() != GGML_TYPE_Q4_1) return false;
+    if (kv->get_v_trans()) return false;
+    if (kv->get_n_rot_k() != 128 || kv->get_n_rot_v() != 64) return false;
 
-    const int n_layer = (int) llama_model_n_layer(llama_get_model(ctx));
-    k_ptrs.resize(n_layer, nullptr);
-    v_ptrs.resize(n_layer, nullptr);
-    // Build a set of valid layer IDs to avoid map_layer_ids.at() throwing on hybrid caches
-    std::vector<uint32_t> valid_layer_ids;
-    try {
-        valid_layer_ids = kv->get_layer_ids();
-    } catch (...) {
-        return false;
-    }
-    for (int il = 0; il < n_layer; ++il) {
-        // Only extract for layers present in the KV cache (global layers in hybrid ISWA)
-        bool found = false;
-        for (uint32_t lid : valid_layer_ids) {
-            if ((int)lid == il) { found = true; break; }
-        }
-        if (!found) continue; // SWA layer or not in cache -> skip (fallback will handle)
-        try {
-            ggml_tensor * k_t = kv->get_k_storage(il);
-            ggml_tensor * v_t = kv->get_v_storage(il);
-            if (k_t && v_t && k_t->data && v_t->data) {
-                k_ptrs[il] = k_t->data;
-                v_ptrs[il] = v_t->data;
-            }
-        } catch (...) {
-            continue; // layer not mapped -> skip
+    const auto * model = llama_get_model(ctx);
+    if (!model) return false;
+    const int n_layer = llama_model_n_layer(model);
+    const int H_kv    = llama_model_n_head_kv(model);
+    const int Hd      = 128; // matches Volta Baton FWHT<128> / Q4_1 FA Hd=128 contract
+    if (n_layer <= 0 || H_kv <= 0) return false;
+    const size_t expected_row_bytes = (size_t)H_kv * (size_t)(Hd / 32) * 20ULL; // sizeof(block_q4_1) == 20
+    const int64_t expected_ne0      = (int64_t)H_kv * (int64_t)Hd;
+
+    const uint32_t stream_id = kv->get_stream(seq_id);
+    const auto & cells = kv->get_cells(seq_id);
+    if ((int64_t)cells.size() < need_tokens) return false;
+    for (int32_t t = 0; t < need_tokens; ++t) {
+        if (!cells.seq_has((uint32_t)t, seq_id) ||
+            cells.pos_get((uint32_t)t) != (llama_pos)t) {
+            return false;
         }
     }
-    // KV cache token capacity: use the K tensor's ne[1] (rows) if available
-    try {
-        ggml_tensor * k0 = kv->get_k_storage(0);
-        if (k0) max_tokens = (int32_t) k0->ne[1];
-    } catch (...) {
-        // try first valid layer
-        for (uint32_t lid : valid_layer_ids) {
-            try {
-                ggml_tensor * k0 = kv->get_k_storage((int32_t)lid);
-                if (k0) { max_tokens = (int32_t) k0->ne[1]; break; }
-            } catch (...) {}
-        }
+
+    const auto layer_ids = kv->get_layer_ids();
+    k_ptrs.assign((size_t)n_layer, nullptr);
+    v_ptrs.assign((size_t)n_layer, nullptr);
+    int32_t min_ne1 = need_tokens;
+    int n_found = 0;
+    for (uint32_t lid : layer_ids) {
+        const int il = (int)lid;
+        if (il < 0 || il >= n_layer) continue;
+        ggml_tensor * k_t = kv->get_k_storage(il);
+        ggml_tensor * v_t = kv->get_v_storage(il);
+        if (!k_t || !v_t || !k_t->data || !v_t->data || !k_t->buffer || !v_t->buffer) return false;
+        if (ggml_backend_buffer_is_host(k_t->buffer) || ggml_backend_buffer_is_host(v_t->buffer)) return false;
+        if (k_t->type != GGML_TYPE_Q4_1 || v_t->type != GGML_TYPE_Q4_1) return false;
+        if (k_t->ne[0] != expected_ne0 || v_t->ne[0] != expected_ne0) return false;
+        if (k_t->nb[1] != expected_row_bytes || v_t->nb[1] != expected_row_bytes) return false;
+        if (k_t->ne[1] < need_tokens || v_t->ne[1] < need_tokens) return false;
+        if ((int64_t)stream_id >= k_t->ne[2] || (int64_t)stream_id >= v_t->ne[2]) return false;
+        k_ptrs[il] = static_cast<const char *>(k_t->data) + (size_t)stream_id * k_t->nb[2];
+        v_ptrs[il] = static_cast<const char *>(v_t->data) + (size_t)stream_id * v_t->nb[2];
+        min_ne1 = std::min<int32_t>(min_ne1, (int32_t)std::min(k_t->ne[1], v_t->ne[1]));
+        ++n_found;
     }
-    return max_tokens > 0;
+    if (n_found == 0) return false;
+    max_tokens = min_ne1;
+    return true;
 }
 
 // a checkpoint restore dropped tokens the target had accepted - re-accept them rather than verify again
@@ -1412,7 +1414,78 @@ private:
         return 0;
     }
 
+    // Persistent /rl/teacher_lp LCP prefix cache (KV + PARTIAL_ONLY SWA checkpoints in host RAM)
+    struct rl_teacher_pfx_ckpt {
+        int32_t              n_tokens = 0;
+        std::vector<uint8_t> swa_data;
+    };
+    struct rl_teacher_pfx_cache {
+        llama_seq_id                        seq_id       = -1;
+        bool                                use_lora     = false;
+        uint64_t                            lora_version = 0;
+        bool                                has_steer    = false;
+        std::vector<llama_token>            ids;
+        std::vector<server_slot::rl_mm_sig> mm_sigs;
+        std::vector<rl_teacher_pfx_ckpt>    ckpts;
+        void clear() {
+            seq_id = -1;
+            use_lora = false;
+            lora_version = 0;
+            has_steer = false;
+            ids.clear();
+            mm_sigs.clear();
+            ckpts.clear();
+        }
+    } rl_teacher_pfx;
+
+    // Persistent KV/sched suspension state across consecutive do_step=0 Baton backward segments
+    bool rl_baton_kv_suspended_tgt = false;
+    bool rl_baton_kv_suspended_dft = false;
+
+    void ensure_rl_baton_kv_resumed() {
+        if (!rl_baton_kv_suspended_tgt && !rl_baton_kv_suspended_dft) return;
+        rl_teacher_pfx.clear();
+        if (rl_baton_kv_suspended_tgt) {
+            llama_resume_after_rl_baton(ctx_tgt);
+            batch.view = common_batch(ctx_tgt);
+            rl_baton_kv_suspended_tgt = false;
+        }
+        if (rl_baton_kv_suspended_dft) {
+            ctx_dft = spec_init ? spec_init->resume_context() : nullptr;
+            params_base.speculative.draft.ctx_dft = ctx_dft;
+            if (ctx_dft) {
+                spec.reset(common_speculative_init(params_base.speculative, params_base.n_parallel));
+            }
+            rl_baton_kv_suspended_dft = false;
+        }
+        for (auto & s : slots) {
+            s.ctx_dft = ctx_dft;
+            s.mem.init(ctx_tgt, ctx_dft);
+            s.spec = spec.get();
+        }
+        SRV_INF("%s", "[rl-baton] resumed idle KV/sched after Baton backward\n");
+    }
+
+    static uint64_t rl_hash_f32_fnv1a(const float * data, size_t n_floats) {
+        uint64_t h = 14695981039346656037ULL;
+        const uint8_t * p = reinterpret_cast<const uint8_t *>(data);
+        const size_t n_bytes = n_floats * sizeof(float);
+        const size_t n_words = n_bytes / 8;
+        for (size_t i = 0; i < n_words; ++i) {
+            uint64_t w = 0;
+            std::memcpy(&w, p + i * 8, 8);
+            h ^= w;
+            h *= 1099511628211ULL;
+        }
+        for (size_t i = n_words * 8; i < n_bytes; ++i) {
+            h ^= (uint64_t)p[i];
+            h *= 1099511628211ULL;
+        }
+        return h;
+    }
+
     void clear_all_caches_for_rl() {
+        rl_teacher_pfx.clear();
         for (auto & slot : slots) {
             if (!slot.is_processing()) {
                 slot.prompt_clear();
@@ -3925,6 +3998,7 @@ private:
                     auto res = std::make_unique<server_task_result_rl_json>();
                     res->id = task.id;
                     try {
+                        ensure_rl_baton_kv_resumed();
                         const auto & p = task.rl_payload;
                         const int32_t  r_att = p.value("r_att", 32);
                         const int32_t  r_ffn = p.value("r_ffn", r_att);
@@ -3998,6 +4072,7 @@ private:
                         }
                     } guard{tmp_b64_path};
                     try {
+                        ensure_rl_baton_kv_resumed();
                         const auto & p = task.rl_payload;
                         std::string path = p.value("path", std::string(""));
                         if (p.contains("gguf_b64") && p.at("gguf_b64").is_string() && !p.at("gguf_b64").get<std::string>().empty()) {
@@ -4170,12 +4245,17 @@ private:
                         // refuse with HTTP 409 if any rollout slot is actively generating (unless explicitly
                         // overridden), and ALWAYS pick an idle slot rather than blindly clearing slots[0].
                         bool any_slot_active = false;
+                        ensure_rl_baton_kv_resumed();
                         int  idle_slot_idx   = -1;
                         for (size_t si = 0; si < slots.size(); ++si) {
                             if (slots[si].is_processing()) {
                                 any_slot_active = true;
-                            } else if (idle_slot_idx < 0) {
-                                idle_slot_idx = (int) si;
+                            } else {
+                                if (rl_teacher_pfx.seq_id >= 0 && slots[si].id == rl_teacher_pfx.seq_id) {
+                                    idle_slot_idx = (int) si;
+                                } else if (idle_slot_idx < 0) {
+                                    idle_slot_idx = (int) si;
+                                }
                             }
                         }
                         if (any_slot_active && !p.value("allow_concurrent_with_active_slots", false)) {
@@ -4199,9 +4279,11 @@ private:
 
                         const llama_seq_id seq_id = (idle_slot_idx >= 0) ? (llama_seq_id) slots[idle_slot_idx].id : 0;
                         if (idle_slot_idx >= 0) {
-                            slots[idle_slot_idx].prompt_clear();
+                            // Clear slot prompt metadata WITHOUT calling mem.seq_rm(id, -1, -1) yet so rl_teacher_pfx can reuse seq_id KV!
+                            slots[idle_slot_idx].prompt.clear();
+                            slots[idle_slot_idx].rl_mm_sigs.clear();
+                            slots[idle_slot_idx].shares_cells = false;
                         }
-                        llama_memory_seq_rm(llama_get_memory(ctx_tgt), seq_id, -1, -1);
 
                         // Configure LoRA (NO_LORA when use_lora=false) and disable backend sampler on seq 0
                         auto saved_loras = params_base.lora_adapters;
@@ -4264,12 +4346,142 @@ private:
                                     }
                                     sp.embd.resize((size_t) sp.n_tok * (size_t) n_embd_inp);
                                     std::memcpy(sp.embd.data(), raw.data(), raw.size());
+                                    sp.hash = rl_hash_f32_fnv1a(sp.embd.data(), sp.embd.size());
                                 }
                                 mm_spans.push_back(std::move(sp));
                             }
                             std::sort(mm_spans.begin(), mm_spans.end(),
                                 [](const auto & a, const auto & b) { return a.pos < b.pos; });
                         }
+
+                        // Build sorted mm_sigs & find first_masked_pos (strictly <= P_hit so all masked positions produce logits!)
+                        std::vector<server_slot::rl_mm_sig> cur_mm_sigs;
+                        cur_mm_sigs.reserve(mm_spans.size());
+                        for (const auto & sp : mm_spans) {
+                            cur_mm_sigs.push_back(server_slot::rl_mm_sig{ sp.pos, sp.n_tok, sp.hash });
+                        }
+                        size_t first_masked_pos = N;
+                        for (size_t i = 0; i < N; ++i) {
+                            if (mask[i] != 0) { first_masked_pos = i; break; }
+                        }
+
+                        // Attempt LCP prefix reuse on seq_id (direct trim OR PARTIAL_ONLY SWA checkpoint restore + trim)
+                        auto * mem = llama_get_memory(ctx_tgt);
+                        size_t P_hit = 0;
+                        std::vector<rl_teacher_pfx_ckpt> active_ckpts;
+                        const uint64_t cur_lora_ver = get_rl_lora_version();
+                        if (!temp_steer &&
+                            rl_teacher_pfx.seq_id == seq_id &&
+                            !rl_teacher_pfx.has_steer &&
+                            rl_teacher_pfx.use_lora == use_lora &&
+                            rl_teacher_pfx.lora_version == cur_lora_ver &&
+                            !rl_teacher_pfx.ids.empty() &&
+                            N > 1 &&
+                            llama_memory_seq_pos_max(mem, seq_id) == (llama_pos)(rl_teacher_pfx.ids.size() - 1)) {
+                            size_t lcp = std::min({ rl_teacher_pfx.ids.size(), first_masked_pos, N - 1 });
+                            size_t mi = 0;
+                            while (mi < lcp && ids[mi] == rl_teacher_pfx.ids[mi]) ++mi;
+                            lcp = mi;
+                            // Clamp lcp at earliest mm_span divergence
+                            size_t ia = 0, ib = 0;
+                            while (ia < rl_teacher_pfx.mm_sigs.size() && (size_t) rl_teacher_pfx.mm_sigs[ia].pos < lcp &&
+                                   ib < cur_mm_sigs.size() && (size_t) cur_mm_sigs[ib].pos < lcp) {
+                                if (rl_teacher_pfx.mm_sigs[ia].pos   == cur_mm_sigs[ib].pos &&
+                                    rl_teacher_pfx.mm_sigs[ia].n_tok == cur_mm_sigs[ib].n_tok &&
+                                    rl_teacher_pfx.mm_sigs[ia].hash  == cur_mm_sigs[ib].hash) {
+                                    ++ia; ++ib;
+                                } else {
+                                    lcp = std::min<size_t>(lcp, (size_t) std::min(rl_teacher_pfx.mm_sigs[ia].pos, cur_mm_sigs[ib].pos));
+                                    break;
+                                }
+                            }
+                            if (ia < rl_teacher_pfx.mm_sigs.size() && (size_t) rl_teacher_pfx.mm_sigs[ia].pos < lcp) {
+                                lcp = std::min<size_t>(lcp, (size_t) rl_teacher_pfx.mm_sigs[ia].pos);
+                            }
+                            if (ib < cur_mm_sigs.size() && (size_t) cur_mm_sigs[ib].pos < lcp) {
+                                lcp = std::min<size_t>(lcp, (size_t) cur_mm_sigs[ib].pos);
+                            }
+                            // Never split an mm_span at lcp
+                            for (const auto & sp : mm_spans) {
+                                if ((size_t) sp.pos < lcp && lcp < (size_t)(sp.pos + sp.n_tok)) {
+                                    lcp = (size_t) sp.pos;
+                                    break;
+                                }
+                            }
+                            if (lcp > 0) {
+                                const llama_pos pos_min_cur = llama_memory_seq_pos_min(mem, seq_id);
+                                const bool swa_covers_lcp = (n_swa <= 0) ||
+                                    (pos_min_cur >= 0 && pos_min_cur <= std::max<llama_pos>(0, (llama_pos) lcp - n_swa));
+                                if (swa_covers_lcp && llama_memory_seq_rm(mem, seq_id, (llama_pos) lcp, -1)) {
+                                    P_hit = lcp;
+                                    for (const auto & ck : rl_teacher_pfx.ckpts) {
+                                        if ((size_t) ck.n_tokens <= P_hit) active_ckpts.push_back(ck);
+                                    }
+                                } else {
+                                    // Hybrid SWA evicted earlier positions: restore highest PARTIAL_ONLY checkpoint <= lcp, then trim Global KV!
+                                    for (auto it = rl_teacher_pfx.ckpts.rbegin(); it != rl_teacher_pfx.ckpts.rend(); ++it) {
+                                        if ((size_t) it->n_tokens <= lcp && !it->swa_data.empty()) {
+                                            const size_t n_set = llama_state_seq_set_data_ext(
+                                                ctx_tgt, it->swa_data.data(), it->swa_data.size(),
+                                                seq_id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+                                            const bool rm_ok = (n_set == it->swa_data.size()) ? llama_memory_seq_rm(mem, seq_id, (llama_pos) it->n_tokens, -1) : false;
+                                            if (rm_ok) {
+                                                P_hit = (size_t) it->n_tokens;
+                                                for (const auto & ck : rl_teacher_pfx.ckpts) {
+                                                    if ((size_t) ck.n_tokens <= P_hit) active_ckpts.push_back(ck);
+                                                }
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if (P_hit == 0) {
+                            llama_memory_seq_rm(mem, seq_id, -1, -1);
+                            rl_teacher_pfx.clear();
+                            active_ckpts.clear();
+                        }
+
+                        // Plan PARTIAL_ONLY SWA checkpoints at pure-prompt boundary (first_masked_pos) + 16K milestones (max 4 ckpts)
+                        std::vector<size_t> ckpt_targets;
+                        if (!temp_steer) {
+                            auto inside_mm = [&](size_t pos) -> bool {
+                                for (const auto & sp : mm_spans) {
+                                    if ((size_t) sp.pos < pos && pos < (size_t)(sp.pos + sp.n_tok)) return true;
+                                }
+                                return false;
+                            };
+                            auto has_ckpt_at = [&](size_t pos) -> bool {
+                                for (const auto & ck : active_ckpts) if ((size_t) ck.n_tokens == pos) return true;
+                                return false;
+                            };
+                            for (size_t mp = 16384; mp < first_masked_pos && ckpt_targets.size() < 3; mp += 16384) {
+                                if (mp > P_hit && !inside_mm(mp) && !has_ckpt_at(mp)) ckpt_targets.push_back(mp);
+                            }
+                            if (first_masked_pos > P_hit && first_masked_pos < N && !inside_mm(first_masked_pos) && !has_ckpt_at(first_masked_pos)) {
+                                ckpt_targets.push_back(first_masked_pos);
+                            }
+                            std::sort(ckpt_targets.begin(), ckpt_targets.end());
+                        }
+                        size_t ckpt_tidx = 0;
+                        auto maybe_save_ckpt = [&](size_t cur_s) {
+                            while (ckpt_tidx < ckpt_targets.size() && ckpt_targets[ckpt_tidx] < cur_s) ++ckpt_tidx;
+                            if (ckpt_tidx < ckpt_targets.size() && ckpt_targets[ckpt_tidx] == cur_s) {
+                                const size_t sz = llama_state_seq_get_size_ext(ctx_tgt, seq_id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+                                if (sz > 0 && sz <= (512ULL << 20)) {
+                                    rl_teacher_pfx_ckpt ck;
+                                    ck.n_tokens = (int32_t) cur_s;
+                                    ck.swa_data.resize(sz);
+                                    const size_t got = llama_state_seq_get_data_ext(ctx_tgt, ck.swa_data.data(), sz, seq_id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+                                    if (got == sz) {
+                                        if (active_ckpts.size() >= 4) active_ckpts.erase(active_ckpts.begin());
+                                        active_ckpts.push_back(std::move(ck));
+                                    }
+                                }
+                                ++ckpt_tidx;
+                            }
+                        };
 
                         const int32_t max_out = std::max<int32_t>(1, std::min<int32_t>(
                                 (int32_t) params_base.n_outputs_max,
@@ -4283,11 +4495,12 @@ private:
                             llama_set_rl_capture_lse(ctx_tgt, prev_lse);
                             if (temp_steer) llama_set_adapter_cvec(ctx_tgt, nullptr, 0, 0, -1, -1);
                             llama_memory_seq_rm(llama_get_memory(ctx_tgt), seq_id, -1, -1);
+                            rl_teacher_pfx.clear();
                             common_set_adapter_lora(ctx_tgt, saved_loras);
                             throw std::runtime_error(msg);
                         };
 
-                        for (size_t s = 0; s < N; ) {
+                        for (size_t s = P_hit; s < N; ) {
                             while (mm_idx < mm_spans.size() && (size_t)(mm_spans[mm_idx].pos + mm_spans[mm_idx].n_tok) <= s) {
                                 ++mm_idx;
                             }
@@ -4337,10 +4550,16 @@ private:
                                 }
                                 s = sp_end;
                                 ++mm_idx;
+                                maybe_save_ckpt(s);
                                 continue;
                             }
 
-                            const size_t next_mm = (mm_idx < mm_spans.size()) ? std::min<size_t>(N, (size_t) mm_spans[mm_idx].pos) : N;
+                            size_t next_stop = (mm_idx < mm_spans.size()) ? std::min<size_t>(N, (size_t) mm_spans[mm_idx].pos) : N;
+                            while (ckpt_tidx < ckpt_targets.size() && ckpt_targets[ckpt_tidx] <= s) ++ckpt_tidx;
+                            if (ckpt_tidx < ckpt_targets.size()) {
+                                next_stop = std::min(next_stop, ckpt_targets[ckpt_tidx]);
+                            }
+                            const size_t next_mm = next_stop;
                             std::vector<int32_t> q_rows;
                             std::vector<llama_token> q_tgts;
                             q_rows.reserve((size_t) std::min(leg_len, max_out));
@@ -4380,14 +4599,25 @@ private:
                                     cleanup_err("llama_eval_rl_target_logprobs failed");
                                 }
                             }
+                            maybe_save_ckpt(s);
                         }
 
                         llama_batch_free(b);
                         llama_set_rl_capture_lse(ctx_tgt, prev_lse);
                         if (temp_steer) {
                             llama_set_adapter_cvec(ctx_tgt, nullptr, 0, 0, -1, -1);
+                            llama_memory_seq_rm(llama_get_memory(ctx_tgt), seq_id, -1, -1);
+                            rl_teacher_pfx.clear();
+                        } else {
+                            // Retain seq_id KV + PARTIAL_ONLY SWA checkpoints for next /rl/teacher_lp LCP reuse!
+                            rl_teacher_pfx.seq_id       = seq_id;
+                            rl_teacher_pfx.use_lora     = use_lora;
+                            rl_teacher_pfx.lora_version = cur_lora_ver;
+                            rl_teacher_pfx.has_steer    = false;
+                            rl_teacher_pfx.ids.assign(ids.begin(), ids.begin() + N);
+                            rl_teacher_pfx.mm_sigs      = std::move(cur_mm_sigs);
+                            rl_teacher_pfx.ckpts        = std::move(active_ckpts);
                         }
-                        llama_memory_seq_rm(llama_get_memory(ctx_tgt), seq_id, -1, -1);
                         common_set_adapter_lora(ctx_tgt, saved_loras);
 
                         const double elapsed_ms = (double)(ggml_time_us() - t0) / 1000.0;
@@ -4396,6 +4626,7 @@ private:
                             {"n_asst",             out_lps.size()},
                             {"use_lora",           use_lora},
                             {"lora_version",       get_rl_lora_version()},
+                            {"prefix_cache_hits",  P_hit},
                             {"elapsed_ms",         elapsed_ms},
                             {"teacher_lp_f32_b64", rl_base64_encode(out_lps.data(), out_lps.size() * sizeof(float))},
                         };
@@ -4531,49 +4762,37 @@ private:
                         cfg.zero_grad_before = p.value("zero_grad_before", true) ? 1 : 0;
                         cfg.reset_opt        = p.value("reset_opt", false) ? 1 : 0;
 
+                        // Fail fast before Chunk 0 / KV suspend if no usable active RL LoRA adapter is attached (#455/#astra2).
+                        if (!p.value("allow_no_lora", false)) {
+                            if (rl_lora_idx < 0 || (size_t) rl_lora_idx >= params_base.lora_adapters.size()) {
+                                throw std::runtime_error("no active RL LoRA adapter attached to context");
+                            }
+                            const auto & _rl_ad = params_base.lora_adapters[rl_lora_idx];
+                            if (!_rl_ad.ptr || !std::isfinite(_rl_ad.scale) || _rl_ad.scale == 0.0f) {
+                                throw std::runtime_error("active RL LoRA adapter is null or has zero/non-finite scale");
+                            }
+                            int _n_active_loras = 0;
+                            for (const auto & _ad : params_base.lora_adapters) {
+                                if (_ad.ptr && std::isfinite(_ad.scale) && _ad.scale != 0.0f) ++_n_active_loras;
+                            }
+                            if (_n_active_loras != 1) {
+                                throw std::runtime_error("expected exactly 1 active LoRA adapter for RL backward");
+                            }
+                        }
                         // Ensure active LoRAs are attached to ctx_tgt
                         common_set_adapter_lora(ctx_tgt, params_base.lora_adapters);
 
                         llama_rl_baton_step_result bres{};
                         {
-                            // On <=32 GB GPUs running full 8 x 262K unified KV (-c 2097152 -> ~1.15 GiB free VRAM),
-                            // transiently suspend idle ctx_dft + ctx_tgt KV/sched (~12.1 GiB -> ~13.2 GiB free HBM2,
-                            // keeping all model & LoRA weights resident in VRAM!) during Baton backward and resume cleanly on exit.
-                            bool suspended_spec_dft = false;
-                            bool suspended_tgt_mem  = false;
-                            struct baton_vram_resume_guard {
-                                server_context_impl * self;
-                                bool & flag_tgt;
-                                bool & flag_dft;
-                                ~baton_vram_resume_guard() {
-                                    if (flag_tgt) {
-                                        llama_resume_after_rl_baton(self->ctx_tgt);
-                                        self->batch.view = common_batch(self->ctx_tgt);
-                                    }
-                                    if (flag_dft) {
-                                        self->ctx_dft = self->spec_init->resume_context();
-                                        self->params_base.speculative.draft.ctx_dft = self->ctx_dft;
-                                        if (self->ctx_dft) {
-                                            self->spec.reset(common_speculative_init(self->params_base.speculative, self->params_base.n_parallel));
-                                        }
-                                    }
-                                    if (flag_tgt || flag_dft) {
-                                        for (auto & s : self->slots) {
-                                            s.ctx_dft = self->ctx_dft;
-                                            s.mem.init(self->ctx_tgt, self->ctx_dft);
-                                            s.spec = self->spec.get();
-                                        }
-                                    }
-                                }
-                            } vram_guard{ this, suspended_tgt_mem, suspended_spec_dft };
-
+                            // Keep KV/sched suspended ONCE across consecutive do_step=0 segments (zero suspend/resume churn!),
+                            // and resume cleanly on do_step!=0, /rl/baton_grads_export, /rl/teacher_lp, LoRA reload, or next rollout.
                             bool any_active_slot = false;
                             for (const auto & s : slots) {
                                 if (s.is_processing()) { any_active_slot = true; break; }
                             }
-                            size_t free_b = 0, total_b = 0;
-                            ggml_backend_dev_t gpu_dev = nullptr;
-                            if (!any_active_slot) {
+                            if (!rl_baton_kv_suspended_tgt && !any_active_slot) {
+                                size_t free_b = 0, total_b = 0;
+                                ggml_backend_dev_t gpu_dev = nullptr;
                                 for (size_t di = 0; di < ggml_backend_dev_count(); ++di) {
                                     ggml_backend_dev_t dev_i = ggml_backend_dev_get(di);
                                     if (dev_i && ggml_backend_dev_type(dev_i) == GGML_BACKEND_DEVICE_TYPE_GPU) {
@@ -4582,49 +4801,77 @@ private:
                                         break;
                                     }
                                 }
-                            }
-                            if (!any_active_slot && total_b > 0 && free_b < (5120ULL << 20)) {
-                                clear_all_caches_for_rl();
-                                if (spec_init && spec && ctx_dft) {
-                                    spec.reset();
-                                    spec_init->suspend_context();
-                                    ctx_dft = nullptr;
-                                    params_base.speculative.draft.ctx_dft = nullptr;
-                                    suspended_spec_dft = true;
+                                const size_t suspend_thresh = (total_b > (40ULL << 30)) ? (4096ULL << 20) : (5120ULL << 20);
+                                if (total_b > 0 && free_b < suspend_thresh) {
+                                    clear_all_caches_for_rl();
+                                    if (spec_init && spec && ctx_dft) {
+                                        spec.reset();
+                                        spec_init->suspend_context();
+                                        ctx_dft = nullptr;
+                                        params_base.speculative.draft.ctx_dft = nullptr;
+                                        rl_baton_kv_suspended_dft = true;
+                                    }
+                                    llama_suspend_for_rl_baton(ctx_tgt);
+                                    rl_baton_kv_suspended_tgt = true;
+                                    for (auto & s : slots) {
+                                        s.ctx_dft = nullptr;
+                                        s.spec    = nullptr;
+                                    }
+                                    size_t free_after = 0, total_after = 0;
+                                    if (gpu_dev) {
+                                        ggml_backend_dev_memory(gpu_dev, &free_after, &total_after);
+                                    }
+                                    SRV_INF("[rl-baton] suspended idle KV/sched for Baton backward (free_vram=%.2f GiB -> %.2f GiB)\n",
+                                            (double) free_b / (1024.0 * 1024.0 * 1024.0),
+                                            (double) free_after / (1024.0 * 1024.0 * 1024.0));
                                 }
-                                llama_suspend_for_rl_baton(ctx_tgt);
-                                suspended_tgt_mem = true;
-                                for (auto & s : slots) {
-                                    s.ctx_dft = nullptr;
-                                    s.spec    = nullptr;
-                                }
-                                size_t free_after = 0, total_after = 0;
-                                if (gpu_dev) {
-                                    ggml_backend_dev_memory(gpu_dev, &free_after, &total_after);
-                                }
-                                SRV_INF("[rl-baton] suspended idle KV/sched for Baton backward (free_vram=%.2f GiB -> %.2f GiB)\n",
-                                        (double) free_b / (1024.0 * 1024.0 * 1024.0),
-                                        (double) free_after / (1024.0 * 1024.0 * 1024.0));
                             }
 
-                            // Register forward Q4_1 KV cache pointers so Baton backward reuses
-                            // the exact forward-quantized Q4_1 blocks (eliminates nibble flips).
-                            // NOTE: Disabled by default - KV cache layouts differ between
-                            // llama.cpp and Baton (Hadamard rotation, block ordering).
-                            // TODO: Implement proper layout-aware copy or direct kernel access.
-                            // Falls back to recompute+quantize.
-                            {
+                            std::vector<const void *> fwd_k_ptrs, fwd_v_ptrs;
+                            int32_t fwd_max_tokens = 0;
+                            bool using_fwd_kv = false;
+                            if (!rl_baton_kv_suspended_tgt && c_eps.size() == 1 && !rl_teacher_pfx.has_steer &&
+                                rl_teacher_pfx.seq_id >= 0 && !rl_teacher_pfx.ids.empty()) {
+                                int n_active_loras = 0;
+                                for (const auto & _ad : params_base.lora_adapters) {
+                                    if (_ad.ptr && std::isfinite(_ad.scale) && _ad.scale != 0.0f) ++n_active_loras;
+                                }
+                                const bool has_active_lora = (n_active_loras > 0);
+                                const uint64_t cur_lora_ver = get_rl_lora_version();
+                                const int32_t ep_n = std::max<int32_t>(0, c_eps[0].seq_len - 1);
+                                if (rl_teacher_pfx.use_lora == has_active_lora &&
+                                    rl_teacher_pfx.lora_version == cur_lora_ver &&
+                                    ep_n > 0 &&
+                                    (int32_t)rl_teacher_pfx.ids.size() == ep_n &&
+                                    c_eps[0].n_mm_spans == 0 && rl_teacher_pfx.mm_sigs.empty()) {
+                                    bool ids_match = true;
+                                    for (int32_t ti = 0; ti < ep_n; ++ti) {
+                                        if (c_eps[0].ids[ti] != rl_teacher_pfx.ids[ti]) { ids_match = false; break; }
+                                    }
+                                    if (ids_match && server_extract_fwd_q4_1_kv_cache(
+                                            ctx_tgt, rl_teacher_pfx.seq_id, ep_n, fwd_k_ptrs, fwd_v_ptrs, fwd_max_tokens)) {
+                                        llama_rl_baton_set_fwd_kv_cache(ctx_tgt, fwd_k_ptrs.data(), fwd_v_ptrs.data(), fwd_max_tokens);
+                                        using_fwd_kv = true;
+                                        SRV_INF("[rl-baton] reusing forward Q4_1 KV cache (seq=%d, tokens=%d)\n",
+                                                (int)rl_teacher_pfx.seq_id, fwd_max_tokens);
+                                    }
+                                }
+                            }
+                            const bool baton_ok = llama_rl_baton_step(ctx_tgt, c_eps.data(), (int32_t) c_eps.size(), &cfg, &bres) && bres.ok;
+                            if (using_fwd_kv) {
                                 llama_rl_baton_set_fwd_kv_cache(ctx_tgt, nullptr, nullptr, 0);
-                                SRV_INF("%s", "[rl-baton] forward Q4_1 KV cache reuse disabled (layout mismatch); using recompute+quantize fallback\n");
                             }
-
-                            if (!llama_rl_baton_step(ctx_tgt, c_eps.data(), (int32_t) c_eps.size(), &cfg, &bres) || !bres.ok) {
+                            if (!baton_ok) {
+                                ensure_rl_baton_kv_resumed();
                                 throw std::runtime_error(bres.err[0] ? std::string(bres.err) : std::string("llama_rl_baton_step failed"));
                             }
                         }
 
-                        if (cfg.do_step && !bres.found_inf) {
-                            clear_all_caches_for_rl();
+                        if (cfg.do_step) {
+                            ensure_rl_baton_kv_resumed();
+                            if (!bres.found_inf) {
+                                clear_all_caches_for_rl();
+                            }
                         }
 
                         res->data = json {
@@ -4694,6 +4941,7 @@ private:
                         const int32_t leg_len = p.value("leg_len", 512);
                         const float   fd_eps  = p.value("fd_eps", 2e-2f);
 
+                        ensure_rl_baton_kv_resumed();
                         common_set_adapter_lora(ctx_tgt, params_base.lora_adapters);
                         llama_rl_baton_fd_result fres{};
                         if (!llama_rl_baton_fd_check(ctx_tgt, &ep, leg_len, fd_eps, &fres) || !fres.ok) {
@@ -4774,7 +5022,9 @@ private:
                         if (return_b64) {
                             res->data["gguf_b64"] = std::move(b64_out);
                         }
+                        ensure_rl_baton_kv_resumed();
                     } catch (const std::exception & e) {
+                        ensure_rl_baton_kv_resumed();
                         res->data = json {{"ok", false}, {"error", e.what()}};
                     }
                     queue_results.send(std::move(res));
@@ -4918,6 +5168,8 @@ private:
                     auto res = std::make_unique<server_task_result_rl_json>();
                     res->id = task.id;
                     try {
+                        ensure_rl_baton_kv_resumed();
+                        rl_teacher_pfx.clear();
                         const auto & p = task.rl_payload;
                         const int src_id = p.at("src_slot").get<int>();
                         if (src_id < 0 || src_id >= (int) slots.size()) {
@@ -5160,6 +5412,7 @@ private:
                 return; // skip further processing
 
             } else {
+                ensure_rl_baton_kv_resumed();
                 SRV_DBG("%s", "posting NEXT_RESPONSE\n");
 
                 server_task task(SERVER_TASK_TYPE_NEXT_RESPONSE);
@@ -6018,6 +6271,9 @@ private:
 
                     SLT_TRC(slot, "cached n_tokens = %d, memory_seq_rm [%d, end)\n", slot.prompt.n_tokens(), p0);
 
+                    if (rl_teacher_pfx.seq_id == slot.id) {
+                        rl_teacher_pfx.clear();
+                    }
                     slot.mem.seq_rm(slot.id, p0, -1);
 
                     if (p0 == 0) {
@@ -6279,7 +6535,10 @@ private:
 
                     const auto n_tokens_start = slot.prompt.n_tokens() - n_tokens_cur;
 
-                    const bool near_prompt_end = slot.task->n_tokens() < slot.prompt.n_tokens() + n_ubatch;
+                    const int rem_start = slot.task->n_tokens() - n_tokens_start;
+                    const bool at_ckpt_boundary =
+                        (rem_start == std::min(n_batch, 24 + n_ubatch)) ||
+                        (rem_start == std::min(n_batch, 24));
 
                     const bool is_user_start = spans.is_user_start(n_tokens_start);
                     const bool is_last_user_message = n_tokens_start == last_user_pos;
@@ -6304,8 +6563,10 @@ private:
                         slot.init_sampler();
                     } else {
                         // skip ordinary mid-prompt checkpoints, unless the batch starts a user
-                        // message or we are near the end of the prompt
-                        if (!is_user_start && !near_prompt_end) {
+                        // message or lands exactly on one of the two turn-end checkpoint boundaries
+                        // ({24 + n_ubatch, 24}). Prevents 5-8x redundant 380ms synchronous D2H
+                        // checkpoint stalls per PNG/tool prefill turn when near_prompt_end is true!
+                        if (!is_user_start && !at_ckpt_boundary) {
                             do_checkpoint = false;
                         }
                     }
@@ -6322,10 +6583,10 @@ private:
                     // do not checkpoint after mtmd chunks
                     do_checkpoint = do_checkpoint && !has_mtmd;
 
-                    // no need to create checkpoints that are too close together, unless it's the last user message
+                    // no need to create checkpoints that are too close together, unless it's the last user message or exact turn-end boundary
                     do_checkpoint = do_checkpoint && (
                             slot.prompt.checkpoints.empty() ||
-                            is_last_user_message || near_prompt_end ||
+                            is_last_user_message || at_ckpt_boundary ||
                             n_tokens_start > slot.prompt.checkpoints.back()->n_tokens + params_base.checkpoint_min_step);
                     SLT_DBG(slot, "main/do_checkpoint = %s, pos_min = %d, pos_max = %d\n", do_checkpoint ? "yes" : "no", pos_min, pos_max);
 

@@ -522,13 +522,67 @@ struct VoltaBatonTrainer {
     std::vector<half *> d_k_cache; // [n_layer]
     std::vector<half *> d_v_cache; // [n_layer]
 
-    // Sibling prefix-carry cache (stores KV snapshot for shared pure-prompt prefix legs!)
-    std::vector<int32_t> cached_prefix_ids;
-    int cached_prefix_len = 0;
-    std::vector<half *> d_k_prefix; // [n_layer]
-    std::vector<half *> d_v_prefix; // [n_layer]
-    int prefix_cap_global = 0;
-    int prefix_cap_swa    = 0;
+    // 2-slot mm_spans-aware prefix-carry cache:
+    //   slot 0 = Turn-0 shared root prefix (siblings r0..r7)
+    //   slot 1 = rolling monotonically growing segment prefix (multi-segment chunked backward)
+    struct CachedMmSig {
+        int32_t  pos   = 0;
+        int32_t  n_tok = 0;
+        uint64_t hash  = 0;
+    };
+    struct PrefixSlot {
+        std::vector<int32_t>     ids;
+        std::vector<CachedMmSig> mm;
+        int                      len        = 0;
+        std::vector<half *>      d_k;       // [n_layer]
+        std::vector<half *>      d_v;       // [n_layer]
+        int                      cap_global = 0;
+        int                      cap_swa    = 0;
+        int                      global_q4_1 = 0;
+    };
+    PrefixSlot prefix_slots[2];
+
+    static uint64_t hash_mm_span_fnv1a(const volta_baton_mm_span & sp, int D) {
+        uint64_t h = 14695981039346656037ULL;
+        auto mix64 = [&](uint64_t v) {
+            h ^= v;
+            h *= 1099511628211ULL;
+        };
+        mix64((uint64_t)(uint32_t)sp.pos);
+        mix64((uint64_t)(uint32_t)sp.n_tok);
+        const uint8_t * ptr = nullptr;
+        size_t n_bytes = 0;
+        if (sp.embd_f32) {
+            mix64(1ULL);
+            ptr = reinterpret_cast<const uint8_t *>(sp.embd_f32);
+            n_bytes = (size_t)sp.n_tok * (size_t)D * sizeof(float);
+        } else if (sp.embd_f16) {
+            mix64(2ULL);
+            ptr = reinterpret_cast<const uint8_t *>(sp.embd_f16);
+            n_bytes = (size_t)sp.n_tok * (size_t)D * sizeof(uint16_t);
+        }
+        if (ptr && n_bytes > 0) {
+            const size_t n_words = n_bytes / 8;
+            for (size_t i = 0; i < n_words; ++i) {
+                uint64_t w = 0;
+                std::memcpy(&w, ptr + i * 8, 8);
+                mix64(w);
+            }
+            for (size_t i = n_words * 8; i < n_bytes; ++i) {
+                h ^= (uint64_t)ptr[i];
+                h *= 1099511628211ULL;
+            }
+        }
+        return h;
+    }
+
+    void invalidate_prefix_slots() {
+        for (int si = 0; si < 2; ++si) {
+            prefix_slots[si].len = 0;
+            prefix_slots[si].ids.clear();
+            prefix_slots[si].mm.clear();
+        }
+    }
 
     // Single-layer recompute & backward scratchpad + shared 202k LM-head buffer
     // (LM-head runs before layer 51 backward -> share raw_logits/d_raw_unit with FFN scratch!)
@@ -629,11 +683,18 @@ struct VoltaBatonTrainer {
         d_k_cache.clear(); d_v_cache.clear(); kv_cap_global = 0; kv_cap_swa = 0;
     }
 
+    void release_prefix_slot(int si) {
+        auto & sl = prefix_slots[si];
+        for (auto * p : sl.d_k) if (p) cudaFree(p);
+        for (auto * p : sl.d_v) if (p) cudaFree(p);
+        sl.d_k.clear(); sl.d_v.clear();
+        sl.ids.clear(); sl.mm.clear(); sl.len = 0;
+        sl.cap_global = 0; sl.cap_swa = 0; sl.global_q4_1 = 0;
+    }
+
     void release_prefix() {
-        for (auto * p : d_k_prefix) if (p) cudaFree(p);
-        for (auto * p : d_v_prefix) if (p) cudaFree(p);
-        d_k_prefix.clear(); d_v_prefix.clear();
-        cached_prefix_ids.clear(); cached_prefix_len = 0; prefix_cap_global = 0; prefix_cap_swa = 0;
+        release_prefix_slot(0);
+        release_prefix_slot(1);
     }
 
     void release_opt() {
@@ -677,7 +738,7 @@ struct VoltaBatonTrainer {
         size_t free_b = 0, total_b = 0;
         if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess || total_b <= (40ULL << 30)) return;
 
-        const size_t reserve_b   = 5ULL << 30; // strictly preserve >= 5 GiB free VRAM
+        const size_t reserve_b   = 6656ULL << 20; // strictly preserve >= 6.5 GiB free VRAM (>5 GiB suspend threshold!)
         const size_t bytes_gate  = (size_t)max_leg * (size_t)I * sizeof(half);
         const size_t bytes_up    = (size_t)max_leg * (size_t)I * sizeof(half);
         const size_t bytes_down  = (size_t)max_leg * (size_t)D * sizeof(float);
@@ -1055,9 +1116,8 @@ struct VoltaBatonTrainer {
                         reinterpret_cast<const half *>(st.f16_ptr), d_master + st.offset, st.n_elems);
                 }
             }
-            // Invalidate sibling prefix KV cache whenever LoRA weights reload (including external do_step=0 reloads!)
-            cached_prefix_len = 0;
-            cached_prefix_ids.clear();
+            // Invalidate sibling/segment prefix KV cache whenever LoRA weights reload (including external do_step=0 reloads!)
+            invalidate_prefix_slots();
             synced_lora_version = m.lora_version;
         }
         return true;
@@ -1087,7 +1147,6 @@ struct VoltaBatonTrainer {
     }
 
     int kv_global_q4_1 = 0;
-    int prefix_global_q4_1 = 0;
 
     size_t kv_tok_bytes(bool is_swa, bool global_q4) const {
         if (!is_swa && global_q4) {
@@ -1136,28 +1195,30 @@ struct VoltaBatonTrainer {
         return true;
     }
 
-    bool ensure_prefix_cap(const volta_baton_model_desc & m, int need_len, std::string & err) {
+    bool ensure_prefix_slot_cap(int si, const volta_baton_model_desc & m, int need_len, std::string & err) {
+        auto & sl = prefix_slots[si];
         int want_g = ((need_len + 511) / 512) * 512;
         int want_s = std::min(want_g, m.n_swa);
         const int want_q4 = m.global_kv_q4_1 ? 1 : 0;
-        if (want_g <= prefix_cap_global && want_s <= prefix_cap_swa && prefix_global_q4_1 == want_q4) return true;
-        release_prefix();
-        d_k_prefix.resize(n_layer, nullptr);
-        d_v_prefix.resize(n_layer, nullptr);
+        if (want_g <= sl.cap_global && want_s <= sl.cap_swa && sl.global_q4_1 == want_q4) return true;
+        release_prefix_slot(si);
+        sl.d_k.assign(n_layer, nullptr);
+        sl.d_v.assign(n_layer, nullptr);
         for (int il = 0; il < n_layer; ++il) {
             const bool swa = m.layers[il].is_swa != 0;
             const int cap = swa ? want_s : want_g;
             const size_t bytes = (size_t)cap * kv_tok_bytes(swa, want_q4 != 0);
-            if (cudaMalloc(&d_k_prefix[il], bytes) != cudaSuccess ||
-                cudaMalloc(&d_v_prefix[il], bytes) != cudaSuccess) {
-                release_prefix();
+            if (cudaMalloc(&sl.d_k[il], bytes) != cudaSuccess ||
+                cudaMalloc(&sl.d_v[il], bytes) != cudaSuccess) {
+                (void)cudaGetLastError();
+                release_prefix_slot(si);
                 err = "OOM Baton prefix KV cache";
                 return false;
             }
         }
-        prefix_cap_global  = want_g;
-        prefix_cap_swa     = want_s;
-        prefix_global_q4_1 = want_q4;
+        sl.cap_global  = want_g;
+        sl.cap_swa     = want_s;
+        sl.global_q4_1 = want_q4;
         return true;
     }
 
@@ -1214,9 +1275,13 @@ struct VoltaBatonTrainer {
                     s_q_pre, L.attn_q_norm, d_pos, s_q_h, nullptr, T, H, m.rms_eps, m.rope_theta, L.apply_rope != 0);
             }
             const int blk_k = (T * H_kv + 7) / 8;
-            // Reuse s_d_k as temporary FP32 K_norm buffer during forward when writing Q4_1 Global KV!
+            // Reuse s_d_k as temporary FP32 K_norm buffer only when quantizing K locally.
+            const bool have_fwd_q4_kv = (use_q4_kv && m.fwd_k_cache_q4_1 && m.fwd_v_cache_q4_1 &&
+                                         m.fwd_k_cache_q4_1[il] && m.fwd_v_cache_q4_1[il] &&
+                                         kv_s >= 0 && kv_s + T <= m.fwd_kv_max_tokens);
             volta_bt_qk_rmsnorm_rope_fwd_hd128_kernel<<<blk_k, 256, 0, stream>>>(
-                s_k_pre, L.attn_k_norm, d_pos, use_q4_kv ? nullptr : s_k_h, (use_q4_kv && write_kv) ? s_d_k : nullptr,
+                s_k_pre, L.attn_k_norm, d_pos, use_q4_kv ? nullptr : s_k_h,
+                (use_q4_kv && write_kv && !have_fwd_q4_kv) ? s_d_k : nullptr,
                 T, H_kv, m.rms_eps, m.rope_theta, L.apply_rope != 0);
             if (!use_q4_kv) {
                 const int64_t nkv = (int64_t)T * KV_dim;
@@ -1232,23 +1297,27 @@ struct VoltaBatonTrainer {
             if (write_kv) {
                 const int64_t blk_off = (int64_t)kv_s * blks_per_tok;
                 const int64_t n_blks  = (int64_t)T    * blks_per_tok;
-                // When forward Q4_1 KV cache pointers are provided (from llama.cpp KV cache
-                // populated during /rl/teacher_lp), copy the forward-quantized blocks directly.
-                // This eliminates forward-vs-backward GEMM tiling nibble flips (~1e-5 FP32
-                // difference -> ±1 nibble flip -> kl ~0.004-0.005). Zero extra VRAM, faster.
+                bool copied_fwd = false;
                 if (m.fwd_k_cache_q4_1 && m.fwd_v_cache_q4_1 &&
                     m.fwd_k_cache_q4_1[il] && m.fwd_v_cache_q4_1[il] &&
-                    kv_s + T <= m.fwd_kv_max_tokens) {
-                    const size_t src_off_bytes = (size_t)kv_s * (size_t)blks_per_tok * sizeof(volta_block_q4_1);
-                    const size_t copy_bytes    = (size_t)n_blks * sizeof(volta_block_q4_1);
-                    cudaMemcpyAsync(k_q4 + blk_off,
-                        (const char *)m.fwd_k_cache_q4_1[il] + src_off_bytes,
+                    kv_s >= 0 && kv_s + T <= m.fwd_kv_max_tokens) {
+                    const size_t src_off_bytes = (size_t)blk_off * sizeof(volta_block_q4_1);
+                    const size_t copy_bytes    = (size_t)n_blks  * sizeof(volta_block_q4_1);
+                    const cudaError_t ek = cudaMemcpyAsync(
+                        k_q4 + blk_off,
+                        static_cast<const char *>(m.fwd_k_cache_q4_1[il]) + src_off_bytes,
                         copy_bytes, cudaMemcpyDeviceToDevice, stream);
-                    cudaMemcpyAsync(v_q4 + blk_off,
-                        (const char *)m.fwd_v_cache_q4_1[il] + src_off_bytes,
+                    const cudaError_t ev = cudaMemcpyAsync(
+                        v_q4 + blk_off,
+                        static_cast<const char *>(m.fwd_v_cache_q4_1[il]) + src_off_bytes,
                         copy_bytes, cudaMemcpyDeviceToDevice, stream);
-                } else {
-                    // Fallback: recompute + quantize (standalone unit test without live KV cache)
+                    if (ek == cudaSuccess && ev == cudaSuccess) {
+                        copied_fwd = true;
+                    } else {
+                        (void)cudaGetLastError();
+                    }
+                }
+                if (!copied_fwd) {
                     volta_bt_launch_fwht<128, float>(s_d_k,   s_d_k, (int64_t)T * H_kv, stream);
                     volta_bt_launch_fwht<64,  float>(s_v_pre, s_d_v, (int64_t)T * H_kv * (Hd / 64), stream);
                     volta_quantize_f32_to_q4_1(s_d_k, k_q4 + blk_off, n_blks, stream);
@@ -1549,8 +1618,15 @@ struct VoltaBatonTrainer {
     {
         std::vector<int32_t> h_pos(T);
         for (int k = 0; k < T; ++k) h_pos[k] = s_pos + k;
-        cudaMemcpyAsync(d_ids, ep.ids + s_pos, T * sizeof(int32_t), cudaMemcpyHostToDevice, stream);
-        cudaMemcpyAsync(d_pos, h_pos.data(), T * sizeof(int32_t), cudaMemcpyHostToDevice, stream);
+        // Keep both H2D copies on the SAME non-blocking stream (prevents default-stream race)
+        // and check return codes + sync AFTER the copies so pageable h_pos stays alive (#astra1).
+        if (cudaMemcpyAsync(d_ids, ep.ids + s_pos, T * sizeof(int32_t), cudaMemcpyHostToDevice, stream) != cudaSuccess ||
+            cudaMemcpyAsync(d_pos, h_pos.data(), T * sizeof(int32_t), cudaMemcpyHostToDevice, stream) != cudaSuccess ||
+            cudaStreamSynchronize(stream) != cudaSuccess) {
+            (void)cudaGetLastError();
+            fprintf(stderr, "[volta-rl] embed H2D copy failed (s_pos=%d T=%d)\n", s_pos, T);
+            return;
+        }
 
         const int nb_row = D / 256;
         volta_bt_embed_q4k_kernel<<<dim3(nb_row, T, 1), 256, 0, stream>>>(
@@ -1625,33 +1701,91 @@ struct VoltaBatonTrainer {
             }
         }
 
-        // Check sibling prefix-carry cache (only when no mm_spans in prefix)
+        // Pre-compute sorted FNV-1a content signatures for ep.mm_spans (enables bit-exact multimodal prefix caching!)
+        std::vector<CachedMmSig> ep_mm_sigs;
+        if (ep.n_mm_spans > 0 && ep.mm_spans) {
+            ep_mm_sigs.reserve(ep.n_mm_spans);
+            for (int mi = 0; mi < ep.n_mm_spans; ++mi) {
+                if (ep.mm_spans[mi].n_tok <= 0) continue;
+                ep_mm_sigs.push_back(CachedMmSig{
+                    ep.mm_spans[mi].pos,
+                    ep.mm_spans[mi].n_tok,
+                    hash_mm_span_fnv1a(ep.mm_spans[mi], D)
+                });
+            }
+            std::sort(ep_mm_sigs.begin(), ep_mm_sigs.end(),
+                [](const CachedMmSig & a, const CachedMmSig & b) { return a.pos < b.pos; });
+        }
+
+        // Check 2-slot mm_spans-aware prefix-carry cache (slot 0 = root, slot 1 = rolling segment)
         int prefix_skip_to = 0;
         int swa_base = 0;
-        if (ep.n_mm_spans == 0 && cached_prefix_len > 0 && cached_prefix_len <= N) {
-            int match = 0;
-            while (match < cached_prefix_len && ep.ids[match] == cached_prefix_ids[match]) ++match;
-            int usable = (match / leg_len) * leg_len;
-            for (int i = 0; i < usable; ++i) {
-                if (ep.train_mask[i]) { usable = (i / leg_len) * leg_len; break; }
+        int best_si = -1;
+        int best_usable = 0;
+        int slot0_common_end = 0;
+        const int want_q4 = m.global_kv_q4_1 ? 1 : 0;
+        const bool use_fwd_q4 = (want_q4 != 0 && m.fwd_k_cache_q4_1 != nullptr && m.fwd_v_cache_q4_1 != nullptr && m.fwd_kv_max_tokens > 0);
+        for (int si = 0; si < 2; ++si) {
+            if (use_fwd_q4) break; // Always pull exact forward Q4_1 blocks directly when provided (fast D2D copy, 0 drift).
+            const auto & sl = prefix_slots[si];
+            if (sl.len <= 0 || sl.len > N || sl.global_q4_1 != want_q4) continue;
+            int match_ids = 0;
+            while (match_ids < sl.len && ep.ids[match_ids] == sl.ids[match_ids] && !ep.train_mask[match_ids]) {
+                ++match_ids;
             }
-            // If cached_prefix_len > n_swa, SWA prefix only stores tail [cached_prefix_len - n_swa .. cached_prefix_len)
-            if (cached_prefix_len > m.n_swa && usable != cached_prefix_len) {
+            int mm_div = match_ids;
+            size_t ia = 0, ib = 0;
+            while (ia < sl.mm.size() && sl.mm[ia].pos < mm_div &&
+                   ib < ep_mm_sigs.size() && ep_mm_sigs[ib].pos < mm_div) {
+                if (sl.mm[ia].pos == ep_mm_sigs[ib].pos &&
+                    sl.mm[ia].n_tok == ep_mm_sigs[ib].n_tok &&
+                    sl.mm[ia].hash == ep_mm_sigs[ib].hash) {
+                    ++ia; ++ib;
+                } else {
+                    mm_div = std::min(mm_div, std::min(sl.mm[ia].pos, ep_mm_sigs[ib].pos));
+                    break;
+                }
+            }
+            if (ia < sl.mm.size() && sl.mm[ia].pos < mm_div) {
+                mm_div = std::min(mm_div, sl.mm[ia].pos);
+            }
+            if (ib < ep_mm_sigs.size() && ep_mm_sigs[ib].pos < mm_div) {
+                mm_div = std::min(mm_div, ep_mm_sigs[ib].pos);
+            }
+            const int common_end = (mm_div / leg_len) * leg_len;
+            int usable = common_end;
+            // If sl.len > n_swa, SWA prefix only stores tail [sl.len - n_swa .. sl.len)
+            if (sl.len > m.n_swa && usable != sl.len) {
+                if (si == 0 && common_end > 0) {
+                    slot0_common_end = common_end;
+                }
                 usable = 0;
             }
-            if (usable > 0 && prefix_global_q4_1 == (m.global_kv_q4_1 ? 1 : 0)) {
-                const int swa_p0  = std::max(0, usable - m.n_swa);
-                const int swa_len = usable - swa_p0;
-                const size_t g_bytes = (size_t)usable  * kv_tok_bytes(false, m.global_kv_q4_1 != 0);
-                const size_t s_bytes = (size_t)swa_len * kv_tok_bytes(true,  false);
-                for (int il = 0; il < n_layer; ++il) {
-                    const size_t nb = m.layers[il].is_swa ? s_bytes : g_bytes;
-                    cudaMemcpyAsync(d_k_cache[il], d_k_prefix[il], nb, cudaMemcpyDeviceToDevice, stream);
-                    cudaMemcpyAsync(d_v_cache[il], d_v_prefix[il], nb, cudaMemcpyDeviceToDevice, stream);
+            if (usable > best_usable) {
+                best_usable = usable;
+                best_si = si;
+            }
+        }
+        if (best_si >= 0 && best_usable > 0) {
+            const auto & sl = prefix_slots[best_si];
+            const int swa_p0  = std::max(0, best_usable - m.n_swa);
+            const int swa_len = best_usable - swa_p0;
+            const size_t g_bytes = (size_t)best_usable * kv_tok_bytes(false, m.global_kv_q4_1 != 0);
+            const size_t s_bytes = (size_t)swa_len     * kv_tok_bytes(true,  false);
+            bool restore_ok = true;
+            for (int il = 0; il < n_layer; ++il) {
+                const size_t nb = m.layers[il].is_swa ? s_bytes : g_bytes;
+                if (cudaMemcpyAsync(d_k_cache[il], sl.d_k[il], nb, cudaMemcpyDeviceToDevice, stream) != cudaSuccess ||
+                    cudaMemcpyAsync(d_v_cache[il], sl.d_v[il], nb, cudaMemcpyDeviceToDevice, stream) != cudaSuccess) {
+                    (void)cudaGetLastError();
+                    restore_ok = false;
+                    break;
                 }
-                prefix_skip_to = usable;
+            }
+            if (restore_ok) {
+                prefix_skip_to = best_usable;
                 swa_base       = swa_p0;
-                prefix_hits += usable / leg_len;
+                prefix_hits += best_usable / leg_len;
             }
         }
 
@@ -1695,26 +1829,55 @@ struct VoltaBatonTrainer {
                     std::swap(s_h_cur, s_h_next);
                 }
                 ++legs_nograd;
-                // Snapshot pure-prompt prefix KV for subsequent sibling episodes!
-                if (ep.n_mm_spans == 0 && e == pure_prompt_end && pure_prompt_end > 0) {
+                auto save_prefix_slot = [&](int dst_si, int snap_len) {
+                    if (snap_len <= 0) return;
                     std::string perr;
-                    if (ensure_prefix_cap(m, pure_prompt_end, perr)) {
-                        const int swa_p0   = std::max(0, pure_prompt_end - m.n_swa);
-                        const int swa_len  = pure_prompt_end - swa_p0;
-                        const size_t swa_src_el = (size_t)(swa_p0 - swa_base) * H_kv * Hd;
-                        const size_t g_bytes = (size_t)pure_prompt_end * kv_tok_bytes(false, m.global_kv_q4_1 != 0);
-                        const size_t s_bytes = (size_t)swa_len         * kv_tok_bytes(true,  false);
-                        for (int il = 0; il < n_layer; ++il) {
-                            if (m.layers[il].is_swa) {
-                                cudaMemcpyAsync(d_k_prefix[il], d_k_cache[il] + swa_src_el, s_bytes, cudaMemcpyDeviceToDevice, stream);
-                                cudaMemcpyAsync(d_v_prefix[il], d_v_cache[il] + swa_src_el, s_bytes, cudaMemcpyDeviceToDevice, stream);
-                            } else {
-                                cudaMemcpyAsync(d_k_prefix[il], d_k_cache[il], g_bytes, cudaMemcpyDeviceToDevice, stream);
-                                cudaMemcpyAsync(d_v_prefix[il], d_v_cache[il], g_bytes, cudaMemcpyDeviceToDevice, stream);
-                            }
+                    if (!ensure_prefix_slot_cap(dst_si, m, snap_len, perr)) return;
+                    auto & sl = prefix_slots[dst_si];
+                    const int swa_p0   = std::max(0, snap_len - m.n_swa);
+                    const int swa_len  = snap_len - swa_p0;
+                    const size_t swa_src_el = (size_t)(swa_p0 - swa_base) * H_kv * Hd;
+                    const size_t g_bytes = (size_t)snap_len * kv_tok_bytes(false, m.global_kv_q4_1 != 0);
+                    const size_t s_bytes = (size_t)swa_len  * kv_tok_bytes(true,  false);
+                    bool copy_ok = true;
+                    for (int il = 0; il < n_layer; ++il) {
+                        cudaError_t ce1, ce2;
+                        if (m.layers[il].is_swa) {
+                            ce1 = cudaMemcpyAsync(sl.d_k[il], d_k_cache[il] + swa_src_el, s_bytes, cudaMemcpyDeviceToDevice, stream);
+                            ce2 = cudaMemcpyAsync(sl.d_v[il], d_v_cache[il] + swa_src_el, s_bytes, cudaMemcpyDeviceToDevice, stream);
+                        } else {
+                            ce1 = cudaMemcpyAsync(sl.d_k[il], d_k_cache[il], g_bytes, cudaMemcpyDeviceToDevice, stream);
+                            ce2 = cudaMemcpyAsync(sl.d_v[il], d_v_cache[il], g_bytes, cudaMemcpyDeviceToDevice, stream);
                         }
-                        cached_prefix_ids.assign(ep.ids, ep.ids + pure_prompt_end);
-                        cached_prefix_len = pure_prompt_end;
+                        if (ce1 != cudaSuccess || ce2 != cudaSuccess) {
+                            (void)cudaGetLastError();
+                            copy_ok = false;
+                            break;
+                        }
+                    }
+                    if (!copy_ok) {
+                        sl.len = 0;
+                        return;
+                    }
+                    sl.ids.assign(ep.ids, ep.ids + snap_len);
+                    sl.mm.clear();
+                    for (const auto & sig : ep_mm_sigs) {
+                        if (sig.pos < snap_len) sl.mm.push_back(sig);
+                    }
+                    sl.len = snap_len;
+                };
+                // On sibling divergence inside slot 0 (> n_swa), re-anchor slot 0 at the true shared root
+                // (common_end) so ep[2..g-1] hit 100% cleanly without weakening the SWA tail guard (#413).
+                const bool save_shared_root = (best_si < 0 && slot0_common_end > 0 && slot0_common_end <= pure_prompt_end && e == slot0_common_end);
+                if (save_shared_root) {
+                    save_prefix_slot(0, slot0_common_end);
+                }
+                // Snapshot pure-prompt prefix KV (including mm_spans in [0, pure_prompt_end))!
+                // On miss -> write slot 0 (shared Turn-0 root); on extension/re-anchor -> write slot 1!
+                if (e == pure_prompt_end && pure_prompt_end > 0 && pure_prompt_end > best_usable) {
+                    const int dst_si = (best_si < 0 && slot0_common_end == 0) ? 0 : 1;
+                    if (!(dst_si == 1 && slot0_common_end > 0 && pure_prompt_end == slot0_common_end)) {
+                        save_prefix_slot(dst_si, pure_prompt_end);
                     }
                 }
                 continue;
@@ -1907,8 +2070,7 @@ struct VoltaBatonTrainer {
             good_steps = 0;
         }
         // Invalidate prefix cache after weight update!
-        cached_prefix_len = 0;
-        cached_prefix_ids.clear();
+        invalidate_prefix_slots();
     }
 };
 
@@ -2009,9 +2171,10 @@ bool ggml_cuda_rl_baton_step(
     if (cfg->do_step && !found_inf) {
         tr.synced_lora_version = model->lora_version + 1;
     }
-    if (tr.is_volta_sm70) {
-        // Spill d_grad (546 MiB) + optional AdamW moments to host RAM and release 100% of Baton GPU VRAM
-        // (0.00 MiB left on V100!) so ctx_tgt can immediately resume its full 8 x 262,144 unified KV pool!
+    if (tr.is_volta_sm70 && cfg->do_step != 0) {
+        // On do_step != 0, spill host state and release 100% of Baton GPU VRAM immediately.
+        // On do_step == 0, keep d_grad + prefix_slots resident across consecutive chunked segments;
+        // ggml_cuda_volta_rl_baton_release_vram() releases 100% of VRAM right before ctx_tgt resumes!
         tr.release_volta_all_vram_keep_host_state(stream);
     }
 
@@ -2087,7 +2250,7 @@ bool ggml_cuda_rl_baton_fd_check(
     const float saved_ls = tr.loss_scale;
     tr.loss_scale = 256.0f; // moderate scale for clean FD check
     cudaMemsetAsync(tr.d_grad, 0, (size_t)tr.total_lora_elems * sizeof(float), stream);
-    tr.cached_prefix_len = 0;
+    tr.invalidate_prefix_slots();
 
     double loss0 = 0, k1 = 0, k3 = 0, km = 0;
     int64_t cc = 0, nt = 0;
@@ -2139,7 +2302,7 @@ bool ggml_cuda_rl_baton_fd_check(
 
         auto eval_loss_only = [&](const std::vector<half> & hw) -> double {
             cudaMemcpy(st.f16_ptr, hw.data(), ne * sizeof(half), cudaMemcpyHostToDevice);
-            tr.cached_prefix_len = 0;
+            tr.invalidate_prefix_slots();
             double lv = 0, tk1 = 0, tk3 = 0, tkm = 0;
             int64_t tcc = 0, tnt = 0; int32_t tlg = 0, tln = 0, tph = 0;
             std::string terr;
@@ -2167,7 +2330,7 @@ bool ggml_cuda_rl_baton_fd_check(
     cudaMemsetAsync(tr.d_grad, 0, (size_t)tr.total_lora_elems * sizeof(float), stream);
     tr.h_grad_saved.clear();
     tr.loss_scale = saved_ls;
-    tr.cached_prefix_len = 0;
+    tr.invalidate_prefix_slots();
     cudaStreamSynchronize(stream);
     if (tr.is_volta_sm70) {
         tr.release_volta_all_vram_keep_host_state(stream);
@@ -2231,4 +2394,16 @@ bool ggml_cuda_volta_rl_baton_copy_grad(
     };
 
     return try_copy(tr.params_a) || try_copy(tr.params_b);
+}
+
+void ggml_cuda_volta_rl_baton_release_vram(ggml_backend_t backend) {
+    if (!backend) return;
+    std::lock_guard<std::mutex> lock(g_baton_mutex);
+    auto * ctx = reinterpret_cast<ggml_backend_cuda_context *>(backend->context);
+    if (!ctx) return;
+    auto & tr = get_baton_trainer();
+    if (!tr.is_volta_sm70) return;
+    cudaSetDevice(ctx->device);
+    cudaStream_t stream = ctx->stream();
+    tr.release_volta_all_vram_keep_host_state(stream);
 }
