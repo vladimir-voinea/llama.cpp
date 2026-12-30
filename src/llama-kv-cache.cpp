@@ -401,8 +401,8 @@ llama_kv_cache::llama_kv_cache(
             }
         }
         if (all_mtp_layers) {
-            int32_t win = 16384;
-            int32_t snk = 256;
+            int32_t win = 262144;
+            int32_t snk = 32768;
             if (const char * e = std::getenv("LLAMA_MTP_DRAFT_KV_WINDOW"); e && e[0]) {
                 win = std::max<int32_t>(0, std::atoi(e));
             }
@@ -411,7 +411,7 @@ llama_kv_cache::llama_kv_cache(
             }
             if (win > 0) {
                 mtp_kv_window = (uint32_t) std::max<int32_t>(win, 2048);
-                mtp_kv_sinks  = (uint32_t) std::min<int32_t>(snk, (int32_t) mtp_kv_window / 4);
+                mtp_kv_sinks  = (uint32_t) std::min<int32_t>(snk, (int32_t) mtp_kv_window / 2);
                 LLAMA_LOG_INFO("%s: MTP draft KV Sink+Local window enabled: window = %u, sinks = %u\n",
                         __func__, mtp_kv_window, mtp_kv_sinks);
             }
@@ -1567,8 +1567,12 @@ static std::vector<llama_kv_rows_slice> get_kv_rows_slices(
 
     if (mtp_kv_window > 0) {
         for (uint32_t s = 0; s < n_slices; ++s) {
-            res[s].sink_local_window = (int32_t) mtp_kv_window;
-            res[s].n_sinks           = (int32_t) mtp_kv_sinks;
+            // Only apply Sink+Local slice windowing to single-sequence slices; multi-sequence union slices
+            // (after clone_slot / copy_prefix_to) must use deduplicated bitset union (#1237 / #1239)!
+            if (res[s].seq_ids.size() == 1) {
+                res[s].sink_local_window = (int32_t) mtp_kv_window;
+                res[s].n_sinks           = (int32_t) mtp_kv_sinks;
+            }
         }
     }
 
@@ -1610,7 +1614,7 @@ uint32_t llama_kv_cache::get_n_kv_rows(const llama_ubatch & ubatch) const {
         uint32_t n = 0;
         for (const llama_seq_id seq_id : slices[s].seq_ids) {
             uint32_t sn = slices[s].p_min < 0 ? cells.seq_n_cells(seq_id) : cells.seq_n_cells(seq_id, slices[s].p_min);
-            if (mtp_kv_window > 0 && sn > mtp_kv_window) {
+            if (mtp_kv_window > 0 && slices[s].seq_ids.size() == 1 && sn > mtp_kv_window) {
                 sn = mtp_kv_window;
             }
             n += sn;
@@ -2058,6 +2062,13 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
                         break;
                     }
                 }
+                auto zero_keep = [](T * dst_ptr, int64_t len, T keep_v) {
+                    if constexpr (std::is_same_v<T, ggml_fp16_t> || std::is_same_v<T, float>) {
+                        std::memset(dst_ptr, 0, (size_t) len * sizeof(T));
+                    } else {
+                        std::fill(dst_ptr, dst_ptr + len, keep_v);
+                    }
+                };
                 if (all_same_seq && dinfo.is_dense) {
                     auto fill_dense_row = [&](uint32_t ii) {
                         const uint32_t  i   = s*n_tps + ii;
@@ -2068,13 +2079,13 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
                             : dinfo.count;
                         const uint64_t  idst = (uint64_t) n_kv * i;
                         if (keep_len > 0) {
-                            std::fill(data + idst, data + idst + keep_len, mask_keep);
+                            zero_keep(data + idst, keep_len, mask_keep);
                         }
                         if (keep_len < n_kv) {
                             std::fill(data + idst + keep_len, data + idst + n_kv, mask_drop);
                         }
                     };
-                    if (n_stream == 1 && n_tps >= 16 && (int64_t) n_tps * n_kv >= 65536) {
+                    if (n_stream == 1 && n_tps >= 2 && (int64_t) n_tps * n_kv >= 131072) {
                         get_kv_mask_pool().run((int) n_tps, [&](int ii) { fill_dense_row((uint32_t) ii); });
                     } else {
                         for (uint32_t ii = 0; ii < n_tps; ++ii) {
@@ -2096,20 +2107,20 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
                             : dinfo.local_count;
                         const uint64_t  idst = (uint64_t) n_kv * i;
                         if (keep_sinks > 0) {
-                            std::fill(data + idst, data + idst + keep_sinks, mask_keep);
+                            zero_keep(data + idst, keep_sinks, mask_keep);
                         }
                         if (keep_sinks < dinfo.count) {
                             std::fill(data + idst + keep_sinks, data + idst + dinfo.count, mask_drop);
                         }
                         if (keep_local > 0) {
-                            std::fill(data + idst + dinfo.count, data + idst + dinfo.count + keep_local, mask_keep);
+                            zero_keep(data + idst + dinfo.count, keep_local, mask_keep);
                         }
                         const int64_t tail_off = dinfo.count + keep_local;
                         if (tail_off < n_kv) {
                             std::fill(data + idst + tail_off, data + idst + n_kv, mask_drop);
                         }
                     };
-                    if (n_stream == 1 && n_tps >= 16 && (int64_t) n_tps * n_kv >= 65536) {
+                    if (n_stream == 1 && n_tps >= 2 && (int64_t) n_tps * n_kv >= 131072) {
                         get_kv_mask_pool().run((int) n_tps, [&](int ii) { fill_sink_local_row((uint32_t) ii); });
                     } else {
                         for (uint32_t ii = 0; ii < n_tps; ++ii) {
@@ -2151,13 +2162,13 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
                         const int64_t   keep_tot  = keep_head + keep_tail;
                         const uint64_t  idst      = (uint64_t) n_kv * i;
                         if (keep_tot > 0) {
-                            std::fill(data + idst, data + idst + keep_tot, mask_keep);
+                            zero_keep(data + idst, keep_tot, mask_keep);
                         }
                         if (keep_tot < n_kv) {
                             std::fill(data + idst + keep_tot, data + idst + n_kv, mask_drop);
                         }
                     };
-                    if (n_stream == 1 && n_tps >= 16 && (int64_t) n_tps * n_kv >= 65536) {
+                    if (n_stream == 1 && n_tps >= 2 && (int64_t) n_tps * n_kv >= 131072) {
                         get_kv_mask_pool().run((int) n_tps, [&](int ii) { fill_monotonic_row((uint32_t) ii); });
                     } else {
                         for (uint32_t ii = 0; ii < n_tps; ++ii) {

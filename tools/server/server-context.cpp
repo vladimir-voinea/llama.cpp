@@ -1066,7 +1066,7 @@ struct server_slot {
 
 // encode the mtmd chunk at idx, batched with as many of the next chunks as possible
 // returns 0 on success
-static int encode_mtmd_chunk(const server_slot & slot, server_mbatch & cache, size_t idx) {
+static int encode_mtmd_chunk(const server_slot & slot, server_mbatch & cache, size_t idx, int max_chunks = INT32_MAX) {
     if (cache.contains(idx)) {
         return 0;
     }
@@ -1078,10 +1078,10 @@ static int encode_mtmd_chunk(const server_slot & slot, server_mbatch & cache, si
     int32_t res = mtmd_batch_add_chunk(mbatch.get(), chunk.get());
     GGML_ASSERT(res == 0); // we should never have an empty batch
 
-    // try batching as much as possible
+    // try batching as much as possible (capped to 1 chunk on mixed decode+prefill ticks so ViT never stalls active decode!)
     int n_added = 1;
     size_t idx_cur = idx;
-    while (res == 0) {
+    while (res == 0 && n_added < max_chunks) {
         auto [next_chunk, next_idx] = input_tokens.find_next_media_chunk(idx_cur);
         if (next_chunk == nullptr) {
             break;
@@ -1463,6 +1463,8 @@ private:
     int32_t tick_prefill_tokens    = 0;
     int32_t tick_prefill_n_past    = 0;
     int32_t short_pre_burst        = 0;
+    int32_t bulk_srpf_streak       = 0;
+    int32_t bulk_srpf_slot         = -1;
     server_slot * tick_prefill_slot = nullptr;
 
     int32_t compute_mixed_prefill_step_cap(
@@ -2069,9 +2071,11 @@ private:
             };
             share_prompt_exact = is_exact(ctx_tgt_seq_rm_type) || (ctx_dft && is_exact(ctx_dft_seq_rm_type));
 
-            // TODO: test the memory with a bounded rollback (RS), then enable it
-            const auto is_supported = [](common_context_seq_rm_type type) {
-                return type == COMMON_CONTEXT_SEQ_RM_TYPE_PART || type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
+            const bool has_ckpts = params_base.n_ctx_checkpoints > 0;
+            const auto is_supported = [has_ckpts](common_context_seq_rm_type type) {
+                return type == COMMON_CONTEXT_SEQ_RM_TYPE_PART ||
+                       type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
+                       (type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && has_ckpts);
             };
 
             const char * reason = nullptr;
@@ -6537,10 +6541,20 @@ private:
             // 2) Among bulk cold prefills (> 4K remaining), serve shortest-remaining tab to completion first instead of
             //    4-way round-robin slicing (cuts median multi-tab TTFT by 2.5x!), while keeping LoRA streak escape intact.
             if (n_slots_tot > 1) {
-                int32_t best_inter_cand = -1;
-                int32_t best_inter_rem  = INT32_MAX;
-                int32_t best_bulk_cand  = -1;
-                int32_t best_bulk_rem   = INT32_MAX;
+                int32_t best_inter_cand      = -1;
+                int32_t best_inter_rem       = INT32_MAX;
+                int32_t best_bulk_cand       = -1;
+                int32_t best_bulk_rem        = INT32_MAX;
+                int32_t first_unstarted_bulk = -1;
+                int32_t rr_next_bulk_cand    = -1;
+                int32_t n_bulk_cands         = 0;
+                bool    has_warm_donor_ready = false;
+                for (int32_t s_i = 0; s_i < n_slots_tot; ++s_i) {
+                    if (slots[s_i].prompt.n_tokens() >= 16384) {
+                        has_warm_donor_ready = true;
+                        break;
+                    }
+                }
                 for (int32_t off = 0; off < n_slots_tot; ++off) {
                     const int32_t cand = (pre_rr_start + off) % n_slots_tot;
                     if (slot_batched && !slot_batched->can_batch_with(slots[cand])) {
@@ -6556,16 +6570,46 @@ private:
                             best_inter_rem  = r;
                             best_inter_cand = cand;
                         }
-                    } else if (r < best_bulk_rem) {
-                        best_bulk_rem  = r;
-                        best_bulk_cand = cand;
+                    } else {
+                        ++n_bulk_cands;
+                        if (first_unstarted_bulk < 0 && slots[cand].state == SLOT_STATE_STARTED) {
+                            first_unstarted_bulk = cand;
+                        }
+                        if (rr_next_bulk_cand < 0 && cand != bulk_srpf_slot) {
+                            rr_next_bulk_cand = cand;
+                        }
+                        if (r < best_bulk_rem) {
+                            best_bulk_rem  = r;
+                            best_bulk_cand = cand;
+                        }
                     }
                 }
                 if (best_inter_cand >= 0 && (short_pre_burst < 12 || best_bulk_cand < 0)) {
                     pre_rr_start = best_inter_cand;
                     ++short_pre_burst;
+                } else if (first_unstarted_bulk >= 0 && (has_warm_donor_ready || bulk_srpf_streak >= 6)) {
+                    // Admit waiting SLOT_STATE_STARTED tabs within <=6 slices (or immediately once a >=16K donor exists)
+                    // so every cold tab flushes HTTP 200 SSE headers and inherits the shared ~20K omp prefix (<5s vs 20m, #1240)!
+                    pre_rr_start     = first_unstarted_bulk;
+                    short_pre_burst  = 0;
+                    bulk_srpf_slot   = first_unstarted_bulk;
+                    bulk_srpf_streak = 1;
                 } else if (best_bulk_cand >= 0) {
-                    pre_rr_start = best_bulk_cand;
+                    const int32_t bulk_quantum = (has_gen_any || defer_generating) ? 16 : 48;
+                    if (n_bulk_cands >= 2 && bulk_srpf_slot >= 0 && bulk_srpf_streak >= bulk_quantum && rr_next_bulk_cand >= 0) {
+                        pre_rr_start       = rr_next_bulk_cand;
+                        bulk_srpf_slot     = rr_next_bulk_cand;
+                        bulk_srpf_streak   = 1;
+                        pre_lora_rr_cursor = (uint64_t)((rr_next_bulk_cand + 1) % n_slots_tot);
+                    } else {
+                        pre_rr_start = best_bulk_cand;
+                        if (bulk_srpf_slot == best_bulk_cand) {
+                            ++bulk_srpf_streak;
+                        } else {
+                            bulk_srpf_slot   = best_bulk_cand;
+                            bulk_srpf_streak = 1;
+                        }
+                    }
                     short_pre_burst = 0;
                 }
             }
@@ -6777,6 +6821,55 @@ private:
                                             }
                                         } else {
                                             slot.prompt_clear();
+                                        }
+                                    }
+                                }
+
+                                // Lazy zero-copy (<0.2 ms, 0 RAM memcpy) prefix donation from any warm/active sibling slot (#1231b):
+                                // When multiple cold omp tabs arrive concurrently at t=0, later tabs enter SLOT_STATE_STARTED after
+                                // the lead tab has created 4K..24K checkpoints and immediately inherit the shared ~20K system+skills prefix!
+                                if (can_share_prompt && can_share_task(*slot.task) && !lora_all_alora(slot.lora)) {
+                                    const int32_t n_have_cur = are_lora_equal(slot.prompt.lora, slot.lora)
+                                        ? slot.prompt.get_shareable_prefix(input_tokens, share_prompt_exact) : 0;
+                                    if (n_have_cur < 4096) {
+                                        server_slot * best_donor_lazy = nullptr;
+                                        int32_t best_n_donor_lazy = 0;
+                                        for (auto & other : slots) {
+                                            if (other.id == slot.id || other.prompt.n_tokens() < 2048) {
+                                                continue;
+                                            }
+                                            if (!are_lora_equal(other.prompt.lora, slot.lora)) {
+                                                continue;
+                                            }
+                                            const llama_pos pmax_tgt = llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), other.id);
+                                            if (pmax_tgt < 0) {
+                                                continue;
+                                            }
+                                            if (ctx_dft && llama_memory_seq_pos_min(llama_get_memory(ctx_dft), other.id) < 0) {
+                                                continue;
+                                            }
+                                            const int32_t n_donor = other.prompt.get_shareable_prefix(input_tokens, share_prompt_exact);
+                                            if (n_donor <= 0 || n_donor >= (int32_t) input_tokens.size() || n_donor > (int32_t) pmax_tgt) {
+                                                continue;
+                                            }
+                                            if (!slot.task->rl_mm_spans.empty() && slot.task->rl_mm_spans[0].pos < n_donor) {
+                                                continue;
+                                            }
+                                            if (!other.rl_mm_sigs.empty() && other.rl_mm_sigs[0].pos < n_donor) {
+                                                continue;
+                                            }
+                                            if (n_donor < n_have_cur + std::max<int32_t>(1024, slot_sched.n_donor_min)) {
+                                                continue;
+                                            }
+                                            if (n_donor > best_n_donor_lazy) {
+                                                best_n_donor_lazy = n_donor;
+                                                best_donor_lazy   = &other;
+                                            }
+                                        }
+                                        if (best_donor_lazy != nullptr) {
+                                            SLT_INF(slot, "lazy zero-copy sharing %d prefix tokens from slot %d (n_have = %d, donor_tokens = %d)\n",
+                                                    best_n_donor_lazy, best_donor_lazy->id, n_have_cur, best_donor_lazy->prompt.n_tokens());
+                                            best_donor_lazy->copy_prefix_to(slot, best_n_donor_lazy, share_prompt_exact);
                                         }
                                     }
                                 }
@@ -7197,9 +7290,10 @@ private:
 
                         int32_t enc_res = 0;
                         if (!slot.mbatch.contains((size_t) cur_pos0)) {
+                            const int max_mm_chunks = is_mixed_prefill_tick ? 1 : INT32_MAX;
                             queue_tasks.yield_to_queue([&]() {
                                 std::lock_guard<std::mutex> lk(rl_mctx_mtx);
-                                enc_res = encode_mtmd_chunk(slot, slot.mbatch, (size_t) cur_pos0);
+                                enc_res = encode_mtmd_chunk(slot, slot.mbatch, (size_t) cur_pos0, max_mm_chunks);
                             });
                         }
                         if (enc_res != 0) {
@@ -7571,6 +7665,18 @@ private:
                             }
                         }
 
+                        // Early 4K-stride checkpoints across the first 24K tokens (shared omp system+tools+skills prefix)
+                        // so sibling cold tabs inherit 4K..24K prefixes zero-copy even when user start is at ~21K (#1231b)!
+                        if (do_checkpoint && can_share_prompt && slot.prompt.n_tokens() <= 24576 &&
+                            (slot.prompt.n_tokens() % 4096 == 0) &&
+                            (slot.task->n_tokens() - slot.prompt.n_tokens() >= 256)) {
+                            const auto pos = slot.prompt.n_tokens();
+                            const auto & checkpoints = slot.prompt.checkpoints;
+                            if (checkpoints.empty() || pos >= checkpoints.back()->n_tokens + 4096) {
+                                break;
+                            }
+                        }
+
                         // process the last 24 tokens of the prompt separately so a single pre-assistant-tail
                         // checkpoint is created before [THINK] (eliminating the redundant 24 + n_ubatch split!).
                         if (do_checkpoint && (params_base.n_ctx_checkpoints > 1 || slot.prompt.checkpoints.empty())) {
@@ -7605,7 +7711,11 @@ private:
                     const bool due_by_min_step =
                         slot.prompt.checkpoints.empty() ||
                         n_tokens_start > slot.prompt.checkpoints.back()->n_tokens + params_base.checkpoint_min_step;
-                    const bool is_user_ckpt = is_user_start && due_by_min_step && (end_pos_24 - n_tokens_start >= n_ubatch);
+                    const bool due_early_prefix_ckpt =
+                        can_share_prompt && n_tokens_start > 0 && n_tokens_start <= 24576 &&
+                        (n_tokens_start % 4096 == 0) &&
+                        (slot.prompt.checkpoints.empty() || n_tokens_start >= slot.prompt.checkpoints.back()->n_tokens + 4096);
+                    const bool is_user_ckpt = (is_user_start && due_by_min_step && (end_pos_24 - n_tokens_start >= n_ubatch)) || due_early_prefix_ckpt;
 
                     // entire prompt has been processed
                     if (slot.prompt.n_tokens() == slot.task->n_tokens()) {

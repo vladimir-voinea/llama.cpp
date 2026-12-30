@@ -301,6 +301,7 @@ public:
             seq_pos[s].clear();
             seq_bits[s].clear();
             seq_cells_flat[s].clear();
+            seq_pos_flat[s].clear();
             seq_flat_base[s]  = 0;
             seq_flat_dense[s] = true;
             seq_flat_valid[s] = true;
@@ -649,7 +650,7 @@ public:
         }
 
         const auto & pflat = seq_pos_flat[seq_id];
-        if (p_min <= pflat.front()) {
+        if (pflat.empty() || p_min <= pflat.front()) {
             return (uint32_t) pflat.size();
         }
         return (uint32_t) (pflat.end() - std::lower_bound(pflat.begin(), pflat.end(), p_min));
@@ -710,7 +711,7 @@ public:
             const auto & cflat = seq_cells_flat[seq_id];
             const auto & pflat = seq_pos_flat[seq_id];
             const int64_t cnt  = (int64_t) cflat.size();
-            const int64_t skip = (pm <= pflat.front())
+            const int64_t skip = (pflat.empty() || pm <= pflat.front())
                 ? 0
                 : (int64_t) (std::lower_bound(pflat.begin(), pflat.end(), pm) - pflat.begin());
             const int64_t rem_cnt = std::max<int64_t>(0, cnt - skip);
@@ -749,42 +750,9 @@ public:
             };
         }
 
-        if (slice.sink_local_window > 0) {
-            for (const llama_seq_id seq_id : slice.seq_ids) {
-                const auto & sp = seq_pos[seq_id];
-                if (sp.empty()) {
-                    continue;
-                }
-                ensure_seq_flat(seq_id);
-                const auto & cflat = seq_cells_flat[seq_id];
-                const auto & pflat = seq_pos_flat[seq_id];
-                const int64_t cnt  = (int64_t) cflat.size();
-                const int64_t skip = seq_flat_dense[seq_id]
-                    ? std::max<int64_t>(0, (int64_t) pm - (int64_t) seq_flat_base[seq_id])
-                    : ((pm <= pflat.front()) ? 0 : (int64_t) (std::lower_bound(pflat.begin(), pflat.end(), pm) - pflat.begin()));
-                const int64_t rem_cnt = std::max<int64_t>(0, cnt - skip);
-                const int64_t w_tot   = std::min<int64_t>(end - dst, (int64_t) slice.sink_local_window);
-                if (rem_cnt > w_tot) {
-                    const int64_t n_sinks = std::clamp<int64_t>((int64_t) slice.n_sinks, 0, w_tot / 2);
-                    const int64_t n_local = w_tot - n_sinks;
-                    if (n_sinks > 0) {
-                        std::memcpy(dst, cflat.data() + skip, (size_t) n_sinks * sizeof(int32_t));
-                        dst += n_sinks;
-                    }
-                    if (n_local > 0) {
-                        std::memcpy(dst, cflat.data() + (cnt - n_local), (size_t) n_local * sizeof(int32_t));
-                        dst += n_local;
-                    }
-                } else if (rem_cnt > 0) {
-                    const int64_t n_cp = std::min<int64_t>(end - dst, rem_cnt);
-                    std::memcpy(dst, cflat.data() + skip, (size_t) n_cp * sizeof(int32_t));
-                    dst += n_cp;
-                }
-            }
-            std::fill(dst, end, -1);
-            return {};
-        }
-
+        // Multi-sequence union slice (e.g. after clone_slot / copy_prefix_to + mixed unequal-seq ubatch):
+        // ALWAYS deduplicate shared cells via bitset union so shared prefix cells are never emitted twice
+        // and total cells never overflow n_per_seq = GGML_PAD(min(sum(sn), used_max_p1)) (#1237 / #1239)!
         for (uint32_t w = 0; w < n_words; ++w) {
             uint64_t word = 0;
             for (const llama_seq_id seq_id : slice.seq_ids) {
