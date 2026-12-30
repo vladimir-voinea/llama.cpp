@@ -456,14 +456,18 @@ struct common_params_speculative {
             return base;
         }
         if (has_dflash()) {
-            const int32_t c1 = env_int_clamped("LLAMA_SPEC_DFLASH_C1", std::min<int32_t>(base, 7), 0, 15);
-            const int32_t c2 = env_int_clamped("LLAMA_SPEC_DFLASH_C2", std::min<int32_t>(base, 7), 0, 15);
-            const int32_t c4 = env_int_clamped("LLAMA_SPEC_DFLASH_C4", std::min<int32_t>(base, 7), 0, 15);
-            const int32_t c8 = env_int_clamped("LLAMA_SPEC_DFLASH_C8", std::min<int32_t>(base, 3), 0, 15);
-            if (c <= 1) return c1;
-            if (c == 2) return c2;
-            if (c <= 4) return c4;
-            return c8;
+            const int32_t c1  = env_int_clamped("LLAMA_SPEC_DFLASH_C1",  std::min<int32_t>(base, 7), 0, 15);
+            const int32_t c2  = env_int_clamped("LLAMA_SPEC_DFLASH_C2",  std::min<int32_t>(base, 7), 0, 15);
+            const int32_t c4  = env_int_clamped("LLAMA_SPEC_DFLASH_C4",  std::min<int32_t>(base, 7), 0, 15);
+            const int32_t c8  = env_int_clamped("LLAMA_SPEC_DFLASH_C8",  std::min<int32_t>(base, 3), 0, 15);
+            const int32_t c16 = env_int_clamped("LLAMA_SPEC_DFLASH_C16", base,                       0, 15);
+            const int32_t c24 = env_int_clamped("LLAMA_SPEC_DFLASH_C24", base,                       0, 15);
+            if (c <= 1)  return c1;
+            if (c == 2)  return c2;
+            if (c <= 4)  return c4;
+            if (c <= 8)  return c8;
+            if (c <= 16) return c16;
+            return c24;
         }
         const int32_t c1 = env_int_clamped("LLAMA_SPEC_MTP_C1", std::min<int32_t>(base, 2), 0, 8);
         const int32_t c2 = env_int_clamped("LLAMA_SPEC_MTP_C2", std::min<int32_t>(base, 2), 0, 8);
@@ -496,7 +500,15 @@ struct common_params_speculative {
         if (!adaptive_spec_enabled()) {
             return base;
         }
-        return std::max({ base, adaptive_neural_for_c(1), adaptive_neural_for_c(2), adaptive_neural_for_c(4), adaptive_neural_for_c(8) });
+        return std::max({
+            base,
+            adaptive_neural_for_c(1),
+            adaptive_neural_for_c(2),
+            adaptive_neural_for_c(4),
+            adaptive_neural_for_c(8),
+            adaptive_neural_for_c(16),
+            adaptive_neural_for_c(24),
+        });
     }
 
     int32_t adaptive_max_mtp() const {
