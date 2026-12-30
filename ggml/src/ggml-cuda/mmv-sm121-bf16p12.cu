@@ -1443,10 +1443,15 @@ static __global__ void k_draft_q4_g64_gemv(
         acc[j] = 0.0f;
     }
 
-    if constexpr (MAX_COLS <= 4) {
-        // Keep unroll=2 for low-M (M<=4) to hide LPDDR5X latency without spilling registers at M=8..16
-    }
+    constexpr int UNROLL_C = (MAX_COLS == 1) ? 4 : ((MAX_COLS <= 4) ? 2 : 1);
+#pragma unroll UNROLL_C
     for (int c = 0; c < nkb; ++c) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 1210
+        if (c + 2 < nkb && lane == 0) {
+            const void * pf_ptr = &q_row[(c + 2) << 5];
+            asm volatile("cp.async.bulk.prefetch.L2.global [%0], 128;\n" :: "l"(pf_ptr));
+        }
+#endif
         const uint32_t qw   = __ldg(&q_row[(c << 5) + lane]);
         const float2   szf  = __half22float2(__ldg(&sz_row[(c << 2) + grp_in_chunk]));
         const float    s    = szf.x;
@@ -1946,8 +1951,9 @@ static void launch_draft_q4_gemv(
         const T_y * y, T_dst * dst,
         int ncols_dst, int64_t stride_y, int64_t stride_dst,
         cudaStream_t stream) {
+    static const int tc_min_m = env_int("SM121_DRAFT_Q4_TC_MIN_M", 2);
     if constexpr (std::is_same_v<T_y, half>) {
-        if (ncols_dst >= 2 && ncols_dst <= 16 && e.N >= 3072) {
+        if (ncols_dst >= tc_min_m && ncols_dst <= 16 && e.N >= 3072) {
             const dim3 block32(32, 8, 1);
             const dim3 grid32((unsigned int)((e.N + 31) / 32), 1, 1);
             if (ncols_dst <= 8) {
@@ -2265,9 +2271,10 @@ bool ggml_cuda_sm121_bf16p12_try_mul_mat(
             }
         }
         if (ready) {
+            static const int dq4_tc_min_m = env_int("SM121_DRAFT_Q4_TC_MIN_M", 2);
             cudaStreamCaptureStatus cap_q4 = cudaStreamCaptureStatusNone;
             const bool is_cap_q4 = (cudaStreamIsCapturing(ctx.stream(), &cap_q4) != cudaSuccess || cap_q4 != cudaStreamCaptureStatusNone);
-            uint16_t * y_scr = (src1->type == GGML_TYPE_F32 && M >= 2 && M <= 16 && N >= 3072)
+            uint16_t * y_scr = (src1->type == GGML_TYPE_F32 && M >= dq4_tc_min_m && M <= 16 && N >= 3072)
                 ? cache.ensure_y_scratch(ctx.device, is_cap_q4)
                 : nullptr;
             if (y_scr != nullptr && size_t(M) * size_t(K) <= sm121_cache_state::Y_SCRATCH_ELEMS) {

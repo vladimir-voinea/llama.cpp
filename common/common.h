@@ -426,11 +426,48 @@ struct common_params_speculative {
         return synth_len != -1.0 || !synth_rates.empty();
     }
 
+    static int32_t env_int_clamped(const char * name, int32_t def_val, int32_t lo, int32_t hi) {
+        if (const char * e = std::getenv(name); e && e[0]) {
+            return std::clamp<int32_t>(std::atoi(e), lo, hi);
+        }
+        return def_val;
+    }
+
+    bool adaptive_mtp_enabled() const {
+        const bool has_mtp = std::find(types.begin(), types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != types.end();
+        return has_mtp && draft.n_max > 0 && env_int_clamped("LLAMA_SPEC_ADAPTIVE", 1, 0, 1) != 0;
+    }
+
+    int32_t adaptive_max_mtp() const {
+        const int32_t base = std::max(0, draft.n_max);
+        if (!adaptive_mtp_enabled()) {
+            return base;
+        }
+        const int32_t c1 = env_int_clamped("LLAMA_SPEC_MTP_C1", std::max<int32_t>(base, 3), 0, 8);
+        const int32_t c2 = env_int_clamped("LLAMA_SPEC_MTP_C2", std::min<int32_t>(base, 2), 0, 8);
+        const int32_t c4 = env_int_clamped("LLAMA_SPEC_MTP_C4", std::min<int32_t>(base, 2), 0, 8);
+        const int32_t c8 = env_int_clamped("LLAMA_SPEC_MTP_C8", std::min<int32_t>(base, 1), 0, 8);
+        return std::max({ base, c1, c2, c4, c8 });
+    }
+
+    int32_t adaptive_max_draft() const {
+        int32_t m = adaptive_max_mtp();
+        if (adaptive_mtp_enabled()) {
+            const int32_t s1 = env_int_clamped("LLAMA_SPEC_SUFFIX_C1", 10, 0, 16);
+            const int32_t s2 = env_int_clamped("LLAMA_SPEC_SUFFIX_C2", 2,  0, 16);
+            const int32_t s4 = env_int_clamped("LLAMA_SPEC_SUFFIX_C4", 0,  0, 16);
+            m = std::max({ m, s1, s2, s4 });
+        }
+        return m;
+    }
+
     uint32_t need_n_rs_seq() const {
         uint32_t n = 0u;
         for (auto t : types) {
             switch (t) {
                 case COMMON_SPECULATIVE_TYPE_DRAFT_MTP:
+                    n = std::max(n, (uint32_t) adaptive_max_draft());
+                    break;
                 case COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3:
                 case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH:
                 case COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK:

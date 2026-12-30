@@ -5839,7 +5839,8 @@ private:
         }
 
         auto enqueue_generating_slots = [&]() {
-            // determine which slots are generating and drafting
+            // Pass 1 (O(n_parallel)): collect all generating slots co-batched in this exact tick
+            // so adaptive draft horizons respond in O(1) mid-stream on every 1 <-> 2 <-> 4 <-> 8 transition!
             iterate(slots, [&](server_slot & slot) {
                 if (slot.state != SLOT_STATE_GENERATING || slot.task->type == SERVER_TASK_TYPE_TTS || slot.task->type == SERVER_TASK_TYPE_REALTIME) {
                     return;
@@ -5857,8 +5858,57 @@ private:
                 }
 
                 generating.push_back(&slot);
+            });
 
-                if (spec) {
+            if (spec && !generating.empty()) {
+                const bool adaptive_spec = params_base.speculative.adaptive_mtp_enabled();
+                const int32_t base_mtp   = std::max<int32_t>(0, params_base.speculative.draft.n_max);
+                static const int32_t env_mtp_c1 = common_params_speculative::env_int_clamped("LLAMA_SPEC_MTP_C1", std::max<int32_t>(base_mtp, 3), 0, 8);
+                static const int32_t env_mtp_c2 = common_params_speculative::env_int_clamped("LLAMA_SPEC_MTP_C2", std::min<int32_t>(base_mtp, 2), 0, 8);
+                static const int32_t env_mtp_c4 = common_params_speculative::env_int_clamped("LLAMA_SPEC_MTP_C4", std::min<int32_t>(base_mtp, 2), 0, 8);
+                static const int32_t env_mtp_c8 = common_params_speculative::env_int_clamped("LLAMA_SPEC_MTP_C8", std::min<int32_t>(base_mtp, 1), 0, 8);
+                static const int32_t env_sfx_c1 = common_params_speculative::env_int_clamped("LLAMA_SPEC_SUFFIX_C1", 10, 0, 16);
+                static const int32_t env_sfx_c2 = common_params_speculative::env_int_clamped("LLAMA_SPEC_SUFFIX_C2", 2,  0, 16);
+                static const int32_t env_sfx_c4 = common_params_speculative::env_int_clamped("LLAMA_SPEC_SUFFIX_C4", 0,  0, 16);
+
+                const int32_t n_gen_tick    = (int32_t) generating.size();
+                const int32_t n_active_tick = n_gen_tick + (has_pre_any ? 1 : 0);
+
+                int32_t tick_mtp_max = -1;
+                int32_t tick_sfx_max = 0;
+                if (adaptive_spec) {
+                    if (n_active_tick <= 1 && !has_pre_any) {
+                        tick_mtp_max = env_mtp_c1;
+                        tick_sfx_max = env_sfx_c1;
+                    } else if (n_active_tick == 2 && !has_pre_any) {
+                        tick_mtp_max = env_mtp_c2;
+                        tick_sfx_max = env_sfx_c2;
+                    } else if (n_active_tick <= 4) {
+                        tick_mtp_max = env_mtp_c4;
+                        tick_sfx_max = has_pre_any ? 0 : env_sfx_c4;
+                    } else {
+                        tick_mtp_max = env_mtp_c8;
+                        tick_sfx_max = 0;
+                    }
+                    // When >=2 slots are co-batched in a hybrid/recurrent equal_seqs ubatch, require equal draft lengths
+                    // across all slots so split_equal never splits the verify pass into 2 ubatches.
+                    if (n_gen_tick >= 2) {
+                        if (tick_sfx_max != tick_mtp_max || tick_mtp_max <= 0) {
+                            tick_sfx_max = 0;
+                        } else {
+                            for (const server_slot * s_chk : generating) {
+                                if (!s_chk->spec_draft.empty() || s_chk->get_n_draft_max() < tick_mtp_max) {
+                                    tick_sfx_max = 0;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                const bool needs_prompt_copy = common_speculative_needs_prompt(spec.get());
+
+                iterate(generating, [&](server_slot & slot) {
                     common_speculative_get_draft_params(spec.get(), slot.id).drafting = false;
 
                     const bool use_ckpt_tgt = ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
@@ -5889,33 +5939,40 @@ private:
                                 slot.spec_ckpt.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
                             }
 
-                            if (common_speculative_needs_prompt(spec.get())) {
+                            if (needs_prompt_copy) {
                                 slot.spec_prompt = slot.prompt.tokens.get_text_tokens();
                             } else {
                                 slot.spec_prompt.clear();
                             }
 
                             const bool spec_reject = slot.use_spec_rejection();
+                            const int32_t eff_mtp = tick_mtp_max >= 0 ? std::min<int32_t>(n_draft_max, tick_mtp_max) : n_draft_max;
+                            const int32_t eff_sfx = std::min<int32_t>(n_draft_max, tick_sfx_max);
 
                             common_speculative_get_draft_params(spec.get(), slot.id) = {
-                                /* .drafting = */ true,
-                                /* .n_max    = */ n_draft_max,
-                                /* .pos0     = */ slot.prompt.tokens.pos_next(),
-                                /* .id_last  = */ slot.sampled,
-                                /* .prompt   = */ &slot.spec_prompt,
-                                /* .result   = */ &slot.spec_draft,
-                                /* .result_q = */ spec_reject ? &slot.spec_draft_q : nullptr,
-                                /* .temp     = */ slot.task->params.sampling.temp,
-                                /* .seed     = */ slot.task->params.sampling.seed,
-                                /* .top_p    = */ slot.task->params.sampling.top_p,
-                                /* .min_p    = */ slot.task->params.sampling.min_p,
+                                /* .drafting         = */ (eff_mtp > 0 || eff_sfx > 0),
+                                /* .n_max            = */ eff_mtp,
+                                /* .pos0             = */ slot.prompt.tokens.pos_next(),
+                                /* .id_last          = */ slot.sampled,
+                                /* .prompt           = */ &slot.spec_prompt,
+                                /* .result           = */ &slot.spec_draft,
+                                /* .result_q         = */ spec_reject ? &slot.spec_draft_q : nullptr,
+                                /* .temp             = */ slot.task->params.sampling.temp,
+                                /* .seed             = */ slot.task->params.sampling.seed,
+                                /* .top_p            = */ slot.task->params.sampling.top_p,
+                                /* .min_p            = */ slot.task->params.sampling.min_p,
+                                /* .n_max_lookup     = */ eff_sfx,
+                                /* .lookup_exact_len = */ (n_gen_tick >= 2),
+                                /* .prompt_live      = */ &slot.prompt.tokens.get_tokens_raw(),
                             };
 
-                            drafting.push_back(&slot);
+                            if (eff_mtp > 0 || eff_sfx > 0) {
+                                drafting.push_back(&slot);
+                            }
                         }
                     }
-                }
-            });
+                });
+            }
 
             // generate the actual drafts (if any)
             if (!drafting.empty()) {

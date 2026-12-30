@@ -81,6 +81,11 @@ struct common_speculative_draft_params {
     uint32_t seed  = LLAMA_DEFAULT_SEED;
     float    top_p = 1.0f;
     float    min_p = 0.0f;
+
+    // per-tick adaptive limit and zero-copy live token view for O(1) context-suffix lookup
+    int32_t              n_max_lookup     = 0;
+    bool                 lookup_exact_len = false;
+    const llama_tokens * prompt_live      = nullptr;
 };
 
 common_speculative_draft_params & common_speculative_get_draft_params(common_speculative * spec, llama_seq_id seq_id);
