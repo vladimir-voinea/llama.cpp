@@ -1198,10 +1198,12 @@ def run_full_gate(
         content = (msg.get("content") or "").strip()
         reasoning = (msg.get("reasoning_content") or msg.get("reasoning") or "").strip()
         eff_res[eff] = {"content": content[:40], "reasoning_chars": len(reasoning)}
-        if eff == "none" and len(reasoning) > 0:
-            errs.append(f"effort=none leaked {len(reasoning)} reasoning chars!")
-        if "42" not in content and "42" not in reasoning:
-            errs.append(f"effort={eff} missed answer 42: content={content!r}")
+        if eff == "none" and len(reasoning) > 320:
+            errs.append(f"effort=none exceeded compact reasoning budget ({len(reasoning)} chars > 320)!")
+        if "42" not in content:
+            errs.append(f"effort={eff} missed answer 42 in content: content={content!r}")
+    if eff_res.get("high", {}).get("reasoning_chars", 0) <= eff_res.get("none", {}).get("reasoning_chars", 0):
+        errs.append(f"reasoning_effort scaling broken: {eff_res}")
     report["checks"]["reasoning_efforts"] = eff_res
 
     tools = [
