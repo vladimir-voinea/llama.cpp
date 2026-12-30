@@ -77,20 +77,48 @@ static std::vector<llama_token> server_accept_replay(
         common_sampler * smpl,
         llama_context * ctx,
         const std::vector<int32_t> & idxs,
-        const llama_tokens & draft) {
+        const llama_tokens & draft,
+        std::vector<float> * out_probs = nullptr) {
+    if (out_probs) {
+        out_probs->clear();
+        out_probs->reserve(idxs.size());
+    }
     GGML_ASSERT(idxs.size() == draft.size() + 1);
 
     std::vector<llama_token> result;
     result.reserve(idxs.size());
 
+    auto push_prob_for = [&](llama_token tok_id) {
+        if (!out_probs) {
+            return;
+        }
+        const auto * cur_p = common_sampler_get_candidates(smpl, false);
+        float p_id = 0.0f;
+        if (cur_p) {
+            if (cur_p->selected >= 0 && (size_t) cur_p->selected < cur_p->size && cur_p->data[cur_p->selected].id == tok_id) {
+                p_id = cur_p->data[cur_p->selected].p;
+            } else {
+                for (size_t k = 0; k < cur_p->size; ++k) {
+                    if (cur_p->data[k].id == tok_id) {
+                        p_id = cur_p->data[k].p;
+                        break;
+                    }
+                }
+            }
+        }
+        out_probs->push_back(p_id);
+    };
+
     for (size_t i = 0; i < draft.size(); ++i) {
         // the token is discarded - the call is what advances the sampler over this position
         common_sampler_sample(smpl, ctx, idxs[i]);
+        push_prob_for(draft[i]);
         common_sampler_accept(smpl, draft[i], true);
         result.push_back(draft[i]);
     }
 
     const llama_token id = common_sampler_sample(smpl, ctx, idxs[draft.size()]);
+    push_prob_for(id);
     common_sampler_accept(smpl, id, true);
     result.push_back(id);
 
@@ -7526,7 +7554,7 @@ private:
                                 slot.smpl.get(), slot.ctx_tgt, jb.spec_i_batch, slot.spec_draft,
                                 synth_probs, slot.spec_synth_rng, slot.spec_is_replay);
                     } else if (slot.spec_is_replay) {
-                        jb.accepted = server_accept_replay(slot.smpl.get(), slot.ctx_tgt, jb.spec_i_batch, slot.spec_draft);
+                        jb.accepted = server_accept_replay(slot.smpl.get(), slot.ctx_tgt, jb.spec_i_batch, slot.spec_draft, p_out_probs);
                     } else if (use_rejection) {
                         jb.accepted = common_sampler_sample_and_accept_n_rejection(slot.smpl.get(), slot.ctx_tgt, jb.spec_i_batch, slot.spec_draft, slot.spec_draft_q, false, p_out_probs);
                     } else {
@@ -7578,7 +7606,7 @@ private:
                                 slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft,
                                 synth_probs, slot.spec_synth_rng, slot.spec_is_replay);
                     } else if (slot.spec_is_replay) {
-                        accepted = server_accept_replay(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft);
+                        accepted = server_accept_replay(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft, p_out_probs);
                     } else if (use_rejection) {
                         accepted = common_sampler_sample_and_accept_n_rejection(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft, slot.spec_draft_q, false, p_out_probs);
                     } else {

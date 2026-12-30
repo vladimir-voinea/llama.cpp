@@ -466,12 +466,12 @@ struct common_params_speculative {
         for (auto t : types) {
             switch (t) {
                 case COMMON_SPECULATIVE_TYPE_DRAFT_MTP:
+                case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH:
+                case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2:
                     n = std::max(n, (uint32_t) adaptive_max_draft());
                     break;
                 case COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3:
-                case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH:
                 case COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK:
-                case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2:
                 case COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR:
                     n = std::max(n, (uint32_t) std::max(0, draft.n_max));
                     break;

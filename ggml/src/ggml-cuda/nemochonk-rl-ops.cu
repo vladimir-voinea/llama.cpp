@@ -1581,6 +1581,16 @@ static __device__ __forceinline__ uint32_t rl_e8m0_to_bf16x2_half_bits(uint8_t x
 // Grouped MXFP4 Forward: BM=64, BN=64, BK=128 (20.5 KB SMEM -> 4 blocks/SM on GB10!),
 // 16-thread/row coalesced uint32_t raw loads (68B/row -> ZERO byte-by-byte LDG.E.U8!),
 // 15-bit Split-BF16 X (sXhi/sXlo, dual fragXhi/fragXlo -> zero WAW stalls!), pure-register BF16 HMUL2, 2 acc frags (0 spills!).
+static inline bool nb_mxfp4_q8_act_enabled() {
+    static int en = -1;
+    if (en < 0) {
+        const char * e = std::getenv("NB_MXFP4_Q8_ACT");
+        en = (e && e[0] == '0') ? 0 : 1;
+    }
+    return en != 0 && ggml_cuda_rl_exact_k_mode() != 1;
+}
+
+template <bool Q8_ACT = false>
 __launch_bounds__(256, 3)
 static __global__ void k_nb_mxfp4_grouped_fwd_wmma(
         const uint8_t          * __restrict__ W_bytes,
@@ -1695,20 +1705,40 @@ static __global__ void k_nb_mxfp4_grouped_fwd_wmma(
                 const int xrow = (x_tok < tile.cnt) ? s_xrow[x_tok] : -1;
                 __nv_bfloat162 * shi2 = reinterpret_cast<__nv_bfloat162 *>(&sm.tile.sXhi[x_tok][x_koff]);
                 __nv_bfloat162 * slo2 = reinterpret_cast<__nv_bfloat162 *>(&sm.tile.sXlo[x_tok][x_koff]);
+                float4 v0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                float4 v1 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
                 if (xrow >= 0 && gk < K) {
                     const float * xp = X_f32 + size_t(xrow) * K + gk;
-#pragma unroll
-                    for (int c = 0; c < 2; ++c) {
-                        const float4 v = __ldg(reinterpret_cast<const float4 *>(xp + c * 4));
-                        const __nv_bfloat162 h0 = __floats2bfloat162_rn(v.x, v.y);
-                        const __nv_bfloat162 h1 = __floats2bfloat162_rn(v.z, v.w);
-                        const float2 f0 = __bfloat1622float2(h0);
-                        const float2 f1 = __bfloat1622float2(h1);
-                        shi2[2 * c + 0] = h0;
-                        shi2[2 * c + 1] = h1;
-                        slo2[2 * c + 0] = __floats2bfloat162_rn(v.x - f0.x, v.y - f0.y);
-                        slo2[2 * c + 1] = __floats2bfloat162_rn(v.z - f1.x, v.w - f1.y);
+                    v0 = __ldg(reinterpret_cast<const float4 *>(xp + 0));
+                    v1 = __ldg(reinterpret_cast<const float4 *>(xp + 4));
+                }
+                if constexpr (Q8_ACT) {
+                    float amax = fmaxf(fmaxf(fabsf(v0.x), fabsf(v0.y)), fmaxf(fabsf(v0.z), fabsf(v0.w)));
+                    amax = fmaxf(amax, fmaxf(fmaxf(fabsf(v1.x), fabsf(v1.y)), fmaxf(fabsf(v1.z), fabsf(v1.w))));
+                    amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1));
+                    amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 2));
+                    if (amax > 0.0f) {
+                        const float d = amax * (1.0f / 127.0f);
+                        v0.x = d * roundf(v0.x / d); v0.y = d * roundf(v0.y / d);
+                        v0.z = d * roundf(v0.z / d); v0.w = d * roundf(v0.w / d);
+                        v1.x = d * roundf(v1.x / d); v1.y = d * roundf(v1.y / d);
+                        v1.z = d * roundf(v1.z / d); v1.w = d * roundf(v1.w / d);
                     }
+                }
+                if (xrow >= 0 && gk < K) {
+                    const __nv_bfloat162 h00 = __floats2bfloat162_rn(v0.x, v0.y);
+                    const __nv_bfloat162 h01 = __floats2bfloat162_rn(v0.z, v0.w);
+                    const __nv_bfloat162 h10 = __floats2bfloat162_rn(v1.x, v1.y);
+                    const __nv_bfloat162 h11 = __floats2bfloat162_rn(v1.z, v1.w);
+                    const float2 f00 = __bfloat1622float2(h00);
+                    const float2 f01 = __bfloat1622float2(h01);
+                    const float2 f10 = __bfloat1622float2(h10);
+                    const float2 f11 = __bfloat1622float2(h11);
+                    shi2[0] = h00; shi2[1] = h01; shi2[2] = h10; shi2[3] = h11;
+                    slo2[0] = __floats2bfloat162_rn(v0.x - f00.x, v0.y - f00.y);
+                    slo2[1] = __floats2bfloat162_rn(v0.z - f01.x, v0.w - f01.y);
+                    slo2[2] = __floats2bfloat162_rn(v1.x - f10.x, v1.y - f10.y);
+                    slo2[3] = __floats2bfloat162_rn(v1.z - f11.x, v1.w - f11.y);
                 } else {
                     const __nv_bfloat162 bz2 = __floats2bfloat162_rn(0.0f, 0.0f);
 #pragma unroll
@@ -1765,20 +1795,40 @@ static __global__ void k_nb_mxfp4_grouped_fwd_wmma(
                 const int xrow = (tok < tile.cnt) ? s_xrow[tok] : -1;
                 __nv_bfloat162 * shi2 = reinterpret_cast<__nv_bfloat162 *>(&sm.tile.sXhi[x_tok][x_koff]);
                 __nv_bfloat162 * slo2 = reinterpret_cast<__nv_bfloat162 *>(&sm.tile.sXlo[x_tok][x_koff]);
+                float4 v0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                float4 v1 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
                 if (xrow >= 0 && gk < K) {
                     const float * xp = X_f32 + size_t(xrow) * K + gk;
-#pragma unroll
-                    for (int c = 0; c < 2; ++c) {
-                        const float4 v = __ldg(reinterpret_cast<const float4 *>(xp + c * 4));
-                        const __nv_bfloat162 h0 = __floats2bfloat162_rn(v.x, v.y);
-                        const __nv_bfloat162 h1 = __floats2bfloat162_rn(v.z, v.w);
-                        const float2 f0 = __bfloat1622float2(h0);
-                        const float2 f1 = __bfloat1622float2(h1);
-                        shi2[2 * c + 0] = h0;
-                        shi2[2 * c + 1] = h1;
-                        slo2[2 * c + 0] = __floats2bfloat162_rn(v.x - f0.x, v.y - f0.y);
-                        slo2[2 * c + 1] = __floats2bfloat162_rn(v.z - f1.x, v.w - f1.y);
+                    v0 = __ldg(reinterpret_cast<const float4 *>(xp + 0));
+                    v1 = __ldg(reinterpret_cast<const float4 *>(xp + 4));
+                }
+                if constexpr (Q8_ACT) {
+                    float amax = fmaxf(fmaxf(fabsf(v0.x), fabsf(v0.y)), fmaxf(fabsf(v0.z), fabsf(v0.w)));
+                    amax = fmaxf(amax, fmaxf(fmaxf(fabsf(v1.x), fabsf(v1.y)), fmaxf(fabsf(v1.z), fabsf(v1.w))));
+                    amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1));
+                    amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 2));
+                    if (amax > 0.0f) {
+                        const float d = amax * (1.0f / 127.0f);
+                        v0.x = d * roundf(v0.x / d); v0.y = d * roundf(v0.y / d);
+                        v0.z = d * roundf(v0.z / d); v0.w = d * roundf(v0.w / d);
+                        v1.x = d * roundf(v1.x / d); v1.y = d * roundf(v1.y / d);
+                        v1.z = d * roundf(v1.z / d); v1.w = d * roundf(v1.w / d);
                     }
+                }
+                if (xrow >= 0 && gk < K) {
+                    const __nv_bfloat162 h00 = __floats2bfloat162_rn(v0.x, v0.y);
+                    const __nv_bfloat162 h01 = __floats2bfloat162_rn(v0.z, v0.w);
+                    const __nv_bfloat162 h10 = __floats2bfloat162_rn(v1.x, v1.y);
+                    const __nv_bfloat162 h11 = __floats2bfloat162_rn(v1.z, v1.w);
+                    const float2 f00 = __bfloat1622float2(h00);
+                    const float2 f01 = __bfloat1622float2(h01);
+                    const float2 f10 = __bfloat1622float2(h10);
+                    const float2 f11 = __bfloat1622float2(h11);
+                    shi2[0] = h00; shi2[1] = h01; shi2[2] = h10; shi2[3] = h11;
+                    slo2[0] = __floats2bfloat162_rn(v0.x - f00.x, v0.y - f00.y);
+                    slo2[1] = __floats2bfloat162_rn(v0.z - f01.x, v0.w - f01.y);
+                    slo2[2] = __floats2bfloat162_rn(v1.x - f10.x, v1.y - f10.y);
+                    slo2[3] = __floats2bfloat162_rn(v1.z - f11.x, v1.w - f11.y);
                 } else {
                     const __nv_bfloat162 bz2 = __floats2bfloat162_rn(0.0f, 0.0f);
 #pragma unroll
@@ -2841,12 +2891,19 @@ void nemochonk_moe_mxfp4_grouped_fwd(
         int K, int M, int n_in_slots, int n_used,
         size_t nb01, size_t nb02,
         bool X_is_permuted, bool Y_is_permuted,
-        cudaStream_t stream) {
+        cudaStream_t stream,
+        bool allow_q8_act) {
     if (M <= 0 || K <= 0 || max_tiles <= 0) return;
     const dim3 grid((unsigned int)((M + 63) / 64), (unsigned int)max_tiles, 1);
-    k_nb_mxfp4_grouped_fwd_wmma<<<grid, 256, 0, stream>>>(
-        reinterpret_cast<const uint8_t *>(W_mxfp4), X_f32, sorted_te, tiles, d_n_tiles,
-        Y_f32, K, M, n_in_slots, n_used, nb01, nb02, X_is_permuted, Y_is_permuted);
+    if (allow_q8_act && nb_mxfp4_q8_act_enabled()) {
+        k_nb_mxfp4_grouped_fwd_wmma<true><<<grid, 256, 0, stream>>>(
+            reinterpret_cast<const uint8_t *>(W_mxfp4), X_f32, sorted_te, tiles, d_n_tiles,
+            Y_f32, K, M, n_in_slots, n_used, nb01, nb02, X_is_permuted, Y_is_permuted);
+    } else {
+        k_nb_mxfp4_grouped_fwd_wmma<false><<<grid, 256, 0, stream>>>(
+            reinterpret_cast<const uint8_t *>(W_mxfp4), X_f32, sorted_te, tiles, d_n_tiles,
+            Y_f32, K, M, n_in_slots, n_used, nb01, nb02, X_is_permuted, Y_is_permuted);
+    }
 }
 
 void nemochonk_moe_mxfp4_grouped_bwd_dx(

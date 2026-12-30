@@ -5724,6 +5724,7 @@ struct nb_model_desc {
     uint64_t lora_version;
     const nb_layer_desc * layers;
     nb_mtp_rider_desc   * mtp;
+    int mqa_kv_f8_e4m3;
 };
 } // namespace
 
@@ -6022,6 +6023,7 @@ static bool build_nb_model_desc(
     out_desc.lora_version  = out_active_lora ? out_active_lora->version : 0;
     out_desc.layers        = layer_descs.data();
     out_desc.mtp           = nullptr;
+    out_desc.mqa_kv_f8_e4m3= 0;
     return true;
 }
 
@@ -6060,6 +6062,7 @@ bool llama_context::rl_baton_step(
         if (!build_nb_model_desc(model, loras.get(), cvec.get(), layer_descs, mdesc, active_lora, out->err, sizeof(out->err))) {
             return false;
         }
+        mdesc.mqa_kv_f8_e4m3 = (params_mem.type_k == GGML_TYPE_F8_E4M3) ? 1 : 0;
         nb_mtp_rider_desc mtp_desc{};
         llama_adapter_lora * dft_lora = nullptr;
         if (mtp_cfg && mtp_cfg->enable) {
@@ -6144,6 +6147,7 @@ bool llama_context::rl_baton_fd_check(
         if (!build_nb_model_desc(model, loras.get(), cvec.get(), layer_descs, mdesc, active_lora, out->err, sizeof(out->err))) {
             return false;
         }
+        mdesc.mqa_kv_f8_e4m3 = (params_mem.type_k == GGML_TYPE_F8_E4M3) ? 1 : 0;
         return fn_fd(backend, &mdesc, ep, leg_len, fd_eps, out);
     }
 
