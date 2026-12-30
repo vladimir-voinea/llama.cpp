@@ -1431,6 +1431,13 @@ private:
     int slots_n_diff = 0; // env: LLAMA_SERVER_SLOTS_N_DIFF
 
     int n_empty_consecutive = 0;
+    int32_t mixed_decode_streak = 0;
+    uint64_t gen_lora_rr_cursor = 0;
+    int32_t  gen_lora_streak    = 0;
+    uint64_t pre_lora_rr_cursor = 0;
+    int32_t  pre_lora_streak    = 0;
+    int32_t  incompat_pre_streak = 0;
+    bool     force_incompat_prefill_tick = false;
 
     // KV preemption: number of released slots, a paused request retries only after this changes
     uint64_t n_slot_release = 0;
@@ -5295,6 +5302,31 @@ private:
         }
     }
 
+    void iterate_from(std::vector<server_slot> & slots, int32_t start_idx, std::function<void(server_slot &, int32_t)> callback) {
+        const int32_t n = (int32_t) slots.size();
+        if (n <= 0) {
+            return;
+        }
+        const int32_t base = ((start_idx % n) + n) % n;
+        for (int pass = 0; pass < 2; ++pass) {
+            for (int32_t step = 0; step < n; ++step) {
+                const int32_t idx = (base + step) % n;
+                auto & slot = slots[idx];
+                const bool is_child = slot.is_processing() && slot.task->is_child();
+                if (is_child != (pass == 1)) {
+                    continue;
+                }
+                try {
+                    callback(slot, idx);
+                } catch (const std::exception & e) {
+                    SLT_ERR(slot, "got exception: %s\n", e.what());
+                    send_error(slot, std::string("got exception: ") + e.what(), ERROR_TYPE_SERVER);
+                    slot.release();
+                }
+            }
+        }
+    }
+
     void iterate(std::vector<server_slot *> & slots, std::function<void(server_slot &)> callback) {
         for (auto & slot : slots) {
             try {
@@ -5736,195 +5768,265 @@ private:
         std::vector<server_slot *> generating;
         std::vector<server_slot *> drafting;
 
+        bool has_gen_any = false;
         bool has_pre_any = false;
         iterate(slots, [&](server_slot & slot) {
             if (!slot.is_processing() || slot.task->type == SERVER_TASK_TYPE_TTS || slot.task->type == SERVER_TASK_TYPE_REALTIME) {
                 return;
             }
-            if (slot.task->type != SERVER_TASK_TYPE_TRANSCRIBE_RT &&
-                (slot.state == SLOT_STATE_STARTED || slot.state == SLOT_STATE_PROCESSING_PROMPT || slot.state == SLOT_STATE_PREEMPTED)) {
+            if (slot.state == SLOT_STATE_GENERATING) {
+                has_gen_any = true;
+            } else if (slot.task->type != SERVER_TASK_TYPE_TRANSCRIBE_RT &&
+                       (slot.state == SLOT_STATE_STARTED || slot.state == SLOT_STATE_PROCESSING_PROMPT || slot.state == SLOT_STATE_PREEMPTED)) {
                 has_pre_any = true;
             }
         });
 
-        // Pass 1 (O(n_parallel)): collect all generating slots co-batched in this exact tick
-        // so adaptive draft horizons respond in O(1) mid-stream on every 1 <-> 2 <-> 4 <-> 8 transition!
-        iterate(slots, [&](server_slot & slot) {
-            if (slot.state != SLOT_STATE_GENERATING || slot.task->type == SERVER_TASK_TYPE_TTS || slot.task->type == SERVER_TASK_TYPE_REALTIME) {
-                return;
+        // Decode-prioritized K:1 pure-tick interleaving + multi-LoRA round-robin fairness (#896):
+        // Avoids co-batching ~488 prompt tokens onto every speculative decode tick (which breaks CUDA Graph replay,
+        // triggers 504-row DFlash-2 feature extraction on every decode step, and stretches decode ticks to ~573 ms).
+        // Instead, runs K pure speculative decode ticks (N <= 64, 100% CUDA Graph replay, instant SSE) followed by
+        // 1 pure dense-MMA prefill micro-chunk tick (e.g. N = 512).
+        static const int32_t env_decode_prio_steps = []() -> int32_t {
+            if (const char * e = std::getenv("LLAMA_DECODE_PRIO_STEPS"); e && e[0]) {
+                return std::atoi(e);
             }
-
-            if (slot.audio_stream && !slot_audio_step(slot)) {
-                return; // waiting for audio, or the stream ended
+            return -1;
+        }();
+        static const int32_t env_mixed_prefill_chunk = []() -> int32_t {
+            if (const char * e = std::getenv("LLAMA_MIXED_PREFILL_CHUNK"); e && e[0]) {
+                return std::max<int32_t>(64, std::atoi(e));
             }
-
-            // check if we can batch this slot with the previous one
-            if (!slot_batched) {
-                slot_batched = &slot;
-            } else if (!slot_batched->can_batch_with(slot)) {
-                return;
+            return 512;
+        }();
+        static const int32_t env_lora_rr_quantum = []() -> int32_t {
+            if (const char * e = std::getenv("LLAMA_LORA_RR_QUANTUM"); e && e[0]) {
+                return std::max<int32_t>(1, std::atoi(e));
             }
+            return 8;
+        }();
+        const int32_t decode_prio_steps = (env_decode_prio_steps >= 0)
+            ? env_decode_prio_steps
+            : ((ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS || spec != nullptr) ? 5 : 0);
 
-            generating.push_back(&slot);
-        });
+        bool defer_generating = false;
+        bool block_prefill_this_tick = false;
+        if (force_incompat_prefill_tick && has_pre_any && params_base.cont_batching) {
+            force_incompat_prefill_tick = false;
+            defer_generating = true;
+        } else if (has_gen_any && has_pre_any && params_base.cont_batching && decode_prio_steps > 0) {
+            if (mixed_decode_streak < decode_prio_steps) {
+                ++mixed_decode_streak;
+                block_prefill_this_tick = true;
+            } else {
+                mixed_decode_streak = 0;
+                defer_generating = true;
+            }
+        } else {
+            mixed_decode_streak = 0;
+            force_incompat_prefill_tick = false;
+        }
 
-        if (spec && !generating.empty()) {
-            const bool adaptive_spec = params_base.speculative.adaptive_spec_enabled();
-            const int32_t n_gen_tick    = (int32_t) generating.size();
-            const int32_t n_active_tick = n_gen_tick + (has_pre_any ? 1 : 0);
+        auto enqueue_generating_slots = [&]() {
+            // Pass 1 (O(n_parallel)): collect all generating slots co-batched in this exact tick
+            // with round-robin multi-LoRA fairness (#896: zero order change when all slots share a LoRA,
+            // rotates after `env_lora_rr_quantum` ticks only when `!can_batch_with` skipped a generating slot).
+            bool skipped_incompat_gen = false;
+            int32_t first_incompat_gen_idx = -1;
+            const int32_t n_slots_tot = (int32_t) slots.size();
+            const int32_t rr_start = (n_slots_tot > 0) ? (int32_t)(gen_lora_rr_cursor % (uint64_t) n_slots_tot) : 0;
+            iterate_from(slots, rr_start, [&](server_slot & slot, int32_t slot_vec_idx) {
+                if (slot.state != SLOT_STATE_GENERATING || slot.task->type == SERVER_TASK_TYPE_TTS || slot.task->type == SERVER_TASK_TYPE_REALTIME) {
+                    return;
+                }
 
-            int32_t tick_dft_max = -1;
-            int32_t tick_sfx_max = 0;
-            if (adaptive_spec) {
-                tick_dft_max = params_base.speculative.adaptive_neural_for_c(n_active_tick);
-                tick_sfx_max = has_pre_any ? 0 : params_base.speculative.adaptive_suffix_for_c(n_active_tick);
+                if (slot.audio_stream && !slot_audio_step(slot)) {
+                    return; // waiting for audio, or the stream ended
+                }
 
-                // When >=2 slots are co-batched, require equal draft lengths across all slots so target
-                // equal_seqs ubatches and DFlash-2 uniform block sizes never split into multiple passes.
-                if (n_gen_tick >= 2) {
-                    int32_t min_slot_cap = tick_dft_max;
-                    bool any_replay = false;
-                    for (const server_slot * s_chk : generating) {
-                        if (!s_chk->spec_draft.empty()) {
-                            any_replay = true;
-                        }
-                        min_slot_cap = std::min<int32_t>(min_slot_cap, s_chk->get_n_draft_max());
+                // check if we can batch this slot with the previous one
+                if (!slot_batched) {
+                    slot_batched = &slot;
+                } else if (!slot_batched->can_batch_with(slot)) {
+                    skipped_incompat_gen = true;
+                    if (first_incompat_gen_idx < 0) {
+                        first_incompat_gen_idx = slot_vec_idx;
                     }
-                    tick_dft_max = std::max<int32_t>(0, min_slot_cap);
-                    if (any_replay || tick_sfx_max != tick_dft_max || tick_dft_max <= 0) {
-                        tick_sfx_max = 0;
-                    }
+                    return;
+                }
+
+                generating.push_back(&slot);
+            });
+            if (skipped_incompat_gen) {
+                if (++gen_lora_streak >= env_lora_rr_quantum && first_incompat_gen_idx >= 0) {
+                    gen_lora_rr_cursor = (uint64_t) first_incompat_gen_idx;
+                    gen_lora_streak = 0;
+                }
+            } else {
+                gen_lora_streak = 0;
+                if (generating.empty()) {
+                    gen_lora_rr_cursor = 0;
                 }
             }
 
-            const bool needs_prompt_copy = common_speculative_needs_prompt(spec.get());
+            if (spec && !generating.empty()) {
+                const bool adaptive_spec = params_base.speculative.adaptive_spec_enabled();
+                const bool co_prefill_this_tick = has_pre_any && !block_prefill_this_tick;
+                const int32_t n_gen_tick    = (int32_t) generating.size();
+                const int32_t n_active_tick = n_gen_tick + (co_prefill_this_tick ? 1 : 0);
 
-            iterate(generating, [&](server_slot & slot) {
-                common_speculative_get_draft_params(spec.get(), slot.id).drafting = false;
+                int32_t tick_dft_max = -1;
+                int32_t tick_sfx_max = 0;
+                if (adaptive_spec) {
+                    tick_dft_max = params_base.speculative.adaptive_neural_for_c(n_active_tick);
+                    tick_sfx_max = co_prefill_this_tick ? 0 : params_base.speculative.adaptive_suffix_for_c(n_active_tick);
 
-                const bool use_ckpt_tgt = ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
+                    // When >=2 slots are co-batched, require equal draft lengths across all slots so target
+                    // equal_seqs ubatches and DFlash-2 uniform block sizes never split into multiple passes.
+                    if (n_gen_tick >= 2) {
+                        int32_t min_slot_cap = tick_dft_max;
+                        bool any_replay = false;
+                        for (const server_slot * s_chk : generating) {
+                            if (!s_chk->spec_draft.empty()) {
+                                any_replay = true;
+                            }
+                            min_slot_cap = std::min<int32_t>(min_slot_cap, s_chk->get_n_draft_max());
+                        }
+                        tick_dft_max = std::max<int32_t>(0, min_slot_cap);
+                        if (any_replay || tick_sfx_max != tick_dft_max || tick_dft_max <= 0) {
+                            tick_sfx_max = 0;
+                        }
+                    }
+                }
+
+                const bool needs_prompt_copy = common_speculative_needs_prompt(spec.get());
+
+                iterate(generating, [&](server_slot & slot) {
+                    common_speculative_get_draft_params(spec.get(), slot.id).drafting = false;
+
+                    const bool use_ckpt_tgt = ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
+                    const bool use_ckpt_dft = ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
+
+                    const int n_draft_max = slot.get_n_draft_max();
+
+                    if (n_draft_max > 0) {
+                        GGML_ASSERT(slot.can_speculate());
+
+                        // stale candidates: a replay never reads them, a new draft refills them
+                        slot.spec_draft_q.clear();
+
+                        if (!slot.spec_draft.empty()) {
+                            // we have a previous (partial) draft to reuse
+                            if (use_ckpt_tgt) {
+                                GGML_ASSERT(!slot.spec_ckpt.empty());
+                            }
+                        } else {
+                            GGML_ASSERT(slot.spec_i_batch.empty());
+
+                            slot.spec_ckpt.update_pos(
+                                    slot.prompt.n_tokens(),
+                                    llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.id),
+                                    llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.id));
+
+                            if (use_ckpt_dft) {
+                                slot.spec_ckpt.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+                            }
+
+                            if (needs_prompt_copy) {
+                                slot.spec_prompt = slot.prompt.tokens.get_text_tokens();
+                            } else {
+                                slot.spec_prompt.clear();
+                            }
+
+                            const bool spec_reject = slot.use_spec_rejection();
+                            const int32_t eff_dft = tick_dft_max >= 0 ? std::min<int32_t>(n_draft_max, tick_dft_max) : n_draft_max;
+                            const int32_t eff_sfx = std::min<int32_t>(n_draft_max, tick_sfx_max);
+
+                            common_speculative_get_draft_params(spec.get(), slot.id) = {
+                                /* .drafting         = */ (eff_dft > 0 || eff_sfx > 0),
+                                /* .n_max            = */ eff_dft,
+                                /* .pos0             = */ slot.prompt.tokens.pos_next(),
+                                /* .id_last          = */ slot.sampled,
+                                /* .prompt           = */ &slot.spec_prompt,
+                                /* .result           = */ &slot.spec_draft,
+                                /* .result_q         = */ spec_reject ? &slot.spec_draft_q : nullptr,
+                                /* .temp             = */ slot.task->params.sampling.temp,
+                                /* .seed             = */ slot.task->params.sampling.seed,
+                                /* .n_max_lookup     = */ eff_sfx,
+                                /* .lookup_exact_len = */ (n_gen_tick >= 2),
+                                /* .prompt_live      = */ &slot.prompt.tokens.get_tokens_raw(),
+                            };
+
+                            if (eff_dft > 0 || eff_sfx > 0) {
+                                drafting.push_back(&slot);
+                            }
+                        }
+                    }
+                });
+            }
+
+            // generate the actual drafts (if any)
+            if (!drafting.empty()) {
+                queue_tasks.yield_to_queue([&]() {
+                    common_speculative_draft(spec.get());
+                });
+            }
+
+            // make checkpoints if needed
+            iterate(drafting, [&](server_slot & slot) {
+                auto & draft = slot.spec_draft;
+                auto & ckpt  = slot.spec_ckpt;
+
+                slot.stats.n_draft_tokens += draft.size();
+
+                // TODO: avoid restoring the draft context and re-evaluating the drafted tokens when not needed [TAG_SPEC_AVOID_DRAFT_REEVAL]
                 const bool use_ckpt_dft = ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
 
-                const int n_draft_max = slot.get_n_draft_max();
+                if (ctx_dft) {
+                    if (use_ckpt_dft) {
+                        GGML_ASSERT(ckpt.load_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
+                    }
 
-                if (n_draft_max > 0) {
-                    GGML_ASSERT(slot.can_speculate());
+                    const llama_pos rm_from = (!use_ckpt_dft && common_speculative_has_drafted_pos0(spec.get(), slot.id))
+                        ? (ckpt.pos_max + 2)
+                        : (ckpt.pos_max + 1);
+                    if (!llama_memory_seq_rm(llama_get_memory(ctx_dft), slot.id, rm_from, -1)) {
+                        GGML_ABORT("failed to remove sequence %d\n", slot.id);
+                    }
+                }
 
-                    // stale candidates: a replay never reads them, a new draft refills them
-                    slot.spec_draft_q.clear();
+                if (!draft.empty()) {
+                    const bool use_ckpt_tgt =
+                        ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
+                       (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && draft.size() > llama_n_rs_seq(ctx_tgt));
 
-                    if (!slot.spec_draft.empty()) {
-                        // we have a previous (partial) draft to reuse
-                        if (use_ckpt_tgt) {
-                            GGML_ASSERT(!slot.spec_ckpt.empty());
-                        }
-                    } else {
-                        GGML_ASSERT(slot.spec_i_batch.empty());
+                    const bool use_ckpt_dft =
+                       (ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && draft.size() > llama_n_rs_seq(ctx_dft));
 
-                        slot.spec_ckpt.update_pos(
-                                slot.prompt.n_tokens(),
-                                llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.id),
-                                llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.id));
+                    if (use_ckpt_tgt) {
+                        ckpt.update_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
 
-                        if (use_ckpt_dft) {
-                            slot.spec_ckpt.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
-                        }
+                        SLT_DBG(slot, "created speculative checkpoint (pos_min = %d, pos_max = %d, n_tokens = %d, size = %.3f MiB, draft = %.3f MiB)\n",
+                                ckpt.pos_min, ckpt.pos_max, slot.prompt.n_tokens(),
+                                (float) ckpt.size() / 1024 / 1024,
+                                (float) ckpt.data_dft.size() / 1024 / 1024);
+                    }
 
-                        if (needs_prompt_copy) {
-                            slot.spec_prompt = slot.prompt.tokens.get_text_tokens();
-                        } else {
-                            slot.spec_prompt.clear();
-                        }
-
-                        const bool spec_reject = slot.use_spec_rejection();
-                        const int32_t eff_dft = tick_dft_max >= 0 ? std::min<int32_t>(n_draft_max, tick_dft_max) : n_draft_max;
-                        const int32_t eff_sfx = std::min<int32_t>(n_draft_max, tick_sfx_max);
-
-                        common_speculative_get_draft_params(spec.get(), slot.id) = {
-                            /* .drafting         = */ (eff_dft > 0 || eff_sfx > 0),
-                            /* .n_max            = */ eff_dft,
-                            /* .pos0             = */ slot.prompt.tokens.pos_next(),
-                            /* .id_last          = */ slot.sampled,
-                            /* .prompt           = */ &slot.spec_prompt,
-                            /* .result           = */ &slot.spec_draft,
-                            /* .result_q         = */ spec_reject ? &slot.spec_draft_q : nullptr,
-                            /* .temp             = */ slot.task->params.sampling.temp,
-                            /* .seed             = */ slot.task->params.sampling.seed,
-                            /* .n_max_lookup     = */ eff_sfx,
-                            /* .lookup_exact_len = */ (n_gen_tick >= 2),
-                            /* .prompt_live      = */ &slot.prompt.tokens.get_tokens_raw(),
-                        };
-
-                        if (eff_dft > 0 || eff_sfx > 0) {
-                            drafting.push_back(&slot);
-                        }
+                    if (use_ckpt_dft) {
+                        ckpt.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
                     }
                 }
             });
-        }
 
-        // generate the actual drafts (if any)
-        if (!drafting.empty()) {
-            queue_tasks.yield_to_queue([&]() {
-                common_speculative_draft(spec.get());
+            // update the batch with the sampled/drafted tokens
+            iterate(generating, [&](server_slot & slot) {
+                slot.handle_last_sampled_token(batch);
             });
+        };
+
+        if (!defer_generating) {
+            enqueue_generating_slots();
         }
-
-        // make checkpoints if needed
-        iterate(drafting, [&](server_slot & slot) {
-            auto & draft = slot.spec_draft;
-            auto & ckpt  = slot.spec_ckpt;
-
-            slot.stats.n_draft_tokens += draft.size();
-
-            // TODO: avoid restoring the draft context and re-evaluating the drafted tokens when not needed [TAG_SPEC_AVOID_DRAFT_REEVAL]
-            const bool use_ckpt_dft = ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
-
-            if (ctx_dft) {
-                if (use_ckpt_dft) {
-                    GGML_ASSERT(ckpt.load_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
-                }
-
-                const llama_pos rm_from = (!use_ckpt_dft && common_speculative_has_drafted_pos0(spec.get(), slot.id))
-                    ? (ckpt.pos_max + 2)
-                    : (ckpt.pos_max + 1);
-                if (!llama_memory_seq_rm(llama_get_memory(ctx_dft), slot.id, rm_from, -1)) {
-                    GGML_ABORT("failed to remove sequence %d\n", slot.id);
-                }
-            }
-
-            if (!draft.empty()) {
-                const bool use_ckpt_tgt =
-                    ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
-                   (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && draft.size() > llama_n_rs_seq(ctx_tgt));
-
-                const bool use_ckpt_dft =
-                   (ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && draft.size() > llama_n_rs_seq(ctx_dft));
-
-                if (use_ckpt_tgt) {
-                    //const int64_t t_start = ggml_time_us();
-
-                    ckpt.update_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
-
-                    //const int64_t t_total = ggml_time_us() - t_start;
-                    //printf("checkpoint total: %f ms\n", t_total / 1000.0);
-
-                    SLT_DBG(slot, "created speculative checkpoint (pos_min = %d, pos_max = %d, n_tokens = %d, size = %.3f MiB, draft = %.3f MiB)\n",
-                            ckpt.pos_min, ckpt.pos_max, slot.prompt.n_tokens(),
-                            (float) ckpt.size() / 1024 / 1024,
-                            (float) ckpt.data_dft.size() / 1024 / 1024);
-                }
-
-                if (use_ckpt_dft) {
-                    ckpt.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
-                }
-            }
-        });
-
-        // update the batch with the sampled/drafted tokens
-        iterate(generating, [&](server_slot & slot) {
-            slot.handle_last_sampled_token(batch);
-        });
 
         // process in chunks of params.n_batch; when decode/speculative slots are already in `batch`
         // (batch.size() > 0), cap co-batched prompt tokens so the step remains a single ubatch
@@ -5935,20 +6037,32 @@ private:
             const char * e = std::getenv("LLAMA_COBATCH_PROMPT_MAX");
             return (e && std::atoi(e) > 0) ? std::atoi(e) : 512;
         }();
+        static const int32_t rl_interleave_chunk = []() -> int32_t {
+            if (const char * e = std::getenv("LLAMA_RL_PREFILL_CHUNK"); e && e[0]) {
+                return std::max<int32_t>(0, std::atoi(e));
+            }
+            return 0;
+        }();
         int32_t n_batch  = llama_n_batch(ctx_tgt);
         int32_t n_ubatch = llama_n_ubatch(ctx_tgt);
-        const int32_t n_batch_prompt_limit = (batch.size() > 0)
+        int32_t n_batch_prompt_limit = (batch.size() > 0)
             ? std::min(std::min(n_batch, n_ubatch), (int32_t) batch.size() + rl_cobatch_prompt_cap)
-            : n_batch;
+            : (defer_generating
+                ? std::min<int32_t>(std::min(n_batch, n_ubatch), (rl_interleave_chunk > 0) ? rl_interleave_chunk : env_mixed_prefill_chunk)
+                : n_batch);
 
         auto & alora_scale       = batch.alora_scale;
         auto & alora_disabled_id = batch.alora_disabled_id;
 
         // next, batch any pending prompts without exceeding n_batch_prompt_limit
-        if (params_base.cont_batching || batch.size() == 0) {
+        if (!block_prefill_this_tick && (params_base.cont_batching || batch.size() == 0)) {
             bool add_ok = true; // false means the batch is full, skip remaining slots
+            bool skipped_incompat_pre = false;
+            int32_t first_incompat_pre_idx = -1;
+            const int32_t n_slots_tot = (int32_t) slots.size();
+            const int32_t pre_rr_start = (n_slots_tot > 0) ? (int32_t)(pre_lora_rr_cursor % (uint64_t) n_slots_tot) : 0;
 
-            iterate(slots, [&](server_slot & slot) {
+            iterate_from(slots, pre_rr_start, [&](server_slot & slot, int32_t slot_vec_idx) {
                 if (!add_ok || batch.size() >= n_batch_prompt_limit) {
                     return; // batch is full, skip remaining slots
                 }
@@ -5959,6 +6073,13 @@ private:
 
                 // check if we can batch this slot with the previous one
                 if (slot_batched && !slot_batched->can_batch_with(slot)) {
+                    if (slot.task->type != SERVER_TASK_TYPE_TRANSCRIBE_RT &&
+                        (slot.state == SLOT_STATE_STARTED || slot.state == SLOT_STATE_PROCESSING_PROMPT || slot.state == SLOT_STATE_PREEMPTED)) {
+                        skipped_incompat_pre = true;
+                        if (first_incompat_pre_idx < 0) {
+                            first_incompat_pre_idx = slot_vec_idx;
+                        }
+                    }
                     return;
                 }
 
@@ -6685,6 +6806,30 @@ private:
                     slot_batched = &slot;
                 }
             });
+
+            if (skipped_incompat_pre && first_incompat_pre_idx >= 0) {
+                if (!generating.empty()) {
+                    if (++incompat_pre_streak >= env_lora_rr_quantum) {
+                        pre_lora_rr_cursor = (uint64_t) first_incompat_pre_idx;
+                        incompat_pre_streak = 0;
+                        force_incompat_prefill_tick = true;
+                    }
+                } else if (++pre_lora_streak >= 1) {
+                    pre_lora_rr_cursor = (uint64_t) first_incompat_pre_idx;
+                    pre_lora_streak = 0;
+                }
+            } else {
+                incompat_pre_streak = 0;
+                pre_lora_streak = 0;
+                if (!has_pre_any) {
+                    pre_lora_rr_cursor = 0;
+                }
+            }
+        }
+
+        if (defer_generating && batch.size() == 0) {
+            block_prefill_this_tick = true;
+            enqueue_generating_slots();
         }
     }
 
