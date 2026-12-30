@@ -166,13 +166,20 @@ struct llama_kv_rows_slice {
 
     // min position of the cells that are not masked by the SWA (-1 if all cells are kept)
     llama_pos p_min = -1;
+
+    // optional Sink+Local attention window for draft-only MTP contexts (0 = disabled / full exact context)
+    int32_t sink_local_window = 0;
+    int32_t n_sinks           = 0;
 };
 
 struct llama_kv_rows_dense_info {
-    bool         is_dense = false;
-    llama_seq_id seq_id   = -1;
-    llama_pos    base     = 0;
-    int64_t      count    = 0;
+    bool         is_dense      = false;
+    bool         is_sink_local = false;
+    llama_seq_id seq_id        = -1;
+    llama_pos    base          = 0;
+    int64_t      count         = 0;
+    llama_pos    local_base    = 0;
+    int64_t      local_count   = 0;
 };
 
 // meta information about KV cells that can be part of multiple sequences at the same time
@@ -202,11 +209,16 @@ public:
         for (uint32_t s = 0; s < LLAMA_MAX_SEQ; ++s) {
             seq_pos[s].clear();
             std::fill(seq_bits[s].begin(), seq_bits[s].end(), 0);
+            seq_cells_flat[s].clear();
+            seq_flat_base[s]  = 0;
+            seq_flat_dense[s] = true;
+            seq_flat_valid[s] = true;
         }
     }
 
     void copy_seq_from(const llama_kv_cells & src, llama_seq_id seq_id_src, llama_seq_id seq_id_dst) {
         reset();
+        seq_flat_valid[seq_id_dst] = false;
         if (src.used.empty() || src.seq_pos[seq_id_src].empty()) {
             return;
         }
@@ -284,6 +296,10 @@ public:
         for (uint32_t s = 0; s < LLAMA_MAX_SEQ; ++s) {
             seq_pos[s].clear();
             seq_bits[s].clear();
+            seq_cells_flat[s].clear();
+            seq_flat_base[s]  = 0;
+            seq_flat_dense[s] = true;
+            seq_flat_valid[s] = true;
         }
     }
 
@@ -615,6 +631,18 @@ public:
         assert(seq_id < LLAMA_MAX_SEQ);
 
         const auto & sp = seq_pos[seq_id];
+        if (sp.empty()) {
+            return 0;
+        }
+        ensure_seq_flat(seq_id);
+        if (seq_flat_dense[seq_id]) {
+            const int64_t cnt = (int64_t) seq_cells_flat[seq_id].size();
+            if (p_min <= seq_flat_base[seq_id]) {
+                return (uint32_t) cnt;
+            }
+            const int64_t skip = (int64_t) p_min - (int64_t) seq_flat_base[seq_id];
+            return (uint32_t) std::max<int64_t>(0, cnt - skip);
+        }
 
         return std::distance(sp.lower_bound({ p_min, 0 }), sp.end());
     }
@@ -636,39 +664,119 @@ public:
                 return {};
             }
 
-            const llama_pos base = sp.begin()->first;
-            const int64_t   cnt  = (int64_t) sp.size();
-            bool dense = base >= pm && int64_t(sp.rbegin()->first) - base + 1 == cnt;
-            if (dense) {
-                GGML_ASSERT(cnt <= n_per_seq);
-                std::fill(dst, dst + cnt, -1);
-                const auto & bits = seq_bits[seq_id];
-                const uint32_t nw = std::min<uint32_t>(n_words, (uint32_t) bits.size());
-                for (uint32_t w = 0; w < nw; ++w) {
-                    for (uint64_t b = bits[w]; b != 0; b &= b - 1) {
-                        const int32_t i = 64*w + ctz64(b);
-                        const int32_t j = pos[i] - base;
-                        if (j >= 0 && j < cnt && dst[j] < 0) {
-                            dst[j] = i;
-                        } else {
-                            dense = false;
-                        }
+            ensure_seq_flat(seq_id);
+            if (seq_flat_dense[seq_id]) {
+                const llama_pos base     = seq_flat_base[seq_id];
+                const int64_t   cnt      = (int64_t) seq_cells_flat[seq_id].size();
+                const llama_pos eff_base = (pm > base) ? pm : base;
+                const int64_t   skip     = (int64_t) eff_base - (int64_t) base;
+                const int64_t   rem_cnt  = std::max<int64_t>(0, cnt - skip);
+
+                if (slice.sink_local_window > 0 && rem_cnt > (int64_t) slice.sink_local_window) {
+                    const int64_t w_tot   = std::min<int64_t>(n_per_seq, (int64_t) slice.sink_local_window);
+                    const int64_t n_sinks = std::clamp<int64_t>((int64_t) slice.n_sinks, 0, w_tot / 2);
+                    const int64_t n_local = w_tot - n_sinks;
+                    if (n_sinks > 0) {
+                        std::memcpy(dst, seq_cells_flat[seq_id].data() + skip, (size_t) n_sinks * sizeof(int32_t));
                     }
-                }
-                if (dense) {
-                    if (cnt < n_per_seq) {
-                        std::fill(dst + cnt, end, -1);
+                    if (n_local > 0) {
+                        std::memcpy(dst + n_sinks, seq_cells_flat[seq_id].data() + (cnt - n_local), (size_t) n_local * sizeof(int32_t));
                     }
-                    return { true, seq_id, base, cnt };
+                    if (w_tot < n_per_seq) {
+                        std::fill(dst + w_tot, end, -1);
+                    }
+                    return { false, true, seq_id, eff_base, n_sinks, (llama_pos)(base + cnt - n_local), n_local };
                 }
+
+                GGML_ASSERT(rem_cnt <= n_per_seq);
+                if (rem_cnt > 0) {
+                    std::memcpy(dst, seq_cells_flat[seq_id].data() + skip, (size_t) rem_cnt * sizeof(int32_t));
+                }
+                if (rem_cnt < n_per_seq) {
+                    std::fill(dst + rem_cnt, end, -1);
+                }
+                return { true, false, seq_id, eff_base, rem_cnt, 0, 0 };
             }
 
-            // gaps and repeated positions can cancel out in the range check above
+            // Non-dense fallback (e.g. duplicate vision positions or position gaps)
             std::fill(dst, end, -1);
-            for (auto it = sp.lower_bound({ pm, 0 }); it != sp.end(); ++it) {
+            auto it_lo = sp.lower_bound({ pm, 0 });
+            if (slice.sink_local_window > 0) {
+                const int64_t rem_sp = std::distance(it_lo, sp.end());
+                const int64_t w_tot  = std::min<int64_t>(n_per_seq, (int64_t) slice.sink_local_window);
+                if (rem_sp > w_tot) {
+                    const int64_t n_sinks = std::clamp<int64_t>((int64_t) slice.n_sinks, 0, w_tot / 2);
+                    const int64_t n_local = w_tot - n_sinks;
+                    auto it = it_lo;
+                    for (int64_t k = 0; k < n_sinks && it != sp.end(); ++k, ++it) {
+                        *dst++ = (int32_t) it->second;
+                    }
+                    auto it_tail = std::prev(sp.end(), n_local);
+                    for (; it_tail != sp.end(); ++it_tail) {
+                        *dst++ = (int32_t) it_tail->second;
+                    }
+                    return {};
+                }
+            }
+            for (auto it = it_lo; it != sp.end(); ++it) {
                 GGML_ASSERT(dst < end);
                 *dst++ = it->second;
             }
+            return {};
+        }
+
+        if (slice.sink_local_window > 0) {
+            for (const llama_seq_id seq_id : slice.seq_ids) {
+                const auto & sp = seq_pos[seq_id];
+                if (sp.empty()) {
+                    continue;
+                }
+                ensure_seq_flat(seq_id);
+                if (seq_flat_dense[seq_id]) {
+                    const llama_pos base     = seq_flat_base[seq_id];
+                    const int64_t   cnt      = (int64_t) seq_cells_flat[seq_id].size();
+                    const llama_pos eff_base = (pm > base) ? pm : base;
+                    const int64_t   skip     = (int64_t) eff_base - (int64_t) base;
+                    const int64_t   rem_cnt  = std::max<int64_t>(0, cnt - skip);
+                    const int64_t   w_tot    = std::min<int64_t>(end - dst, (int64_t) slice.sink_local_window);
+                    if (rem_cnt > w_tot) {
+                        const int64_t n_sinks = std::clamp<int64_t>((int64_t) slice.n_sinks, 0, w_tot / 2);
+                        const int64_t n_local = w_tot - n_sinks;
+                        if (n_sinks > 0) {
+                            std::memcpy(dst, seq_cells_flat[seq_id].data() + skip, (size_t) n_sinks * sizeof(int32_t));
+                            dst += n_sinks;
+                        }
+                        if (n_local > 0) {
+                            std::memcpy(dst, seq_cells_flat[seq_id].data() + (cnt - n_local), (size_t) n_local * sizeof(int32_t));
+                            dst += n_local;
+                        }
+                    } else if (rem_cnt > 0) {
+                        std::memcpy(dst, seq_cells_flat[seq_id].data() + skip, (size_t) rem_cnt * sizeof(int32_t));
+                        dst += rem_cnt;
+                    }
+                    continue;
+                }
+                auto it_lo = sp.lower_bound({ pm, 0 });
+                const int64_t rem_sp = std::distance(it_lo, sp.end());
+                const int64_t w_tot  = std::min<int64_t>(end - dst, (int64_t) slice.sink_local_window);
+                if (rem_sp > w_tot) {
+                    const int64_t n_sinks = std::clamp<int64_t>((int64_t) slice.n_sinks, 0, w_tot / 2);
+                    const int64_t n_local = w_tot - n_sinks;
+                    auto it = it_lo;
+                    for (int64_t k = 0; k < n_sinks && it != sp.end(); ++k, ++it) {
+                        *dst++ = (int32_t) it->second;
+                    }
+                    auto it_tail = std::prev(sp.end(), n_local);
+                    for (; it_tail != sp.end(); ++it_tail) {
+                        *dst++ = (int32_t) it_tail->second;
+                    }
+                } else {
+                    for (auto it = it_lo; it != sp.end() && dst < end; ++it) {
+                        *dst++ = (int32_t) it->second;
+                    }
+                }
+            }
+            std::fill(dst, end, -1);
             return {};
         }
 
@@ -876,6 +984,41 @@ private:
     // allocated on the first cell of the sequence, so the copies made by cp() never allocate it
     std::vector<uint64_t> seq_bits[LLAMA_MAX_SEQ];
 
+    // O(1) incremental flat cell-index cache per sequence (eliminates 865K-cell bitset scans & rb-tree walks at deep ctx)
+    mutable std::vector<int32_t> seq_cells_flat[LLAMA_MAX_SEQ];
+    mutable llama_pos            seq_flat_base[LLAMA_MAX_SEQ]  = {};
+    mutable bool                 seq_flat_dense[LLAMA_MAX_SEQ] = {};
+    mutable bool                 seq_flat_valid[LLAMA_MAX_SEQ] = {};
+
+    void ensure_seq_flat(llama_seq_id s) const {
+        if (seq_flat_valid[s]) {
+            return;
+        }
+        const auto & sp = seq_pos[s];
+        auto & flat = seq_cells_flat[s];
+        flat.clear();
+        if (sp.empty()) {
+            seq_flat_base[s]  = 0;
+            seq_flat_dense[s] = true;
+            seq_flat_valid[s] = true;
+            return;
+        }
+        flat.reserve(sp.size());
+        const llama_pos base = sp.begin()->first;
+        llama_pos expected   = base;
+        bool is_dense        = true;
+        for (const auto & kvp : sp) {
+            if (is_dense && kvp.first != expected) {
+                is_dense = false;
+            }
+            ++expected;
+            flat.push_back((int32_t) kvp.second);
+        }
+        seq_flat_base[s]  = base;
+        seq_flat_dense[s] = is_dense;
+        seq_flat_valid[s] = true;
+    }
+
     // helper functions for updating `seq_pos` and `seq_bits`, once cell at a time:
 
     void seq_pos_dec(llama_seq_id s, uint32_t i) {
@@ -884,6 +1027,19 @@ private:
         GGML_UNUSED(n);
 
         seq_bits[s][i/64] &= ~(1ull << (i%64));
+
+        if (seq_pos[s].empty()) {
+            seq_cells_flat[s].clear();
+            seq_flat_base[s]  = 0;
+            seq_flat_dense[s] = true;
+            seq_flat_valid[s] = true;
+        } else if (seq_flat_valid[s]) {
+            if (seq_flat_dense[s] && !seq_cells_flat[s].empty() && seq_cells_flat[s].back() == (int32_t) i) {
+                seq_cells_flat[s].pop_back();
+            } else {
+                seq_flat_valid[s] = false;
+            }
+        }
     }
 
     void seq_pos_inc(llama_seq_id s, uint32_t i) {
@@ -894,6 +1050,19 @@ private:
         }
 
         seq_bits[s][i/64] |= 1ull << (i%64);
+
+        if (seq_pos[s].size() == 1) {
+            seq_cells_flat[s].assign(1, (int32_t) i);
+            seq_flat_base[s]  = pos[i];
+            seq_flat_dense[s] = true;
+            seq_flat_valid[s] = true;
+        } else if (seq_flat_valid[s]) {
+            if (seq_flat_dense[s] && pos[i] == seq_flat_base[s] + (llama_pos) seq_cells_flat[s].size()) {
+                seq_cells_flat[s].push_back((int32_t) i);
+            } else {
+                seq_flat_valid[s] = false;
+            }
+        }
     }
 
     // remove cell i

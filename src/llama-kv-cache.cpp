@@ -389,6 +389,35 @@ llama_kv_cache::llama_kv_cache(
                 ggml_type_name(type_v), (float)memory_size_v / (1024.0f * 1024.0f));
     }
 
+    // Enable Sink+Local draft attention window strictly on NextN/MTP draft KV caches (all layers >= trunk n_layer;
+    // target trunk ctx_tgt remains 100% untouched full-context exact verification, guaranteeing KL == 0.000000!).
+    if (!map_layer_ids.empty() && model.hparams.n_layer_nextn > 0 && n_swa == 0) {
+        const int32_t n_trunk = (int32_t) model.hparams.n_layer();
+        bool all_mtp_layers = true;
+        for (const auto & kvp : map_layer_ids) {
+            if (kvp.first < n_trunk) {
+                all_mtp_layers = false;
+                break;
+            }
+        }
+        if (all_mtp_layers) {
+            int32_t win = 16384;
+            int32_t snk = 256;
+            if (const char * e = std::getenv("LLAMA_MTP_DRAFT_KV_WINDOW"); e && e[0]) {
+                win = std::max<int32_t>(0, std::atoi(e));
+            }
+            if (const char * e = std::getenv("LLAMA_MTP_DRAFT_KV_SINKS"); e && e[0]) {
+                snk = std::max<int32_t>(0, std::atoi(e));
+            }
+            if (win > 0) {
+                mtp_kv_window = (uint32_t) std::max<int32_t>(win, 2048);
+                mtp_kv_sinks  = (uint32_t) std::min<int32_t>(snk, (int32_t) mtp_kv_window / 4);
+                LLAMA_LOG_INFO("%s: MTP draft KV Sink+Local window enabled: window = %u, sinks = %u\n",
+                        __func__, mtp_kv_window, mtp_kv_sinks);
+            }
+        }
+    }
+
     // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
     if (other) {
         n_embd_head_k_all = other->n_embd_head_k_all;
@@ -1517,7 +1546,13 @@ uint32_t llama_kv_cache::get_n_kv_slices(const llama_ubatch & ubatch) {
 }
 
 // per slice: the sequences whose cells form the list of the slice and the min position of the cells that are not masked by the SWA
-static std::vector<llama_kv_rows_slice> get_kv_rows_slices(const llama_ubatch & ubatch, uint32_t n_slices, uint32_t n_swa, llama_swa_type swa_type) {
+static std::vector<llama_kv_rows_slice> get_kv_rows_slices(
+        const llama_ubatch & ubatch,
+        uint32_t n_slices,
+        uint32_t n_swa,
+        llama_swa_type swa_type,
+        uint32_t mtp_kv_window = 0,
+        uint32_t mtp_kv_sinks = 0) {
     std::vector<llama_kv_rows_slice> res(n_slices);
 
     if (n_slices == 1) {
@@ -1527,6 +1562,13 @@ static std::vector<llama_kv_rows_slice> get_kv_rows_slices(const llama_ubatch & 
 
         for (uint32_t s = 0; s < n_slices; ++s) {
             res[s].seq_ids = { ubatch.seq_id[s*n_tps][0] };
+        }
+    }
+
+    if (mtp_kv_window > 0) {
+        for (uint32_t s = 0; s < n_slices; ++s) {
+            res[s].sink_local_window = (int32_t) mtp_kv_window;
+            res[s].n_sinks           = (int32_t) mtp_kv_sinks;
         }
     }
 
@@ -1561,13 +1603,17 @@ uint32_t llama_kv_cache::get_n_kv_rows(const llama_ubatch & ubatch) const {
 
     uint32_t n_max = 0;
 
-    const auto slices = get_kv_rows_slices(ubatch, n_slices, n_swa, swa_type);
+    const auto slices = get_kv_rows_slices(ubatch, n_slices, n_swa, swa_type, mtp_kv_window, mtp_kv_sinks);
 
     for (uint32_t s = 0; s < n_slices; ++s) {
         // a cell shared by several sequences of the slice is counted once per sequence, an upper bound is enough
         uint32_t n = 0;
         for (const llama_seq_id seq_id : slices[s].seq_ids) {
-            n += slices[s].p_min < 0 ? cells.seq_n_cells(seq_id) : cells.seq_n_cells(seq_id, slices[s].p_min);
+            uint32_t sn = slices[s].p_min < 0 ? cells.seq_n_cells(seq_id) : cells.seq_n_cells(seq_id, slices[s].p_min);
+            if (mtp_kv_window > 0 && sn > mtp_kv_window) {
+                sn = mtp_kv_window;
+            }
+            n += sn;
         }
 
         n_max = std::max(n_max, std::min(n, cells.used_max_p1()));
@@ -2001,7 +2047,8 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
         const uint32_t s = (uint32_t) s_i;
 
         if constexpr (!swa && !is_2d && !alibi) {
-            if (seq_filter < 0 && args.dense_slices != nullptr && args.dense_slices[s].is_dense) {
+            if (seq_filter < 0 && args.dense_slices != nullptr &&
+                (args.dense_slices[s].is_dense || args.dense_slices[s].is_sink_local)) {
                 const auto & dinfo = args.dense_slices[s];
                 bool all_same_seq = true;
                 for (uint32_t ii = 0; ii < n_tps; ++ii) {
@@ -2011,7 +2058,7 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
                         break;
                     }
                 }
-                if (all_same_seq) {
+                if (all_same_seq && dinfo.is_dense) {
                     auto fill_dense_row = [&](uint32_t ii) {
                         const uint32_t  i   = s*n_tps + ii;
                         const uint32_t  iq  = args.block_uniform ? seq_first[dinfo.seq_id] : i;
@@ -2032,6 +2079,41 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
                     } else {
                         for (uint32_t ii = 0; ii < n_tps; ++ii) {
                             fill_dense_row(ii);
+                        }
+                    }
+                    return;
+                }
+                if (all_same_seq && dinfo.is_sink_local) {
+                    auto fill_sink_local_row = [&](uint32_t ii) {
+                        const uint32_t  i   = s*n_tps + ii;
+                        const uint32_t  iq  = args.block_uniform ? seq_first[dinfo.seq_id] : i;
+                        const llama_pos p1  = ubatch->pos[iq];
+                        const int64_t   keep_sinks = causal
+                            ? std::clamp<int64_t>((int64_t) p1 - (int64_t) dinfo.base + 1, 0, dinfo.count)
+                            : dinfo.count;
+                        const int64_t   keep_local = causal
+                            ? std::clamp<int64_t>((int64_t) p1 - (int64_t) dinfo.local_base + 1, 0, dinfo.local_count)
+                            : dinfo.local_count;
+                        const uint64_t  idst = (uint64_t) n_kv * i;
+                        if (keep_sinks > 0) {
+                            std::fill(data + idst, data + idst + keep_sinks, mask_keep);
+                        }
+                        if (keep_sinks < dinfo.count) {
+                            std::fill(data + idst + keep_sinks, data + idst + dinfo.count, mask_drop);
+                        }
+                        if (keep_local > 0) {
+                            std::fill(data + idst + dinfo.count, data + idst + dinfo.count + keep_local, mask_keep);
+                        }
+                        const int64_t tail_off = dinfo.count + keep_local;
+                        if (tail_off < n_kv) {
+                            std::fill(data + idst + tail_off, data + idst + n_kv, mask_drop);
+                        }
+                    };
+                    if (n_stream == 1 && n_tps >= 16 && (int64_t) n_tps * n_kv >= 65536) {
+                        get_kv_mask_pool().run((int) n_tps, [&](int ii) { fill_sink_local_row((uint32_t) ii); });
+                    } else {
+                        for (uint32_t ii = 0; ii < n_tps; ++ii) {
+                            fill_sink_local_row(ii);
                         }
                     }
                     return;
@@ -2249,7 +2331,7 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const 
         const auto & cells = v_cells[0];
         int32_t * data = (int32_t *) attn_mask.rows->data;
 
-        const auto slices = get_kv_rows_slices(*ubatch, n_slices, n_swa, swa_type);
+        const auto slices = get_kv_rows_slices(*ubatch, n_slices, n_swa, swa_type, mtp_kv_window, mtp_kv_sinks);
         const uint32_t n_words = (cells.used_max_p1() + 63)/64;
         dense_slices.resize(n_slices);
         if (n_slices >= 2 && (int64_t) n_slices * n_rows >= 4096) {
