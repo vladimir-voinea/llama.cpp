@@ -1159,7 +1159,7 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
         if (can_use_vector_kernel && Q->ne[1] * ncols2 <= 2) {
             return BEST_FATTN_KERNEL_VEC;
         }
-        if (Q->ne[1] * ncols2 <= 16) {
+        if (Q->ne[1] * ncols2 <= 16 && !ggml_cuda_fattn_mma_volta_q4_1_supported(cc, dst)) {
             return tile_kernel; // On Volta tensor cores are only faster for sufficiently large matrices.
         }
         return BEST_FATTN_KERNEL_MMA_F16;

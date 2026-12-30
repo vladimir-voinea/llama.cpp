@@ -599,6 +599,17 @@ struct server_slot {
     bool spec_is_replay = false;
     std::mt19937 spec_synth_rng;
 
+    // Rolling neural draft acceptance throttle (c=1..2 DFlash-2 7 <-> 3 during low-hit [THINK])
+    float   spec_neural_ema_acc   = 0.55f;
+    int32_t spec_neural_steps     = 0;
+    bool    spec_neural_throttled = false;
+
+    void reset_spec_neural_throttle() {
+        spec_neural_ema_acc   = 0.55f;
+        spec_neural_steps     = 0;
+        spec_neural_throttled = false;
+    }
+
     // TODO: move members that belong to the task (such as `generated`, `has_new_line`) to task_results_state
     //       see https://github.com/ggml-org/llama.cpp/pull/18283#issuecomment-3710175837
     std::unique_ptr<const server_task> task;
@@ -757,6 +768,7 @@ struct server_slot {
         SLT_DBG(*this, "%s", "\n");
 
         spec_is_replay = false;
+        reset_spec_neural_throttle();
 
         last_nl_pos    = 0;
         generated      = {};
@@ -1533,6 +1545,22 @@ private:
     // n_swa for server_prompt::get_reuse(): 0 with a recurrent state, which holds one position only
     int32_t n_swa_reuse;
 
+    // Cached end-of-thinking / channel-exit token IDs for O(1) instant neural draft snap-back
+    llama_token tok_think_end_1 = LLAMA_TOKEN_NULL;
+    llama_token tok_think_end_2 = LLAMA_TOKEN_NULL;
+    llama_token tok_think_end_3 = LLAMA_TOKEN_NULL;
+    llama_token tok_think_end_4 = LLAMA_TOKEN_NULL;
+    llama_token tok_think_end_5 = LLAMA_TOKEN_NULL;
+
+    inline bool is_think_exit_token(llama_token t) const {
+        return t >= 0 && (
+            t == tok_think_end_1 ||
+            t == tok_think_end_2 ||
+            t == tok_think_end_3 ||
+            t == tok_think_end_4 ||
+            t == tok_think_end_5);
+    }
+
     // slots / clients
     std::vector<server_slot> slots;
 
@@ -2222,6 +2250,32 @@ private:
         // initialize slots
         for (int i = 0; i < params_base.n_parallel; i++) {
             slots.emplace_back();
+        }
+
+        tok_think_end_1 = LLAMA_TOKEN_NULL;
+        tok_think_end_2 = LLAMA_TOKEN_NULL;
+        tok_think_end_3 = LLAMA_TOKEN_NULL;
+        tok_think_end_4 = LLAMA_TOKEN_NULL;
+        tok_think_end_5 = LLAMA_TOKEN_NULL;
+        if (const llama_vocab * vocab_tgt = llama_model_get_vocab(model_tgt)) {
+            const int n_vocab_tgt = llama_vocab_n_tokens(vocab_tgt);
+            for (int vid = 0; vid < n_vocab_tgt; ++vid) {
+                const char * txt = llama_vocab_get_text(vocab_tgt, vid);
+                if (!txt) {
+                    continue;
+                }
+                if (std::strcmp(txt, "[/THINK]") == 0) {
+                    tok_think_end_1 = vid;
+                } else if (std::strcmp(txt, "</think>") == 0) {
+                    tok_think_end_2 = vid;
+                } else if (std::strcmp(txt, "<|end_thought|>") == 0) {
+                    tok_think_end_3 = vid;
+                } else if (std::strcmp(txt, "<|eom|>") == 0) {
+                    tok_think_end_4 = vid;
+                } else if (std::strcmp(txt, "<|eot|>") == 0) {
+                    tok_think_end_5 = vid;
+                }
+            }
         }
 
         // try speculative decoding
@@ -3639,14 +3693,19 @@ private:
             }
         }
 
+        std::shared_ptr<common_prompt_checkpoint> recycled_ckpt;
         while (slot.prompt.checkpoints.size() >= (size_t) params_base.n_ctx_checkpoints) {
-            // make room for the new checkpoint, if needed
-            const auto & cur = *slot.prompt.checkpoints.front();
+            // make room for the new checkpoint, if needed; recycle unshared buffer capacity in-place
+            // to avoid repeated 118 MiB munmap/mmap + 30K kernel soft page faults per checkpoint.
+            auto victim = std::move(slot.prompt.checkpoints.front());
+            slot.prompt.checkpoints.pop_front();
 
-            SLT_WRN(slot, "erasing old context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
-                    cur.pos_min, cur.pos_max, cur.n_tokens, (float) cur.size() / 1024 / 1024);
+            SLT_TRC(slot, "recycling old context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
+                    victim->pos_min, victim->pos_max, victim->n_tokens, (float) victim->size() / 1024 / 1024);
 
-            slot.prompt.checkpoints.erase(slot.prompt.checkpoints.begin());
+            if (!recycled_ckpt && victim.use_count() == 1) {
+                recycled_ckpt = std::const_pointer_cast<common_prompt_checkpoint>(std::move(victim));
+            }
         }
 
         // replace an existing checkpoint at the same n_tokens instead of appending a duplicate
@@ -3655,14 +3714,19 @@ private:
             for (auto it = slot.prompt.checkpoints.begin(); it != slot.prompt.checkpoints.end(); ) {
                 if ((*it)->n_tokens == n_tokens_new) {
                     SLT_TRC(slot, "superseding context checkpoint at n_tokens = %" PRId64 "\n", (*it)->n_tokens);
+                    auto victim = std::move(*it);
                     it = slot.prompt.checkpoints.erase(it);
+                    if (!recycled_ckpt && victim.use_count() == 1) {
+                        recycled_ckpt = std::const_pointer_cast<common_prompt_checkpoint>(std::move(victim));
+                    }
                 } else {
                     ++it;
                 }
             }
         }
 
-        auto ckpt = std::make_shared<common_prompt_checkpoint>();
+        auto ckpt = recycled_ckpt ? std::move(recycled_ckpt) : std::make_shared<common_prompt_checkpoint>();
+        ckpt->data_spec.clear();
         auto & cur = *ckpt;
 
         cur.id_task = id_task;
@@ -6240,6 +6304,27 @@ private:
                     tick_dft_max = params_base.speculative.adaptive_neural_for_c(n_active_tick);
                     tick_sfx_max = co_prefill_this_tick ? 0 : params_base.speculative.adaptive_suffix_for_c(n_active_tick);
 
+                    // Rolling DFlash-2 acceptance throttle at c=1..2: drop neural k (7 -> 3) during sustained
+                    // low-hit-rate free-form [THINK] spans while leaving O(1) suffix lookup unthrottled at c=1.
+                    static const int32_t env_dflash_throttle_en = common_params_speculative::env_int_clamped("LLAMA_SPEC_DFLASH_THROTTLE", 1, 0, 1);
+                    static const int32_t env_dflash_throttle_k  = common_params_speculative::env_int_clamped("LLAMA_SPEC_DFLASH_THROTTLE_K", 3, 1, 15);
+                    if (env_dflash_throttle_en && params_base.speculative.has_dflash() && n_active_tick <= 2 && tick_dft_max > env_dflash_throttle_k) {
+                        bool any_fresh = false;
+                        bool all_throttled = true;
+                        for (const server_slot * s_chk : generating) {
+                            if (s_chk->spec_draft.empty() && s_chk->get_n_draft_max() > 0) {
+                                any_fresh = true;
+                                if (!s_chk->spec_neural_throttled) {
+                                    all_throttled = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if (any_fresh && all_throttled) {
+                            tick_dft_max = std::min<int32_t>(tick_dft_max, env_dflash_throttle_k);
+                        }
+                    }
+
                     // When >=2 slots are co-batched, require equal draft lengths across all slots so target
                     // equal_seqs ubatches and DFlash-2 uniform block sizes never split into multiple passes.
                     if (n_gen_tick >= 2) {
@@ -6252,6 +6337,9 @@ private:
                             min_slot_cap = std::min<int32_t>(min_slot_cap, s_chk->get_n_draft_max());
                         }
                         tick_dft_max = std::max<int32_t>(0, min_slot_cap);
+                        if (tick_sfx_max > tick_dft_max) {
+                            tick_sfx_max = tick_dft_max;
+                        }
                         if (any_replay || tick_sfx_max != tick_dft_max || tick_dft_max <= 0) {
                             tick_sfx_max = 0;
                         }
@@ -7017,6 +7105,32 @@ private:
 
                     const int32_t n_decision_first = slot.task->type == SERVER_TASK_TYPE_DECISION ? slot.task->decision.pos_first() : -1;
 
+                    // On pure-SWA partial-rm transformers (e.g. Muse Glimmer 1.5, n_swa_reuse = 2048),
+                    // Global KV supports exact partial seq_rm and any prior checkpoint with valid SWA state
+                    // satisfies cur.pos_min < pos_eval - n_swa + 2 for all future turns. Enforce a minimum
+                    // checkpoint stride (default n_swa_reuse / 2 = 1024 tokens) and collapse redundant
+                    // {last_user_pos, 24 + n_ubatch, 24} multi-splits so 100-330 token tool turns run in a
+                    // single unsplit prefill pass without churning 118 MiB checkpoints twice per turn.
+                    const bool pure_swa_part =
+                        ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_PART &&
+                        n_swa_reuse > 0;
+                    static const int32_t env_swa_ckpt_stride = []() -> int32_t {
+                        if (const char * e = std::getenv("LLAMA_SWA_CKPT_STRIDE"); e && e[0]) {
+                            return std::max<int32_t>(0, std::atoi(e));
+                        }
+                        return -1;
+                    }();
+                    const int32_t swa_ckpt_stride = pure_swa_part
+                        ? (env_swa_ckpt_stride >= 0
+                            ? env_swa_ckpt_stride
+                            : std::clamp<int32_t>(n_swa_reuse / 2, 256, std::max<int32_t>(256, params_base.checkpoint_min_step)))
+                        : 0;
+                    const int32_t end_ckpt_offset = std::min(n_batch, 24);
+                    const int64_t end_ckpt_pos    = std::max<int64_t>(0, (int64_t) slot.task->n_tokens() - end_ckpt_offset);
+                    const bool want_end_ckpt = !pure_swa_part ||
+                        slot.prompt.checkpoints.empty() ||
+                        end_ckpt_pos >= slot.prompt.checkpoints.back()->n_tokens + swa_ckpt_stride;
+
                     // add prompt tokens for processing in the current batch
                     while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < n_batch_prompt_limit) {
                         // get next token to process
@@ -7066,28 +7180,30 @@ private:
                         if (do_checkpoint && spans.is_user_start(slot.prompt.n_tokens())) {
                             const auto pos = slot.prompt.n_tokens();
                             const auto & checkpoints = slot.prompt.checkpoints;
+                            const bool due_by_step = checkpoints.empty() || pos > checkpoints.back()->n_tokens + params_base.checkpoint_min_step;
 
-                            if (pos == last_user_pos || checkpoints.empty() || pos > checkpoints.back()->n_tokens + params_base.checkpoint_min_step) {
+                            if (!pure_swa_part ? (pos == last_user_pos || due_by_step)
+                                               : (due_by_step && (end_ckpt_pos - pos >= swa_ckpt_stride))) {
                                 break;
                             }
                         }
 
                         // process the last few tokens of the prompt separately in order to allow for a checkpoint to be created.
                         // create checkpoints that many tokens before the end of the prompt:
-                        //  - 24 + n_ubatch
+                        //  - 24 + n_ubatch (non-pure-SWA recurrent/hybrid only)
                         //  - 24  (safely precedes <|eom|><|start|>assistant to=self<|message|> / <|thought|> role headers
                         //         so stripping assistant reasoning on the next turn ALWAYS hits ckpt.n_tokens <= lcp; #717 Bug A!)
                         // ref: https://github.com/ggml-org/llama.cpp/pull/20288
-                        if (do_checkpoint) {
-                            const int checkpoint_offsets[] = {24 + n_ubatch, 24};
-
+                        if (do_checkpoint && want_end_ckpt) {
                             bool should_break = false;
-                            for (int offset : checkpoint_offsets) {
-                                const int n_last = std::min(n_batch, offset);
-                                if (slot.task->n_tokens() == slot.prompt.n_tokens() + n_last) {
+                            if (!pure_swa_part) {
+                                const int n_last_0 = std::min(n_batch, 24 + n_ubatch);
+                                if (slot.task->n_tokens() == slot.prompt.n_tokens() + n_last_0) {
                                     should_break = true;
-                                    break;
                                 }
+                            }
+                            if (!should_break && slot.task->n_tokens() == slot.prompt.n_tokens() + end_ckpt_offset) {
+                                should_break = true;
                             }
                             if (should_break) {
                                 break;
@@ -7101,16 +7217,23 @@ private:
                     const auto n_tokens_start = slot.prompt.n_tokens() - n_tokens_cur;
 
                     const int rem_start = slot.task->n_tokens() - n_tokens_start;
-                    const bool at_ckpt_boundary =
-                        (rem_start == std::min(n_batch, 24 + n_ubatch)) ||
-                        (rem_start == std::min(n_batch, 24));
+                    const bool at_ckpt_boundary = want_end_ckpt && (
+                        (!pure_swa_part && rem_start == std::min(n_batch, 24 + n_ubatch)) ||
+                        (rem_start == end_ckpt_offset));
 
                     const bool is_user_start = spans.is_user_start(n_tokens_start);
-                    const bool is_last_user_message = n_tokens_start == last_user_pos;
+                    const bool due_by_min_step =
+                        slot.prompt.checkpoints.empty() ||
+                        n_tokens_start > slot.prompt.checkpoints.back()->n_tokens + params_base.checkpoint_min_step;
+                    const bool is_user_ckpt = is_user_start && (
+                        !pure_swa_part
+                            ? (n_tokens_start == last_user_pos || due_by_min_step)
+                            : (due_by_min_step && (end_ckpt_pos - n_tokens_start >= swa_ckpt_stride)));
 
                     // entire prompt has been processed
                     if (slot.prompt.n_tokens() == slot.task->n_tokens()) {
                         slot.state = SLOT_STATE_DONE_PROMPT;
+                        slot.reset_spec_neural_throttle();
 
                         GGML_ASSERT(batch.size() > 0);
 
@@ -7127,11 +7250,9 @@ private:
 
                         slot.init_sampler();
                     } else {
-                        // skip ordinary mid-prompt checkpoints, unless the batch starts a user
-                        // message or lands exactly on one of the two turn-end checkpoint boundaries
-                        // ({24 + n_ubatch, 24}). Prevents 5-8x redundant 380ms synchronous D2H
-                        // checkpoint stalls per PNG/tool prefill turn when near_prompt_end is true!
-                        if (!is_user_start && !at_ckpt_boundary) {
+                        // skip ordinary mid-prompt checkpoints, unless the batch starts an eligible user
+                        // message or lands on an active turn-end checkpoint boundary.
+                        if (!(pure_swa_part ? is_user_ckpt : is_user_start) && !at_ckpt_boundary) {
                             do_checkpoint = false;
                         }
                     }
@@ -7148,11 +7269,12 @@ private:
                     // do not checkpoint after mtmd chunks
                     do_checkpoint = do_checkpoint && !has_mtmd;
 
-                    // no need to create checkpoints that are too close together, unless it's the last user message or exact turn-end boundary
+                    // no need to create checkpoints that are too close together, unless at an eligible turn boundary
                     do_checkpoint = do_checkpoint && (
-                            slot.prompt.checkpoints.empty() ||
-                            is_last_user_message || at_ckpt_boundary ||
-                            n_tokens_start > slot.prompt.checkpoints.back()->n_tokens + params_base.checkpoint_min_step);
+                            is_user_ckpt ||
+                            at_ckpt_boundary ||
+                            (pure_swa_part ? (slot.prompt.checkpoints.empty() && slot.prompt.n_tokens() == slot.task->n_tokens())
+                                           : due_by_min_step));
                     SLT_DBG(slot, "main/do_checkpoint = %s, pos_min = %d, pos_max = %d\n", do_checkpoint ? "yes" : "no", pos_min, pos_max);
 
                     // note: we create the checkpoint before calling llama_decode(), so the current batch is not
@@ -7821,6 +7943,9 @@ private:
             slot.i_batch = -1;
 
             common_sampler_accept(slot.smpl.get(), id, true);
+            if (slot.spec_neural_throttled && is_think_exit_token(id)) {
+                slot.reset_spec_neural_throttle();
+            }
 
             // here we have synchronized the llama_context (due to the sampling above), so we can do time measurement
             const int64_t t_now = ggml_time_us();
@@ -7927,6 +8052,7 @@ private:
             std::vector<float> spec_out_probs;
             std::vector<float> spec_lp_pol;
             bool spec_from_gpu = sj.from_gpu;
+            bool was_lookup = false;
             {
                 common_sampler_ptr smpl_save;
                 std::vector<llama_token> accepted;
@@ -8003,6 +8129,7 @@ private:
                     SLT_INF(slot, "accepted %2zu/%2zu draft tokens\n", accepted.size() - 1, n_draft);
                 }
 
+                was_lookup = common_speculative_last_was_lookup(spec.get(), slot.id);
                 common_speculative_accept(spec.get(), slot.id, accepted.size() - 1);
 
                 slot.spec_draft = std::move(accepted);
@@ -8010,8 +8137,9 @@ private:
 
             const auto ids = std::move(slot.spec_draft);
 
+            const bool was_replay = slot.spec_is_replay;
             size_t n_accepted = ids.size() - 1;
-            if (slot.spec_is_replay && n_accepted > 0) {
+            if (was_replay && n_accepted > 0) {
                 n_accepted--;
             }
             slot.spec_is_replay = false;
@@ -8036,6 +8164,36 @@ private:
 
             slot.sampled = ids.back(); // last accepted token
             SLT_DBG(slot, "add accepted tokens: sampled=%d, ids.size=%zu, n_draft=%zu\n", slot.sampled, ids.size(), n_draft);
+
+            if (!was_replay && n_draft > 0 && params_base.speculative.adaptive_spec_enabled() && params_base.speculative.has_dflash()) {
+                static const int32_t env_thr_steps   = common_params_speculative::env_int_clamped("LLAMA_SPEC_THROTTLE_STEPS", 6, 2, 64);
+                static const int32_t env_thr_low_pct = common_params_speculative::env_int_clamped("LLAMA_SPEC_THROTTLE_LOW_PCT", 25, 1, 90);
+                const float low_thold = 0.01f * (float) env_thr_low_pct;
+
+                bool exit_think = false;
+                for (const llama_token tok_chk : ids) {
+                    if (is_think_exit_token(tok_chk)) {
+                        exit_think = true;
+                        break;
+                    }
+                }
+
+                if (exit_think || (was_lookup && n_accepted >= 2)) {
+                    slot.reset_spec_neural_throttle();
+                } else if (!was_lookup) {
+                    const float step_acc = (float) n_accepted / (float) n_draft;
+                    slot.spec_neural_ema_acc = 0.75f * slot.spec_neural_ema_acc + 0.25f * step_acc;
+                    slot.spec_neural_steps++;
+
+                    if (slot.spec_neural_throttled) {
+                        if (n_accepted == n_draft || slot.spec_neural_ema_acc >= 0.50f) {
+                            slot.reset_spec_neural_throttle();
+                        }
+                    } else if (slot.spec_neural_steps >= env_thr_steps && slot.spec_neural_ema_acc < low_thold) {
+                        slot.spec_neural_throttled = true;
+                    }
+                }
+            }
 
             slot.mem.seq_rm(slot.id, slot.prompt.tokens.pos_next(), -1);
 

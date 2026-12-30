@@ -4384,6 +4384,14 @@ void common_speculative_accept(common_speculative * spec, llama_seq_id seq_id, u
     }
 }
 
+bool common_speculative_last_was_lookup(const common_speculative * spec, llama_seq_id seq_id) {
+    if (spec == nullptr || seq_id < 0 || (size_t) seq_id >= spec->impl_last.size()) {
+        return false;
+    }
+    const common_speculative_impl * impl = spec->impl_last[seq_id];
+    return impl != nullptr && impl->is_lookup();
+}
+
 bool common_speculative_needs_prompt(const common_speculative * spec) {
     if (spec == nullptr) {
         return false;

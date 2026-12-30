@@ -100,6 +100,9 @@ void common_speculative_draft(common_speculative * spec);
 // informs the speculative context that n_accepted tokens were accepted by the target model
 void common_speculative_accept(common_speculative * spec, llama_seq_id, uint16_t n_accepted);
 
+// returns true if the most recent draft for seq_id was produced by a zero-GPU lookup drafter
+bool common_speculative_last_was_lookup(const common_speculative * spec, llama_seq_id seq_id);
+
 // returns true if any active speculative implementation reads common_speculative_draft_params::prompt
 bool common_speculative_needs_prompt(const common_speculative * spec);
 
