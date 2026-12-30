@@ -291,6 +291,7 @@ public:
             seq_pos[s].clear();
             seq_bits[s].clear();
             seq_cells_flat[s].clear();
+            seq_pos_flat[s].clear();
             seq_flat_base[s]  = 0;
             seq_flat_dense[s] = true;
             seq_flat_valid[s] = true;
@@ -653,7 +654,7 @@ public:
         }
 
         const auto & pflat = seq_pos_flat[seq_id];
-        if (p_min <= pflat.front()) {
+        if (pflat.empty() || p_min <= pflat.front()) {
             return (uint32_t) pflat.size();
         }
         return (uint32_t) (pflat.end() - std::lower_bound(pflat.begin(), pflat.end(), p_min));
@@ -719,7 +720,7 @@ public:
                 const int64_t cnt  = (int64_t) cflat.size();
                 const int64_t skip = seq_flat_dense[seq_id]
                     ? std::max<int64_t>(0, (int64_t) pm - (int64_t) seq_flat_base[seq_id])
-                    : ((pm <= pflat.front()) ? 0 : (int64_t) (std::lower_bound(pflat.begin(), pflat.end(), pm) - pflat.begin()));
+                    : ((pflat.empty() || pm <= pflat.front()) ? 0 : (int64_t) (std::lower_bound(pflat.begin(), pflat.end(), pm) - pflat.begin()));
                 const int64_t rem_cnt = std::max<int64_t>(0, cnt - skip);
                 GGML_ASSERT(rem_cnt <= n_per_seq);
                 if (rem_cnt > 0) {

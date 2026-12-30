@@ -2055,7 +2055,7 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
 
                     const uint64_t idst_prev = n_kv*srct;
 
-                    std::copy(data + idst_prev, data + idst_prev + n_kv, data + idst);
+                    std::memcpy(data + idst, data + idst_prev, (size_t) n_kv * sizeof(T));
 
                     prev = true;
                 } else {
