@@ -329,6 +329,7 @@ def stream_chat_timed(
     cache_prompt: bool = False,
     id_slot: int | None = None,
     lora: list[dict[str, Any]] | None = None,
+    on_first_token: Any = None,
 ) -> dict[str, Any]:
     body: dict[str, Any] = {
         "model": model,
@@ -384,6 +385,8 @@ def stream_chat_timed(
                     now = time.perf_counter()
                     if t_first is None:
                         t_first = now
+                        if on_first_token is not None:
+                            on_first_token()
                     events.append(now)
                     pieces.append(piece)
     t_end = time.perf_counter()
@@ -631,13 +634,17 @@ def run_mixed_7dec_1pre(direct_url: str, v1_url: str, prefill_tokens: int = 1638
     pre_hay, s1, s2 = build_unique_haystack(prefill_tokens, f"mix7_pre_{ts_tag}")
     pre_prompt = pre_hay + "\nState BOTH the PRIMARY VAULT OVERRIDE KEY and SECONDARY REACTOR SEAL CODE."
 
+    import queue
+    ready_q: queue.Queue[int] = queue.Queue()
+
     def _dec(i: int) -> dict[str, Any]:
         return stream_chat_timed(
             v1_url,
             [{"role": "user", "content": dec_prompts[i]}],
-            max_tokens=900,
+            max_tokens=1600,
             reasoning_effort="none",
             lora=[],
+            on_first_token=lambda: ready_q.put(i),
         )
 
     def _pre() -> dict[str, Any]:
@@ -653,23 +660,9 @@ def run_mixed_7dec_1pre(direct_url: str, v1_url: str, prefill_tokens: int = 1638
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
         dfuts = [ex.submit(_dec, i) for i in range(7)]
-        # Poll /slots until all 7 decode streams finish prefilling their ~11.5K haystacks and are actively generating
-        t_wait0 = time.perf_counter()
-        while time.perf_counter() - t_wait0 < 150.0:
-            time.sleep(0.5)
-            try:
-                slots = http_get_json(f"{direct_url.rstrip('/')}/slots", timeout=5.0)
-                n_gen = 0
-                for s in slots:
-                    if not s.get("is_processing"):
-                        continue
-                    nt = (s.get("next_token") or [{}])[0] if isinstance(s.get("next_token"), list) else (s.get("next_token") or {})
-                    if int(nt.get("n_decoded", 0) or s.get("n_decoded", 0)) >= 2:
-                        n_gen += 1
-                if n_gen >= 7:
-                    break
-            except Exception:
-                pass
+        for _ in range(7):
+            ready_q.get(timeout=180.0)
+        time.sleep(0.5)
         pfut = ex.submit(_pre)
         pout = pfut.result()
         douts = [f.result() for f in dfuts]
