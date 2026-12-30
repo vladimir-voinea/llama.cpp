@@ -918,12 +918,18 @@ def run_live_baton_fwd_bwd_gate(direct_url: str, lora_gguf_on_gpu1: str) -> dict
             f"{base}/rl/teacher_lp",
             {
                 "ids": p1_ids + c1_ids,
-                "mask": [0] * (len(p1_ids) - 1) + [1] * len(c1_ids),
+                "train_mask": [0] * (len(p1_ids) - 1) + [1] * len(c1_ids),
                 "use_lora": True,
             },
             timeout=300.0,
         )
-        tlp1 = _unpack_f32_b64(tlp_res["lp_f32_b64"]) if tlp_res.get("lp_f32_b64") else [float(x) for x in tlp_res["lp"]]
+        assert tlp_res.get("ok"), f"/rl/teacher_lp failed: {tlp_res}"
+        tlp1 = (
+            _unpack_f32_b64(tlp_res["teacher_lp_f32_b64"])
+            if tlp_res.get("teacher_lp_f32_b64")
+            else (_unpack_f32_b64(tlp_res["lp_f32_b64"]) if tlp_res.get("lp_f32_b64") else [float(x) for x in tlp_res["lp"]])
+        )
+        assert len(tlp1) == len(c1_lp), f"teacher_lp len {len(tlp1)} != comp_ids len {len(c1_lp)}"
         rvt_kl1_c1 = statistics.mean(a - b for a, b in zip(c1_lp, tlp1))
 
         # Run Volta Baton backward on c=1 suffix+dflash2 trajectory
