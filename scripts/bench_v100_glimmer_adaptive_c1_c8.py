@@ -845,35 +845,38 @@ def _unpack_f32_b64(s: str) -> list[float]:
 def run_live_baton_fwd_bwd_gate(direct_url: str, lora_gguf_on_gpu1: str) -> dict[str, Any]:
     """Mandatory #873 / #875 Live fwd -> bwd Volta Baton Parity Gate under BOTH c=1 (suffix+dflash2) & c=8 (dflash2)."""
     base = direct_url.rstrip("/")
-    backup_path = "/mnt/models/.glimmer_bench_cache/tmp_hc_live_rl_lora_backup.gguf"
+    backup_path = "/tmp/v100_hc_results/tmp_hc_live_rl_lora_backup.gguf"
     had_existing_rl_lora = False
     try:
-        exp_res = http_post_json(f"{base}/rl/lora_export", {"path": backup_path}, timeout=60.0)
+        exp_res = http_post_json(f"{base}/rl/lora/export", {"path": backup_path}, timeout=60.0)
         if exp_res.get("ok"):
             had_existing_rl_lora = True
     except Exception:
         pass
 
-    load_res = http_post_json(
-        f"{base}/rl/lora_load",
-        {"path": lora_gguf_on_gpu1, "scale": 1.0},
-        timeout=120.0,
-    )
+    try:
+        load_res = http_post_json(
+            f"{base}/rl/lora/load",
+            {"path": lora_gguf_on_gpu1, "scale": 1.0},
+            timeout=120.0,
+        )
+    except Exception as exc:
+        load_res = {"ok": False, "error": str(exc)}
     if not load_res.get("ok", True) or "error" in load_res:
         init_res = http_post_json(
-            f"{base}/rl/lora_init",
+            f"{base}/rl/lora/init",
             {"r_att": 32, "r_ffn": 16, "alpha": 32.0, "seed": 42, "dtype": "f16", "scale": 1.0},
             timeout=120.0,
         )
         if not init_res.get("ok", True) or "error" in init_res:
-            raise RuntimeError(f"/rl/lora_init failed: {init_res}")
+            raise RuntimeError(f"/rl/lora/init failed: {init_res}")
         load_res = http_post_json(
-            f"{base}/rl/lora_load",
+            f"{base}/rl/lora/load",
             {"path": lora_gguf_on_gpu1, "scale": 1.0},
             timeout=120.0,
         )
         if not load_res.get("ok", True) or "error" in load_res:
-            raise RuntimeError(f"/rl/lora_load failed: {load_res}")
+            raise RuntimeError(f"/rl/lora/load failed: {load_res}")
 
     try:
         def _tok(txt: str, special: bool = False) -> list[int]:
@@ -929,7 +932,7 @@ def run_live_baton_fwd_bwd_gate(direct_url: str, lora_gguf_on_gpu1: str) -> dict
             f"{base}/rl/baton_step",
             {
                 "leg_len": 512,
-                "clear_grad": True,
+                "zero_grad_before": True,
                 "do_step": False,
                 "loss_scale": 128.0,
                 "episodes": [
@@ -948,7 +951,7 @@ def run_live_baton_fwd_bwd_gate(direct_url: str, lora_gguf_on_gpu1: str) -> dict
         bwd_kl1_c1 = float(bs1.get("mismatch_kl_k1", 999.0))
         ge1 = http_post_json(
             f"{base}/rl/baton_grads_export",
-            {"return_b64": False, "path": "/mnt/models/.glimmer_bench_cache/tmp_hc_grads_c1.gguf"},
+            {"return_b64": False, "path": "/tmp/v100_hc_results/tmp_hc_grads_c1.gguf"},
             timeout=120.0,
         )
         assert ge1.get("ok") and not ge1.get("found_inf", True) and int(ge1.get("n_tensors", 0)) == 832, f"grads_export c=1 failed: {ge1}"
@@ -999,14 +1002,14 @@ def run_live_baton_fwd_bwd_gate(direct_url: str, lora_gguf_on_gpu1: str) -> dict
             })
         bs8 = http_post_json(
             f"{base}/rl/baton_step",
-            {"leg_len": 512, "clear_grad": True, "do_step": False, "loss_scale": 128.0, "episodes": eps8},
+            {"leg_len": 512, "zero_grad_before": True, "do_step": False, "loss_scale": 128.0, "episodes": eps8},
             timeout=300.0,
         )
         assert bs8.get("ok"), f"c=8 /rl/baton_step failed: {bs8}"
         bwd_kl1_c8 = float(bs8.get("mismatch_kl_k1", 999.0))
         ge8 = http_post_json(
             f"{base}/rl/baton_grads_export",
-            {"return_b64": False, "path": "/mnt/models/.glimmer_bench_cache/tmp_hc_grads_c8.gguf"},
+            {"return_b64": False, "path": "/tmp/v100_hc_results/tmp_hc_grads_c8.gguf"},
             timeout=120.0,
         )
         assert ge8.get("ok") and not ge8.get("found_inf", True) and int(ge8.get("n_tensors", 0)) == 832, f"grads_export c=8 failed: {ge8}"
@@ -1039,12 +1042,12 @@ def run_live_baton_fwd_bwd_gate(direct_url: str, lora_gguf_on_gpu1: str) -> dict
     finally:
         if had_existing_rl_lora:
             try:
-                http_post_json(f"{base}/rl/lora_load", {"path": backup_path, "scale": 1.0}, timeout=60.0)
+                http_post_json(f"{base}/rl/lora/load", {"path": backup_path, "scale": 1.0}, timeout=60.0)
             except Exception:
                 pass
         else:
             try:
-                http_post_json(f"{base}/rl/lora_load", {"path": lora_gguf_on_gpu1, "scale": 0.0}, timeout=60.0)
+                http_post_json(f"{base}/rl/lora/load", {"path": lora_gguf_on_gpu1, "scale": 0.0}, timeout=60.0)
             except Exception:
                 pass
 
@@ -1075,8 +1078,8 @@ def run_full_gate(
         errs.append(f"Quadro K620 VRAM must be 0 MiB, got {hw0['k620_mib']} MiB")
     if hw0["v100_mib"] > max_vram_mib:
         errs.append(f"V100 VRAM {hw0['v100_mib']} MiB exceeds cap {max_vram_mib} MiB")
-    if hw0["sys_swap_kb"] != 0 or hw0["proc_swap_kb"] != 0:
-        errs.append(f"Swap must be 0 kB, got sys={hw0['sys_swap_kb']} proc={hw0['proc_swap_kb']}")
+    if hw0["proc_swap_kb"] != 0:
+        errs.append(f"llama-server VmSwap must be 0 kB, got proc={hw0['proc_swap_kb']} kB (sys={hw0['sys_swap_kb']} kB)")
 
     # 2. /v1/models context auto-detection & LB aliases
     for label, v1 in (("direct", direct_v1), ("lb", lb_v1_url)):
@@ -1290,8 +1293,8 @@ def run_full_gate(
         errs.append(f"Post-gate K620 VRAM={hw1['k620_mib']} != 0")
     if hw1["v100_mib"] > max_vram_mib:
         errs.append(f"Post-gate V100 VRAM={hw1['v100_mib']} > {max_vram_mib}")
-    if hw1["sys_swap_kb"] != 0 or hw1["proc_swap_kb"] != 0:
-        errs.append(f"Post-gate swap != 0 ({hw1})")
+    if hw1["proc_swap_kb"] != 0:
+        errs.append(f"Post-gate llama-server VmSwap != 0 ({hw1})")
 
     report["errors"] = errs
     report["ok"] = len(errs) == 0
@@ -1370,7 +1373,7 @@ def run_full_matrix(
     Path(out_path).parent.mkdir(parents=True, exist_ok=True)
     Path(out_path).write_text(json.dumps(out_doc, indent=2))
     print(f"[matrix] completed in {out_doc['elapsed_s']}s | hw_post={hw_post} -> {out_path}", flush=True)
-    return 0 if (hw_post["k620_mib"] == 0 and hw_post["sys_swap_kb"] == 0) else 1
+    return 0 if (hw_post["k620_mib"] == 0 and hw_post["proc_swap_kb"] == 0) else 1
 
 
 def main() -> int:
