@@ -6962,9 +6962,7 @@ private:
                     }
                 }
 
-                if (batch.size() > n_tokens_prev) {
-                    last_prefilled_slot_vec_idx = slot_vec_idx;
-                }
+                last_prefilled_slot_vec_idx = slot_vec_idx;
 
                 if (!slot_batched) {
                     slot_batched = &slot;
