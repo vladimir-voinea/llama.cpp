@@ -1418,6 +1418,12 @@ private:
 
     int n_empty_consecutive = 0;
     int32_t mixed_decode_streak = 0;
+    uint64_t gen_lora_rr_cursor = 0;
+    int32_t  gen_lora_streak    = 0;
+    uint64_t pre_lora_rr_cursor = 0;
+    int32_t  pre_lora_streak    = 0;
+    int32_t  incompat_pre_streak = 0;
+    bool     force_incompat_prefill_tick = false;
 
     // KV preemption: number of released slots, a paused request retries only after this changes
     uint64_t n_slot_release = 0;
@@ -5356,6 +5362,31 @@ private:
         }
     }
 
+    void iterate_from(std::vector<server_slot> & slots, int32_t start_idx, std::function<void(server_slot &, int32_t)> callback) {
+        const int32_t n = (int32_t) slots.size();
+        if (n <= 0) {
+            return;
+        }
+        const int32_t base = ((start_idx % n) + n) % n;
+        for (int pass = 0; pass < 2; ++pass) {
+            for (int32_t step = 0; step < n; ++step) {
+                const int32_t idx = (base + step) % n;
+                auto & slot = slots[idx];
+                const bool is_child = slot.is_processing() && slot.task->is_child();
+                if (is_child != (pass == 1)) {
+                    continue;
+                }
+                try {
+                    callback(slot, idx);
+                } catch (const std::exception & e) {
+                    SLT_ERR(slot, "got exception: %s\n", e.what());
+                    send_error(slot, std::string("got exception: ") + e.what(), ERROR_TYPE_SERVER);
+                    slot.release();
+                }
+            }
+        }
+    }
+
     void iterate(std::vector<server_slot *> & slots, std::function<void(server_slot &)> callback) {
         for (auto & slot : slots) {
             try {
@@ -5820,13 +5851,22 @@ private:
             }
             return 512;
         }();
+        static const int32_t env_lora_rr_quantum = []() -> int32_t {
+            if (const char * e = std::getenv("LLAMA_LORA_RR_QUANTUM"); e && e[0]) {
+                return std::max<int32_t>(1, std::atoi(e));
+            }
+            return 8;
+        }();
         const int32_t decode_prio_steps = (env_decode_prio_steps >= 0)
             ? env_decode_prio_steps
             : (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS ? 4 : 0);
 
         bool defer_generating = false;
         bool block_prefill_this_tick = false;
-        if (has_gen_any && has_pre_any && params_base.cont_batching && decode_prio_steps > 0) {
+        if (force_incompat_prefill_tick && has_pre_any && params_base.cont_batching) {
+            force_incompat_prefill_tick = false;
+            defer_generating = true;
+        } else if (has_gen_any && has_pre_any && params_base.cont_batching && decode_prio_steps > 0) {
             if (mixed_decode_streak < decode_prio_steps) {
                 ++mixed_decode_streak;
                 block_prefill_this_tick = true;
@@ -5836,12 +5876,18 @@ private:
             }
         } else {
             mixed_decode_streak = 0;
+            force_incompat_prefill_tick = false;
         }
 
         auto enqueue_generating_slots = [&]() {
             // Pass 1 (O(n_parallel)): collect all generating slots co-batched in this exact tick
-            // so adaptive draft horizons respond in O(1) mid-stream on every 1 <-> 2 <-> 4 <-> 8 transition!
-            iterate(slots, [&](server_slot & slot) {
+            // with round-robin multi-LoRA fairness (#896: zero order change when all slots share a LoRA,
+            // rotates after `env_lora_rr_quantum` ticks only when `!can_batch_with` skipped a generating slot).
+            bool skipped_incompat_gen = false;
+            int32_t first_incompat_gen_idx = -1;
+            const int32_t n_slots_tot = (int32_t) slots.size();
+            const int32_t rr_start = (n_slots_tot > 0) ? (int32_t)(gen_lora_rr_cursor % (uint64_t) n_slots_tot) : 0;
+            iterate_from(slots, rr_start, [&](server_slot & slot, int32_t slot_vec_idx) {
                 if (slot.state != SLOT_STATE_GENERATING || slot.task->type == SERVER_TASK_TYPE_TTS || slot.task->type == SERVER_TASK_TYPE_REALTIME) {
                     return;
                 }
@@ -5854,11 +5900,26 @@ private:
                 if (!slot_batched) {
                     slot_batched = &slot;
                 } else if (!slot_batched->can_batch_with(slot)) {
+                    skipped_incompat_gen = true;
+                    if (first_incompat_gen_idx < 0) {
+                        first_incompat_gen_idx = slot_vec_idx;
+                    }
                     return;
                 }
 
                 generating.push_back(&slot);
             });
+            if (skipped_incompat_gen) {
+                if (++gen_lora_streak >= env_lora_rr_quantum && first_incompat_gen_idx >= 0) {
+                    gen_lora_rr_cursor = (uint64_t) first_incompat_gen_idx;
+                    gen_lora_streak = 0;
+                }
+            } else {
+                gen_lora_streak = 0;
+                if (generating.empty()) {
+                    gen_lora_rr_cursor = 0;
+                }
+            }
 
             if (spec && !generating.empty()) {
                 const bool adaptive_spec = params_base.speculative.adaptive_mtp_enabled();
@@ -6066,8 +6127,12 @@ private:
 
         if (!block_prefill_this_tick && (params_base.cont_batching || batch.size() == 0)) {
             bool add_ok = true; // false means the batch is full, skip remaining slots
+            bool skipped_incompat_pre = false;
+            int32_t first_incompat_pre_idx = -1;
+            const int32_t n_slots_tot = (int32_t) slots.size();
+            const int32_t pre_rr_start = (n_slots_tot > 0) ? (int32_t)(pre_lora_rr_cursor % (uint64_t) n_slots_tot) : 0;
 
-            iterate(slots, [&](server_slot & slot) {
+            iterate_from(slots, pre_rr_start, [&](server_slot & slot, int32_t slot_vec_idx) {
                 if (!add_ok || batch.size() >= n_batch_prompt_limit) {
                     return; // batch is full, skip remaining slots
                 }
@@ -6078,6 +6143,13 @@ private:
 
                 // check if we can batch this slot with the previous one
                 if (slot_batched && !slot_batched->can_batch_with(slot)) {
+                    if (slot.task->type != SERVER_TASK_TYPE_TRANSCRIBE_RT &&
+                        (slot.state == SLOT_STATE_STARTED || slot.state == SLOT_STATE_PROCESSING_PROMPT || slot.state == SLOT_STATE_PREEMPTED)) {
+                        skipped_incompat_pre = true;
+                        if (first_incompat_pre_idx < 0) {
+                            first_incompat_pre_idx = slot_vec_idx;
+                        }
+                    }
                     return;
                 }
 
@@ -6893,9 +6965,29 @@ private:
                     slot_batched = &slot;
                 }
             });
+
+            if (skipped_incompat_pre && first_incompat_pre_idx >= 0) {
+                if (!generating.empty()) {
+                    if (++incompat_pre_streak >= env_lora_rr_quantum) {
+                        pre_lora_rr_cursor = (uint64_t) first_incompat_pre_idx;
+                        incompat_pre_streak = 0;
+                        force_incompat_prefill_tick = true;
+                    }
+                } else if (++pre_lora_streak >= 1) {
+                    pre_lora_rr_cursor = (uint64_t) first_incompat_pre_idx;
+                    pre_lora_streak = 0;
+                }
+            } else {
+                incompat_pre_streak = 0;
+                pre_lora_streak = 0;
+                if (!has_pre_any) {
+                    pre_lora_rr_cursor = 0;
+                }
+            }
         }
 
         if (defer_generating && batch.size() == 0) {
+            block_prefill_this_tick = true;
             enqueue_generating_slots();
         }
     }
