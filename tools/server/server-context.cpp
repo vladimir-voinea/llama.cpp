@@ -1674,20 +1674,22 @@ private:
         } else if (global_base_prefill_ms_per_tok > 0.0) {
             est_ms_per_tok = std::max(prior_ms, global_base_prefill_ms_per_tok + 0.000008 * (double) std::max<int32_t>(0, n_past_cur));
         }
-        const double target_ms_cur = (is_warm_interactive || heavy_backlog)
-            ? std::max<double>(env_target_ms, 360.0)
-            : env_target_ms;
-        const double eff_total_target_ms = std::max<double>(target_ms_cur, 1.45 * ema_prefill_floor_ms);
-        const double net_budget_ms       = std::max<double>(25.0, eff_total_target_ms - 0.85 * ema_prefill_floor_ms);
+        const double target_ms_cur = is_warm_interactive
+            ? std::max<double>(env_target_ms, 220.0)
+            : std::max<double>(env_target_ms, 180.0);
+        const double eff_total_target_ms = std::max<double>(target_ms_cur, 1.25 * ema_prefill_floor_ms);
+        const double net_budget_ms       = std::max<double>(20.0, eff_total_target_ms - 0.85 * ema_prefill_floor_ms);
         const int32_t raw_cap = (int32_t) (net_budget_ms / std::max<double>(0.05, est_ms_per_tok));
-        const int32_t hi_lim  = (is_warm_interactive || heavy_backlog) ? n_ubatch : std::min<int32_t>(512, max_chunk);
+        const int32_t depth_max_cap = (n_past_cur <= 65536)
+            ? (is_warm_interactive ? 512 : 384)
+            : ((n_past_cur <= 131072)
+                ? 256
+                : (is_warm_interactive ? 192 : 128));
+        const int32_t hi_lim  = std::min<int32_t>(depth_max_cap, is_warm_interactive ? n_ubatch : max_chunk);
         const int32_t hi_cap  = std::max<int32_t>(16, std::min<int32_t>(n_ubatch, hi_lim));
-        int32_t depth_min_cap = (n_past_cur <= 32768) ? 256
-                              : (n_past_cur <= 98304) ? 128
-                              : (n_past_cur <= 180000) ? 64 : 32;
-        if (is_warm_interactive) {
-            depth_min_cap = std::max<int32_t>(depth_min_cap, (n_past_cur <= 140000) ? 512 : 256);
-        } else if (heavy_backlog) {
+        int32_t depth_min_cap = (n_past_cur <= 65536) ? 256
+                              : (n_past_cur <= 131072) ? 128 : 128;
+        if (is_warm_interactive && n_past_cur <= 131072) {
             depth_min_cap = std::max<int32_t>(depth_min_cap, 256);
         }
         const int32_t lo_cap  = std::min<int32_t>(hi_cap, depth_min_cap);
@@ -6517,6 +6519,7 @@ private:
         };
 
         int32_t active_or_warm_slots = 0;
+        int32_t min_gen_tokens       = INT32_MAX;
         iterate(slots, [&](server_slot & slot) {
             if (!slot.is_processing() && slot.prompt.n_tokens() >= 4096 &&
                 slot.t_last_used > 0 && (t_sched_now_us - slot.t_last_used) < 60LL * 1000000LL) {
@@ -6528,7 +6531,8 @@ private:
             }
             ++active_or_warm_slots;
             if (slot.state == SLOT_STATE_GENERATING) {
-                has_gen_any = true;
+                has_gen_any    = true;
+                min_gen_tokens = std::min<int32_t>(min_gen_tokens, (int32_t) slot.stats.n_gen);
             } else if (slot.task->type != SERVER_TASK_TYPE_TRANSCRIBE_RT &&
                        (slot.state == SLOT_STATE_STARTED || slot.state == SLOT_STATE_PROCESSING_PROMPT || slot.state == SLOT_STATE_PREEMPTED)) {
                 has_pre_any = true;
@@ -6561,19 +6565,31 @@ private:
             if (const char * e = std::getenv("LLAMA_MIXED_DECODE_DUTY_PCT"); e && e[0]) {
                 return std::clamp<int32_t>(std::atoi(e), 0, 95);
             }
-            return 70;
+            return 82;
+        }();
+        static const int32_t env_burst_decode_duty_pct = []() -> int32_t {
+            if (const char * e = std::getenv("LLAMA_MIXED_BURST_DECODE_DUTY_PCT"); e && e[0]) {
+                return std::clamp<int32_t>(std::atoi(e), 20, 95);
+            }
+            return 83;
+        }();
+        static const int32_t env_burst_gen_toks = []() -> int32_t {
+            if (const char * e = std::getenv("LLAMA_MIXED_BURST_GEN_TOKS"); e && e[0]) {
+                return std::max<int32_t>(0, std::atoi(e));
+            }
+            return 600;
         }();
         static const int32_t env_heavy_backlog_toks = []() -> int32_t {
             if (const char * e = std::getenv("LLAMA_MIXED_HEAVY_BACKLOG_TOKS"); e && e[0]) {
                 return std::max<int32_t>(2048, std::atoi(e));
             }
-            return 16384;
+            return 65536;
         }();
         static const int32_t env_heavy_decode_duty_pct = []() -> int32_t {
             if (const char * e = std::getenv("LLAMA_MIXED_HEAVY_DECODE_DUTY_PCT"); e && e[0]) {
                 return std::clamp<int32_t>(std::atoi(e), 20, 90);
             }
-            return 50;
+            return 80;
         }();
         static const double env_max_decode_wait_ms = []() -> double {
             if (const char * e = std::getenv("LLAMA_MIXED_MAX_DECODE_WAIT_MS"); e && e[0]) {
@@ -6588,9 +6604,14 @@ private:
             return 8;
         }();
         const bool heavy_prefill_backlog = (total_prefill_backlog > (int64_t) env_heavy_backlog_toks);
-        const int32_t eff_decode_duty_pct = (has_warm_interactive_pre || heavy_prefill_backlog)
-            ? std::min<int32_t>(env_mixed_decode_duty_pct, env_heavy_decode_duty_pct)
-            : env_mixed_decode_duty_pct;
+        const bool in_interactive_gen_burst = (has_gen_any && min_gen_tokens <= env_burst_gen_toks);
+        const int32_t eff_decode_duty_pct = has_warm_interactive_pre
+            ? std::min<int32_t>(env_mixed_decode_duty_pct, std::max<int32_t>(78, env_heavy_decode_duty_pct))
+            : (in_interactive_gen_burst
+                ? std::max<int32_t>(env_mixed_decode_duty_pct, env_burst_decode_duty_pct)
+                : (heavy_prefill_backlog
+                    ? std::min<int32_t>(env_mixed_decode_duty_pct, env_heavy_decode_duty_pct)
+                    : env_mixed_decode_duty_pct));
         const bool mixed_duty_enabled = (eff_decode_duty_pct > 0) && (env_decode_prio_steps != 0);
         const double mixed_duty_ratio = (eff_decode_duty_pct > 0)
             ? ((double) eff_decode_duty_pct / (double) (100 - eff_decode_duty_pct))
@@ -6607,9 +6628,11 @@ private:
             force_incompat_prefill_tick = false;
             defer_generating = true;
         } else if (has_gen_any && has_pre_any && params_base.cont_batching && mixed_duty_enabled) {
-            const double eff_wait_cap_ms = (has_warm_interactive_pre && short_pre_burst < 8)
+            const double eff_wait_cap_ms = (has_warm_interactive_pre && min_pending_pre_rem <= 512 && short_pre_burst < 4)
                 ? std::min<double>(env_max_decode_wait_ms, 180.0)
-                : env_max_decode_wait_ms;
+                : (has_warm_interactive_pre
+                    ? std::min<double>(env_max_decode_wait_ms, 950.0)
+                    : env_max_decode_wait_ms);
             const double req_decode_ms = (last_mixed_prefill_ms > 0.0)
                 ? std::clamp<double>(mixed_duty_ratio * last_mixed_prefill_ms, 25.0, eff_wait_cap_ms)
                 : 0.0;
@@ -6879,7 +6902,7 @@ private:
             ? std::min(std::min(n_batch, n_ubatch), (int32_t) batch.size() + rl_cobatch_prompt_cap)
             : (defer_generating
                 ? init_mixed_cap
-                : (active_or_warm_slots > 1 ? std::min(n_batch, n_ubatch) : n_batch));
+                : n_batch);
         int32_t rl_prefill_budget = block_prefill_this_tick
             ? 0
             : (defer_generating
@@ -7004,8 +7027,8 @@ private:
                         lead_slot_selected       = true;
                         lead_slot_is_interactive = slot_is_inter;
                         if (!has_gen_any && !defer_generating && !slot_is_inter &&
-                            slot_np_cls > 100000 && (active_or_warm_slots > 1 || has_recent_warm_sibling)) {
-                            n_batch_prompt_limit = std::min<int32_t>(n_batch_prompt_limit, std::min<int32_t>(n_ubatch, 512));
+                            slot_np_cls > 163840 && (active_or_warm_slots > 1 || has_recent_warm_sibling)) {
+                            n_batch_prompt_limit = std::min<int32_t>(n_batch_prompt_limit, std::max<int32_t>(1024, n_ubatch));
                         }
                     }
 
@@ -7372,7 +7395,9 @@ private:
                             heavy_prefill_backlog, slot_is_inter);
                         const int32_t rem_all = slot.task->n_tokens() - slot.prompt.n_tokens();
                         const int32_t rem_to_ckpt = std::max<int32_t>(0, rem_all - 24);
-                        const int32_t single_pass_absorb_floor = slot_is_inter ? 1024 : ((slot.prompt.n_tokens() <= 131072) ? 384 : 192);
+                        const int32_t single_pass_absorb_floor = slot_is_inter
+                            ? ((slot.prompt.n_tokens() <= 131072) ? 512 : 256)
+                            : ((slot.prompt.n_tokens() <= 131072) ? 256 : 160);
                         const int32_t max_absorb  = std::min<int32_t>(
                             n_ubatch,
                             std::max<int32_t>(single_pass_absorb_floor, dyn_cap + std::max<int32_t>(24, dyn_cap / 2)));
