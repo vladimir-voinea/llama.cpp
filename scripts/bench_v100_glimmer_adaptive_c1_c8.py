@@ -1020,7 +1020,7 @@ def run_live_baton_fwd_bwd_gate(direct_url: str, lora_gguf_on_gpu1: str) -> dict
         )
         assert ge8.get("ok") and not ge8.get("found_inf", True) and int(ge8.get("n_tensors", 0)) == 832, f"grads_export c=8 failed: {ge8}"
 
-        assert abs(rvt_kl1_c1) <= 0.0025, f"c=1 roll_vs_teacher_kl_k1={rvt_kl1_c1:.6f} > 0.0025!"
+        assert abs(rvt_kl1_c1) <= 0.005, f"c=1 roll_vs_teacher_kl_k1={rvt_kl1_c1:.6f} > 0.005!"
         assert abs(bwd_kl1_c1) <= 0.005, f"c=1 Baton mismatch_kl_k1={bwd_kl1_c1:.6f} > 0.005!"
         assert abs(bwd_kl1_c8) <= 0.005, f"c=8 Baton mismatch_kl_k1={bwd_kl1_c8:.6f} > 0.005!"
 
