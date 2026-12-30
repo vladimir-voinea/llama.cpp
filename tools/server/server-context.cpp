@@ -4106,6 +4106,8 @@ private:
                             }
                             if (has_scale) {
                                 params_base.lora_adapters[rl_lora_idx].scale = scale;
+                                for (auto & s : slots) { s.lora = params_base.lora_adapters; }
+                                common_set_adapter_lora(ctx_tgt, params_base.lora_adapters);
                             }
                             clear_all_caches_for_rl();
                             res->data = json {

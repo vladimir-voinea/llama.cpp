@@ -721,6 +721,15 @@ llama_context::~llama_context() {
         children.erase(std::remove(children.begin(), children.end(), this), children.end());
     }
 
+    if (loras) {
+        for (auto & kv : *loras) {
+            if (kv.first && kv.first->active_ctx_refs > 0) {
+                kv.first->active_ctx_refs--;
+            }
+        }
+        loras.reset();
+    }
+
     // when training, ggml_opt allocates extra buffers through the scheduler, so the sizes no longer match the expectation
     if (!model.no_alloc() && !opt_ctx) {
         for (size_t i = 0; i < backend_ptrs.size(); ++i) {
@@ -2311,11 +2320,27 @@ void llama_context::set_adapters_lora(llama_adapter_lora ** adapters, size_t n_a
         return;
     }
 
+    synchronize();
+
+    if (loras) {
+        for (auto & kv : *loras) {
+            if (kv.first && kv.first->active_ctx_refs > 0) {
+                kv.first->active_ctx_refs--;
+            }
+        }
+    }
+
     loras.reset(new llama_adapter_loras());
 
     for (size_t i = 0; i < n_adapters; i ++) {
-        if (scales[i] != 0.0f) {
-            loras->insert({adapters[i], scales[i]});
+        if (scales[i] != 0.0f && adapters[i] != nullptr) {
+            auto res = loras->insert({adapters[i], scales[i]});
+            if (res.second) {
+                adapters[i]->active_ctx_refs++;
+                if (!adapters[i]->ensure_gpu_resident()) {
+                    throw std::runtime_error("failed to materialize on-demand GPU LoRA adapter");
+                }
+            }
         }
     }
 

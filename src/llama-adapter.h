@@ -6,6 +6,7 @@
 
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 // TODO: pimpl
@@ -78,8 +79,23 @@ struct llama_adapter_lora {
     // activated lora (aLoRA)
     std::vector<llama_token> alora_invocation_tokens;
 
+    struct ondemand_tensor_slice {
+        ggml_tensor * tensor      = nullptr;
+        size_t        file_offset = 0;
+        size_t        nbytes      = 0;
+    };
+    std::string gguf_source_path;
+    bool        ondemand_gpu_eligible = false;
+    bool        ondemand_gpu_resident = true;
+    int32_t     active_ctx_refs       = 0;
+    std::vector<std::pair<ggml_backend_buffer_type_t, ggml_context *>> dev_ctx_pairs;
+    std::vector<ondemand_tensor_slice> ondemand_slices;
+
     explicit llama_adapter_lora(llama_model * model) : model(model) {}
-    ~llama_adapter_lora() = default;
+    ~llama_adapter_lora();
+
+    bool ensure_gpu_resident();
+    void evict_gpu_if_idle();
 
     llama_adapter_lora_weight * get_weight(ggml_tensor * w);
 

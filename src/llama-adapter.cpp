@@ -13,6 +13,8 @@
 #include <cmath>
 #include <cinttypes>
 #include <cstdio>
+#include <cstdlib>
+#include <mutex>
 #include <random>
 #include <stdexcept>
 
@@ -141,6 +143,154 @@ bool llama_adapter_cvec::apply(
 }
 
 // lora
+
+namespace {
+
+std::mutex g_ondemand_lora_mu;
+std::vector<llama_adapter_lora *> g_ondemand_lora_lru; // front = LRU, back = MRU
+
+int llama_lora_gpu_cache_max() {
+    static const int val = []() -> int {
+        if (const char * e = std::getenv("LLAMA_LORA_GPU_CACHE_MAX"); e && e[0]) {
+            return std::max(0, std::atoi(e));
+        }
+        return 0;
+    }();
+    return val;
+}
+
+bool llama_lora_ondemand_can_eager_load(int max_gpu) {
+    if (max_gpu <= 0) {
+        return true;
+    }
+    std::lock_guard<std::mutex> lock(g_ondemand_lora_mu);
+    return (int) g_ondemand_lora_lru.size() < max_gpu;
+}
+
+void llama_lora_ondemand_register_resident(llama_adapter_lora * adapter) {
+    if (!adapter) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(g_ondemand_lora_mu);
+    g_ondemand_lora_lru.erase(
+        std::remove(g_ondemand_lora_lru.begin(), g_ondemand_lora_lru.end(), adapter),
+        g_ondemand_lora_lru.end());
+    g_ondemand_lora_lru.push_back(adapter);
+}
+
+void llama_lora_ondemand_unregister(llama_adapter_lora * adapter) {
+    if (!adapter) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(g_ondemand_lora_mu);
+    g_ondemand_lora_lru.erase(
+        std::remove(g_ondemand_lora_lru.begin(), g_ondemand_lora_lru.end(), adapter),
+        g_ondemand_lora_lru.end());
+}
+
+} // namespace
+
+llama_adapter_lora::~llama_adapter_lora() {
+    if (ondemand_gpu_eligible) {
+        llama_lora_ondemand_unregister(this);
+    }
+}
+
+void llama_adapter_lora::evict_gpu_if_idle() {
+    if (!ondemand_gpu_eligible || !ondemand_gpu_resident || active_ctx_refs > 0) {
+        return;
+    }
+    for (auto & kv : dev_ctx_pairs) {
+        for (ggml_tensor * t = ggml_get_first_tensor(kv.second); t != nullptr; t = ggml_get_next_tensor(kv.second, t)) {
+            t->data   = nullptr;
+            t->buffer = nullptr;
+        }
+    }
+    bufs.clear();
+    ondemand_gpu_resident = false;
+    LLAMA_LOG_INFO("%s: evicted idle on-demand GPU LoRA '%s' to free VRAM\n", __func__, gguf_source_path.c_str());
+}
+
+bool llama_adapter_lora::ensure_gpu_resident() {
+    if (!ondemand_gpu_eligible) {
+        return true;
+    }
+    std::lock_guard<std::mutex> lock(g_ondemand_lora_mu);
+    if (ondemand_gpu_resident) {
+        g_ondemand_lora_lru.erase(
+            std::remove(g_ondemand_lora_lru.begin(), g_ondemand_lora_lru.end(), this),
+            g_ondemand_lora_lru.end());
+        g_ondemand_lora_lru.push_back(this);
+        return true;
+    }
+
+    const int max_gpu = llama_lora_gpu_cache_max();
+    if (max_gpu > 0) {
+        while ((int) g_ondemand_lora_lru.size() >= max_gpu) {
+            auto it_victim = std::find_if(g_ondemand_lora_lru.begin(), g_ondemand_lora_lru.end(),
+                [this](const llama_adapter_lora * cand) {
+                    return cand != nullptr && cand != this && cand->active_ctx_refs <= 0;
+                });
+            if (it_victim == g_ondemand_lora_lru.end()) {
+                break;
+            }
+            llama_adapter_lora * victim = *it_victim;
+            g_ondemand_lora_lru.erase(it_victim);
+            victim->evict_gpu_if_idle();
+        }
+    }
+
+    FILE * fp = ggml_fopen(gguf_source_path.c_str(), "rb");
+    if (!fp) {
+        LLAMA_LOG_ERROR("%s: failed to open '%s' for on-demand GPU LoRA load\n", __func__, gguf_source_path.c_str());
+        return false;
+    }
+
+    try {
+        llama_file gguf_file(fp);
+        for (auto & kv : dev_ctx_pairs) {
+            for (ggml_tensor * t = ggml_get_first_tensor(kv.second); t != nullptr; t = ggml_get_next_tensor(kv.second, t)) {
+                t->data   = nullptr;
+                t->buffer = nullptr;
+            }
+        }
+        bufs.clear();
+        bufs.reserve(dev_ctx_pairs.size());
+        for (auto & kv : dev_ctx_pairs) {
+            ggml_backend_buffer_ptr buf { ggml_backend_alloc_ctx_tensors_from_buft(kv.second, kv.first) };
+            if (!buf) {
+                throw std::runtime_error("failed to allocate GPU buffer for on-demand LoRA");
+            }
+            bufs.emplace_back(std::move(buf));
+        }
+
+        std::vector<uint8_t> read_buf;
+        for (const auto & sl : ondemand_slices) {
+            read_buf.resize(sl.nbytes);
+            gguf_file.seek(sl.file_offset, SEEK_SET);
+            gguf_file.read_raw(read_buf.data(), sl.nbytes);
+            ggml_backend_tensor_set(sl.tensor, read_buf.data(), 0, sl.nbytes);
+        }
+        std::fclose(fp);
+        ondemand_gpu_resident = true;
+        g_ondemand_lora_lru.push_back(this);
+        LLAMA_LOG_INFO("%s: materialized on-demand GPU LoRA '%s' (resident_lru=%zu/%d)\n",
+                __func__, gguf_source_path.c_str(), g_ondemand_lora_lru.size(), max_gpu);
+        return true;
+    } catch (const std::exception & err) {
+        std::fclose(fp);
+        for (auto & kv : dev_ctx_pairs) {
+            for (ggml_tensor * t = ggml_get_first_tensor(kv.second); t != nullptr; t = ggml_get_next_tensor(kv.second, t)) {
+                t->data   = nullptr;
+                t->buffer = nullptr;
+            }
+        }
+        bufs.clear();
+        ondemand_gpu_resident = false;
+        LLAMA_LOG_ERROR("%s: failed to materialize '%s': %s\n", __func__, gguf_source_path.c_str(), err.what());
+        return false;
+    }
+}
 
 llama_adapter_lora_weight * llama_adapter_lora::get_weight(ggml_tensor * w) {
     const std::string name(w->name);
@@ -392,8 +542,43 @@ static void llama_adapter_lora_init_impl(llama_model & model, FILE * file, llama
         adapter.ab_map[name] = llama_adapter_lora_weight(tensor_a, tensor_b);
     }
 
-    // allocate tensors / buffers and zero
-    {
+    for (auto & it : ctx_map) {
+        adapter.dev_ctx_pairs.emplace_back(it.first, it.second);
+    }
+
+    bool all_non_host_dev = !ctx_map.empty();
+    for (auto & it : ctx_map) {
+        if (ggml_backend_buft_is_host(it.first)) {
+            all_non_host_dev = false;
+            break;
+        }
+    }
+
+    for (auto & it : adapter.ab_map) {
+        auto orig = ab_map[it.first];
+        auto dev  = it.second;
+        for (int side = 0; side < 2; ++side) {
+            ggml_tensor * t_orig = (side == 0) ? orig.a : orig.b;
+            ggml_tensor * t_dev  = (side == 0) ? dev.a  : dev.b;
+            const size_t offs = gguf_get_data_offset(ctx_gguf.get()) + gguf_get_tensor_offset(ctx_gguf.get(), gguf_find_tensor(ctx_gguf.get(), t_orig->name));
+            const size_t size = ggml_nbytes(t_orig);
+            if (offs + size < offs || offs + size > gguf_file.size()) {
+                throw std::runtime_error(format("LoRA tensor '%s' data is not within the file bounds, file is corrupted or incomplete", t_orig->name));
+            }
+            adapter.ondemand_slices.push_back({ t_dev, offs, size });
+        }
+    }
+
+    const int max_gpu_loras = llama_lora_gpu_cache_max();
+    adapter.ondemand_gpu_eligible = (max_gpu_loras > 0 && !adapter.gguf_source_path.empty() && all_non_host_dev);
+    const bool defer_gpu_alloc = adapter.ondemand_gpu_eligible && !llama_lora_ondemand_can_eager_load(max_gpu_loras);
+
+    if (defer_gpu_alloc) {
+        adapter.ondemand_gpu_resident = false;
+        LLAMA_LOG_INFO("%s: deferred on-demand GPU LoRA '%s' (%zu tensors, 0.00 MiB VRAM until active; cache_max=%d)\n",
+                __func__, adapter.gguf_source_path.c_str(), adapter.ab_map.size() * 2, max_gpu_loras);
+    } else {
+        // allocate tensors / buffers and zero
         adapter.ctxs.reserve(ctx_map.size());
         adapter.bufs.reserve(ctx_map.size());
         for (auto & it : ctx_map) {
@@ -406,27 +591,18 @@ static void llama_adapter_lora_init_impl(llama_model & model, FILE * file, llama
             LLAMA_LOG_INFO("%s: %10s LoRA buffer size = %8.2f MiB\n", __func__, ggml_backend_buffer_name(buf.get()), ggml_backend_buffer_get_size(buf.get())/1024.0/1024.0);
             adapter.bufs.emplace_back(std::move(buf));
         }
-    }
 
-    // set tensor data
-    {
+        // set tensor data
         std::vector<uint8_t> read_buf;
-        auto set_tensor = [&](ggml_tensor * orig, ggml_tensor * dev) {
-            const size_t offs = gguf_get_data_offset(ctx_gguf.get()) + gguf_get_tensor_offset(ctx_gguf.get(), gguf_find_tensor(ctx_gguf.get(), orig->name));
-            const size_t size = ggml_nbytes(orig);
-            if (offs + size < offs || offs + size > gguf_file.size()) {
-                throw std::runtime_error(format("LoRA tensor '%s' data is not within the file bounds, file is corrupted or incomplete", orig->name));
-            }
-            read_buf.resize(size);
-            gguf_file.seek(offs, SEEK_SET);
-            gguf_file.read_raw(read_buf.data(), size);
-            ggml_backend_tensor_set(dev, read_buf.data(), 0, size);
-        };
-        for (auto & it : adapter.ab_map) {
-            auto orig = ab_map[it.first];
-            auto dev  = it.second;
-            set_tensor(orig.a, dev.a);
-            set_tensor(orig.b, dev.b);
+        for (const auto & sl : adapter.ondemand_slices) {
+            read_buf.resize(sl.nbytes);
+            gguf_file.seek(sl.file_offset, SEEK_SET);
+            gguf_file.read_raw(read_buf.data(), sl.nbytes);
+            ggml_backend_tensor_set(sl.tensor, read_buf.data(), 0, sl.nbytes);
+        }
+        adapter.ondemand_gpu_resident = true;
+        if (adapter.ondemand_gpu_eligible) {
+            llama_lora_ondemand_register_resident(&adapter);
         }
     }
 
@@ -445,10 +621,18 @@ llama_adapter_lora * llama_adapter_lora_init(llama_model * model, const char * p
         return nullptr;
     }
 
-    llama_adapter_lora * adapter = llama_adapter_lora_init_from_file_ptr(model, file);
-    fclose(file);
-
-    return adapter;
+    llama_adapter_lora * adapter = new llama_adapter_lora(model);
+    adapter->gguf_source_path = path_lora ? path_lora : "";
+    try {
+        llama_adapter_lora_init_impl(*model, file, *adapter);
+        fclose(file);
+        return adapter;
+    } catch (const std::exception & err) {
+        LLAMA_LOG_ERROR("%s: failed to apply lora adapter: %s\n", __func__, err.what());
+        delete adapter;
+        fclose(file);
+        return nullptr;
+    }
 }
 
 llama_adapter_lora * llama_adapter_lora_init_from_file_ptr(llama_model * model, FILE * file) {
@@ -719,6 +903,9 @@ bool llama_adapter_lora_reload_inplace(llama_adapter_lora * adapter, const char 
     if (!adapter || !adapter->model || !path_lora) {
         return false;
     }
+    if (!adapter->ensure_gpu_resident()) {
+        return false;
+    }
     FILE * file = std::fopen(path_lora, "rb");
     if (!file) {
         LLAMA_LOG_ERROR("%s: failed to open '%s'\n", __func__, path_lora);
@@ -812,6 +999,9 @@ bool llama_adapter_lora_reload_inplace(llama_adapter_lora * adapter, const char 
 
 bool llama_adapter_lora_export_gguf(const llama_adapter_lora * adapter, const char * path_out) {
     if (!adapter || !adapter->model || !path_out || !path_out[0]) {
+        return false;
+    }
+    if (!const_cast<llama_adapter_lora *>(adapter)->ensure_gpu_resident()) {
         return false;
     }
 
