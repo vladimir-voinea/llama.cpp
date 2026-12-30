@@ -53,7 +53,8 @@ void volta_fattn_f16_fwd_lse(
     int T, int L_kv, int s_pos,
     int H, int H_kv, int window,
     float scale,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    bool fp16_vkq = false);
 
 // Forward with Q4_1 KV saving exact per-row LSE[H, T] (FP32) and O[T, H, 128] (FP32)
 void volta_fattn_q4_1_fwd_lse(
@@ -65,7 +66,8 @@ void volta_fattn_q4_1_fwd_lse(
     int T, int L_kv, int s_pos,
     int H, int H_kv, int window,
     float scale,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    bool fp16_vkq = false);
 
 // Backward prep: D[h, t] = sum_d dO[t, h, d] * O[t, h, d]
 void volta_fattn_bwd_prep_d(

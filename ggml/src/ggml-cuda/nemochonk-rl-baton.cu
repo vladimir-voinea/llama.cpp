@@ -3,6 +3,7 @@
 #include "volta-rl-bwd-ops.cuh"
 #include "common-arch.cuh"
 #include "common-context.cuh"
+#include "common-float.cuh"
 #include "ggml-backend-impl.h"
 
 #include <algorithm>
@@ -132,6 +133,50 @@ static __global__ void k_nb_sum_split_pair_add_vec4(
 static inline void nb_launch_f32_to_bf16_split_pair(const float * src, __nv_bfloat16 * dst_pair, int64_t N, cudaStream_t stream) {
     const int64_t n4 = (N + 3) >> 2;
     k_nb_f32_to_bf16_split_pair<<<int((n4 + 255) / 256), 256, 0, stream>>>(src, dst_pair, N);
+}
+
+static __global__ void k_nb_round_f8_e4m3_inplace(float * __restrict__ dst, int64_t N) {
+    const int64_t i4 = (int64_t(blockIdx.x) * blockDim.x + threadIdx.x) << 2;
+    if (i4 + 3 < N) {
+        float4 v = *reinterpret_cast<const float4 *>(dst + i4);
+        v.x = ggml_cuda_f8_e4m3_to_fp32(ggml_cuda_fp32_to_f8_e4m3(v.x));
+        v.y = ggml_cuda_f8_e4m3_to_fp32(ggml_cuda_fp32_to_f8_e4m3(v.y));
+        v.z = ggml_cuda_f8_e4m3_to_fp32(ggml_cuda_fp32_to_f8_e4m3(v.z));
+        v.w = ggml_cuda_f8_e4m3_to_fp32(ggml_cuda_fp32_to_f8_e4m3(v.w));
+        *reinterpret_cast<float4 *>(dst + i4) = v;
+    } else {
+        for (int64_t i = i4; i < N; ++i) {
+            dst[i] = ggml_cuda_f8_e4m3_to_fp32(ggml_cuda_fp32_to_f8_e4m3(dst[i]));
+        }
+    }
+}
+
+static inline void nb_launch_round_f8_e4m3_inplace(float * dst, int64_t N, cudaStream_t stream) {
+    if (N <= 0) return;
+    const int64_t n4 = (N + 3) >> 2;
+    k_nb_round_f8_e4m3_inplace<<<int((n4 + 255) / 256), 256, 0, stream>>>(dst, N);
+}
+
+static __global__ void k_nb_round_f16_inplace(float * __restrict__ dst, int64_t N) {
+    const int64_t i4 = (int64_t(blockIdx.x) * blockDim.x + threadIdx.x) << 2;
+    if (i4 + 3 < N) {
+        float4 v = *reinterpret_cast<const float4 *>(dst + i4);
+        v.x = __half2float(__float2half_rn(v.x));
+        v.y = __half2float(__float2half_rn(v.y));
+        v.z = __half2float(__float2half_rn(v.z));
+        v.w = __half2float(__float2half_rn(v.w));
+        *reinterpret_cast<float4 *>(dst + i4) = v;
+    } else {
+        for (int64_t i = i4; i < N; ++i) {
+            dst[i] = __half2float(__float2half_rn(dst[i]));
+        }
+    }
+}
+
+static inline void nb_launch_round_f16_inplace(float * dst, int64_t N, cudaStream_t stream) {
+    if (N <= 0) return;
+    const int64_t n4 = (N + 3) >> 2;
+    k_nb_round_f16_inplace<<<int((n4 + 255) / 256), 256, 0, stream>>>(dst, N);
 }
 
 static inline void nb_launch_sum_split_pair(const float * src_pair, float * dst, int64_t N, cudaStream_t stream) {
@@ -3047,7 +3092,7 @@ static void nb_dense_fwd(
         const nemochonk_baton_layer_desc & L, int proj,
         const float * X, float * Y, float * lora_tmp,
         __nv_bfloat16 * bf16_pair, float * split_y, float * lora_w_f32,
-        int T, cudaStream_t stream, bool x_bf16_ready = false) {
+        int T, cudaStream_t stream, bool x_bf16_ready = false, bool allow_fast_f16_lora = true) {
     const int M = L.w_M[proj];
     const int K = L.w_K[proj];
     if (fast_tc && cb) {
@@ -3073,12 +3118,21 @@ static void nb_dense_fwd(
         if (L.lora_a[proj] && L.lora_b[proj] && L.lora_r[proj] > 0 && L.lora_scale[proj] != 0.0f) {
             const int r = L.lora_r[proj];
             const float sc = L.lora_scale[proj];
-            const int64_t na = int64_t(r) * K;
-            const int64_t nb = int64_t(M) * r;
-            k_nb_f16_to_f32<<<int((((na + 3) >> 2) + 255) / 256), 256, 0, stream>>>(reinterpret_cast<const half *>(L.lora_a[proj]), lora_w_f32, na);
-            cublasSgemm(cb, CUBLAS_OP_T, CUBLAS_OP_N, r, T, K, &one, lora_w_f32, K, X, K, &zero, lora_tmp, r);
-            k_nb_f16_to_f32<<<int((((nb + 3) >> 2) + 255) / 256), 256, 0, stream>>>(reinterpret_cast<const half *>(L.lora_b[proj]), lora_w_f32, nb);
-            cublasSgemm(cb, CUBLAS_OP_T, CUBLAS_OP_N, M, T, r, &sc, lora_w_f32, r, lora_tmp, r, &one, Y, M);
+            if (allow_fast_f16_lora && r <= 64 && T <= 2048 && ggml_cuda_rl_exact_k_mode() != 1) {
+                nemochonk_fast_dense_lora_a_f16(
+                    reinterpret_cast<const half *>(L.lora_a[proj]), X, lora_tmp,
+                    K, r, T, K, K, r, stream);
+                nemochonk_fast_dense_lora_b_scale_add(
+                    reinterpret_cast<const half *>(L.lora_b[proj]), lora_tmp, Y, Y,
+                    sc, r, M, T, r, r, M, M, stream);
+            } else {
+                const int64_t na = int64_t(r) * K;
+                const int64_t nb = int64_t(M) * r;
+                k_nb_f16_to_f32<<<int((((na + 3) >> 2) + 256 - 1) / 256), 256, 0, stream>>>(reinterpret_cast<const half *>(L.lora_a[proj]), lora_w_f32, na);
+                cublasSgemm(cb, CUBLAS_OP_T, CUBLAS_OP_N, r, T, K, &one, lora_w_f32, K, X, K, &zero, lora_tmp, r);
+                k_nb_f16_to_f32<<<int((((nb + 3) >> 2) + 256 - 1) / 256), 256, 0, stream>>>(reinterpret_cast<const half *>(L.lora_b[proj]), lora_w_f32, nb);
+                cublasSgemm(cb, CUBLAS_OP_T, CUBLAS_OP_N, M, T, r, &sc, lora_w_f32, r, lora_tmp, r, &one, Y, M);
+            }
         }
         return;
     }
@@ -3186,11 +3240,12 @@ static void nb_moe_exp_fwd(
         float * Y, float * lora_tmp, float * lora_y,
         int K, int M, int n_exp, int n_in_slots, int n_used, int T,
         bool X_is_permuted, bool Y_is_permuted,
-        cudaStream_t stream) {
+        cudaStream_t stream,
+        bool allow_q8_act = true) {
     if (fast_tc) {
         nemochonk_moe_mxfp4_grouped_fwd(
             w_mxfp4, X, sorted_te, tiles, d_n_tiles, max_tiles,
-            Y, K, M, n_in_slots, n_used, nb1, nb2, X_is_permuted, Y_is_permuted, stream);
+            Y, K, M, n_in_slots, n_used, nb1, nb2, X_is_permuted, Y_is_permuted, stream, allow_q8_act);
         if (lora_a && lora_b && r_exp > 0 && sc != 0.0f) {
             nemochonk_moe_lora_grouped_fwd_add(
                 reinterpret_cast<const half *>(lora_a), reinterpret_cast<const half *>(lora_b),
@@ -3715,9 +3770,11 @@ static bool nb_run_episode(
         k_nb_layernorm_fwd<<<T, 256, 0, stream>>>(x_a, L.idx_q_norm, L.idx_q_norm_b, idx_ln, T, D, m.ln_eps);
         if (fast_tc && cb) {
             const int64_t nx = int64_t(T) * D;
+            const int64_t nq_idx = int64_t(T) * ih * id;
             const float one = 1.0f, zero = 0.0f, wsc = 1.0f / std::sqrt(float(ih * id));
-            nb_launch_f32_to_bf16(idx_ln, bf16_tmp, nx, stream);
-            cublasGemmEx(cb, CUBLAS_OP_T, CUBLAS_OP_N, ih * id, T, D, &one, L.idx_wq_b, CUDA_R_16BF, D, bf16_tmp, CUDA_R_16BF, D, &zero, idx_q, CUDA_R_32F, ih * id, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+            nb_launch_f32_to_bf16_split_pair(idx_ln, bf16_tmp, nx, stream);
+            cublasGemmEx(cb, CUBLAS_OP_T, CUBLAS_OP_N, ih * id, 2 * T, D, &one, L.idx_wq_b, CUDA_R_16BF, D, bf16_tmp, CUDA_R_16BF, D, &zero, split_y, CUDA_R_32F, ih * id, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+            nb_launch_sum_split_pair(split_y, idx_q, nq_idx, stream);
             // blk.{il}.indexer.proj.weight is GGML_TYPE_F32 (not BF16!)
             cublasGemmEx(cb, CUBLAS_OP_T, CUBLAS_OP_N, ih, T, D, &wsc, L.idx_proj, CUDA_R_32F, D, x_a, CUDA_R_32F, D, &zero, idx_w, CUDA_R_32F, ih, CUBLAS_COMPUTE_32F_PEDANTIC, CUBLAS_GEMM_DEFAULT);
         } else {
@@ -3733,11 +3790,13 @@ static bool nb_run_episode(
     const bool p1_split_bf16 = !(std::getenv("NB_SPLIT_P1") && std::getenv("NB_SPLIT_P1")[0] == '0') || (router_id_mode != 0);
     const bool recomp_split_bf16 = (std::getenv("NB_SPLIT_RECOMP") && std::getenv("NB_SPLIT_RECOMP")[0] == '1') || (router_id_mode != 0);
     const bool bwd_split_dy_all = (std::getenv("NB_SPLIT_DY") && std::getenv("NB_SPLIT_DY")[0] == '1');
+    const bool mqa_ste_f8 = (m.mqa_kv_f8_e4m3 != 0 && router_id_mode == 0);
+    const bool moe_q8_act = (router_id_mode == 0);
     auto dense_fwd = [&](const nemochonk_baton_layer_desc & L, int proj, const float * X, float * Y, int T, bool x_ready = false) {
-        nb_dense_fwd(cb, fast_tc, p1_split_bf16, L, proj, X, Y, lora_tmp, bf16_tmp, split_y, lora_w_f32, T, stream, x_ready);
+        nb_dense_fwd(cb, fast_tc, p1_split_bf16, L, proj, X, Y, lora_tmp, bf16_tmp, split_y, lora_w_f32, T, stream, x_ready, router_id_mode == 0);
     };
     auto dense_fwd_recomp = [&](const nemochonk_baton_layer_desc & L, int proj, const float * X, float * Y, int T, bool x_ready = false) {
-        nb_dense_fwd(cb, fast_tc, recomp_split_bf16, L, proj, X, Y, lora_tmp, bf16_tmp, split_y, lora_w_f32, T, stream, x_ready);
+        nb_dense_fwd(cb, fast_tc, recomp_split_bf16, L, proj, X, Y, lora_tmp, bf16_tmp, split_y, lora_w_f32, T, stream, x_ready, router_id_mode == 0);
     };
     auto dense_bwd = [&](const nemochonk_baton_layer_desc & L, int il, int proj, const float * X, const float * dY, float * dX, float beta_dx, int T) {
         // Use 15-bit Split-BF16 dY on mHC-output projections (O, LAT_UP, SHEXP_DOWN, FFN_DOWN) -> <0.25% 40L grad precision at +40ms!
@@ -3826,16 +3885,26 @@ static bool nb_run_episode(
         } else {
             const int mi = mqa_idx[il];
             dense_fwd(L, NB_PROJ_Q, x_att, q_buf, T, false);
+            if (mqa_ste_f8) {
+                nb_launch_round_f16_inplace(q_buf, int64_t(T) * H_mqa * Hd, stream);
+            }
             float * k_dst = K_all + (size_t(mi) * N + p0) * Hd;
             float * v_dst = V_all + (size_t(mi) * N + p0) * Hd;
             if (write_kv_cache) {
                 dense_fwd(L, NB_PROJ_K, x_att, k_dst, T, true);
                 dense_fwd(L, NB_PROJ_V, x_att, v_dst, T, true);
+                if (mqa_ste_f8) {
+                    nb_launch_round_f8_e4m3_inplace(k_dst, int64_t(T) * Hd, stream);
+                    nb_launch_round_f8_e4m3_inplace(v_dst, int64_t(T) * Hd, stream);
+                }
                 if (need_sparse) {
                     const int id = m.idx_head_dim;
                     float * ik_dst = idx_k_all + (size_t(mi) * N + p0) * id;
                     nemochonk_rl_exact_bf16_mm(L.idx_wk, x_att, k_buf, id, T, D, D, D, id, 1.0f, 0.0f, stream);
                     k_nb_layernorm_fwd<<<T, 256, 0, stream>>>(k_buf, L.idx_k_norm, L.idx_k_norm_b, ik_dst, T, id, m.ln_eps);
+                    if (mqa_ste_f8) {
+                        nb_launch_round_f8_e4m3_inplace(ik_dst, int64_t(T) * id, stream);
+                    }
                 }
             }
             if (write_kv_cache) p1_tic();
@@ -3910,7 +3979,7 @@ static bool nb_run_episode(
                 if (write_kv_cache) p1_tic();
                 nemochonk_moe_mxfp4_grouped_fwd(L.ffn_up_exps, lat_b, moe_sorted_te, moe_tiles, moe_n_tiles, max_tiles,
                     uexp_b, m.moe_latent, m.moe_ff, 1, m.n_expert_used, L.ffn_up_exps_nb1, L.ffn_up_exps_nb2,
-                    /*X_is_permuted=*/false, /*Y_is_permuted=*/true, stream);
+                    /*X_is_permuted=*/false, /*Y_is_permuted=*/true, stream, moe_q8_act);
                 if (write_kv_cache) p1_toc(prof.p1_mxfp4_fwd);
                 if (write_kv_cache) p1_tic();
                 if (has_up_lora) {
@@ -3934,7 +4003,7 @@ static bool nb_run_episode(
                 if (write_kv_cache) p1_tic();
                 nemochonk_moe_mxfp4_grouped_fwd(L.ffn_down_exps, aexp_b, moe_sorted_te, moe_tiles, moe_n_tiles, max_tiles,
                     oexp_b, m.moe_ff, m.moe_latent, m.n_expert_used, m.n_expert_used, L.ffn_down_exps_nb1, L.ffn_down_exps_nb2,
-                    /*X_is_permuted=*/true, /*Y_is_permuted=*/true, stream);
+                    /*X_is_permuted=*/true, /*Y_is_permuted=*/true, stream, moe_q8_act);
                 if (write_kv_cache) p1_toc(prof.p1_mxfp4_fwd);
                 if (write_kv_cache) p1_tic();
                 if (has_dn_lora) {
@@ -4294,6 +4363,9 @@ static bool nb_run_episode(
                     if (!is_batched) mqa_tk = compute_sparse_topk(L, mi, x_att, p0, T, /*from_cache=*/true);
                 } else {
                     dense_fwd_recomp(L, NB_PROJ_Q, x_att, q_buf, T);
+                    if (mqa_ste_f8) {
+                        nb_launch_round_f16_inplace(q_buf, int64_t(T) * H_mqa * Hd, stream);
+                    }
                     if (is_batched) {
                         k_nb_mqa_fwd_batch<<<T, dim3(32, 16), 0, stream>>>(
                             q_buf, K_all + size_t(mi) * N * Hd, V_all + size_t(mi) * N * Hd,

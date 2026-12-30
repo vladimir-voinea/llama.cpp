@@ -2,6 +2,7 @@
 #include "volta-rl-bwd-q4k.cuh"
 #include "volta-rl-bwd-ops.cuh"
 #include "volta-rl-bwd-fattn.cuh"
+#include "nemochonk-rl-ops.cuh"
 #include "mmq-volta-q4k.cuh"
 #include "mm.cuh"
 #include "common.cuh"
@@ -329,22 +330,30 @@ static inline bool vb_check(cudaStream_t s, const char * stage, int il) {
     return true;
 }
 
-// Y[T, M] += scale * (X_h[T, K] @ A[r, K]^T) @ B[M, r]^T
-// On Volta (sm_70): uses batch-size-invariant volta_rl_exact_f16_mm matching mm.cu under VOLTA_RL_EXACT_K=1.
+// Y[T, M] += scale * (X[T, K] @ A[r, K]^T) @ B[M, r]^T
+// On Volta (sm_70): dispatches HMMA.884 nemochonk_fast_dense_lora_a_f16 + nemochonk_fast_dense_lora_b_scale_add
+// matching llama-server forward bit-for-bit (or exact FP32-input volta_rl_exact_f16_mm under RL_EXACT_K=1 / fd_check).
 // On Ampere/Hopper/Blackwell (cc >= 800, e.g. sm_120 G4): uses cuBLAS FP16->FP32 Tensor Cores matching llama-server.
 static void lora_fwd_add(
     cublasHandle_t handle,
+    const float * X_f32,
     const half * X_h,
     const half * A_h, const half * B_h,
     float * Y_f32,
     float * tmp_ha_f32, half * out_ha_h,
     int T, int M, int K, int r, float scale,
     bool use_cublas,
+    bool exact_fd_mode,
     cudaStream_t stream)
 {
     if (!A_h || !B_h || r <= 0 || scale == 0.0f) return;
     const int64_t nr = (int64_t)T * r;
     if (use_cublas) {
+        if (!exact_fd_mode && X_f32 != nullptr && !ggml_cuda_rl_exact_k_enabled()) {
+            nemochonk_fast_dense_lora_a_f16(A_h, X_f32, tmp_ha_f32, K, r, T, K, K, r, stream);
+            nemochonk_fast_dense_lora_b_scale_add(B_h, tmp_ha_f32, Y_f32, Y_f32, scale, r, M, T, r, r, M, M, stream);
+            return;
+        }
         const float one = 1.0f, zero = 0.0f;
         cublas_check(cublasGemmEx(
             handle, CUBLAS_OP_T, CUBLAS_OP_N,
@@ -368,11 +377,19 @@ static void lora_fwd_add(
         return;
     }
     (void)handle;
-    // 1. tmp_ha_f32[T, r] = X_h[T, K] @ A_h[r, K]^T
+    if (!exact_fd_mode && X_f32 != nullptr && !ggml_cuda_rl_exact_k_enabled()) {
+        nemochonk_fast_dense_lora_a_f16(A_h, X_f32, tmp_ha_f32, K, r, T, K, K, r, stream);
+        nemochonk_fast_dense_lora_b_scale_add(B_h, tmp_ha_f32, Y_f32, Y_f32, scale, r, M, T, r, r, M, M, stream);
+        return;
+    }
+    if (X_f32 != nullptr && ggml_cuda_rl_exact_k_enabled()) {
+        volta_rl_exact_f16_mm(A_h, X_f32, false, tmp_ha_f32, r, T, K, 1.0f, 0.0f, stream);
+        volta_rl_exact_f16_mm(B_h, tmp_ha_f32, false, Y_f32, M, T, r, scale, 1.0f, stream);
+        return;
+    }
+    // FD check fallback (differentiates w.r.t. FP16 X_h / out_ha_h matching linear_lora_bwd!)
     volta_rl_exact_f16_mm(A_h, X_h, true, tmp_ha_f32, r, T, K, 1.0f, 0.0f, stream);
-    // Cast tmp_ha_f32 -> out_ha_h
     volta_bt_f32_to_f16_kernel<<<(int)((nr + 255) / 256), 256, 0, stream>>>(tmp_ha_f32, out_ha_h, nr);
-    // 2. Y_f32[T, M] += scale * out_ha_h[T, r] @ B_h[M, r]^T
     volta_rl_exact_f16_mm(B_h, out_ha_h, true, Y_f32, M, T, r, scale, 1.0f, stream);
 }
 
@@ -1081,6 +1098,7 @@ struct VoltaBatonTrainer {
                     // Allocate d_master + d_grad up front; lazily allocate AdamW moments d_m/d_v only when do_step!=0 (saves 1.09 GiB V100 VRAM!)
                     if (cudaMalloc(&d_master, bytes) != cudaSuccess ||
                         cudaMalloc(&d_grad,   bytes) != cudaSuccess) {
+                        (void)cudaGetLastError();
                         release_opt();
                         err = "OOM FP32 LoRA master/grad buffers";
                         return false;
@@ -1249,10 +1267,10 @@ struct VoltaBatonTrainer {
             } else {
                 sm80_q4k_fwd_f16(cublas, L.w_q4k[p], xh, y32, d_w_f16_buf, w_f16_buf_elems, M_out, T, K_in, stream);
             }
-            lora_fwd_add(cublas, xh,
+            lora_fwd_add(cublas, xf32, xh,
                          reinterpret_cast<const half *>(L.lora_a[p]),
                          reinterpret_cast<const half *>(L.lora_b[p]),
-                         y32, s_ha_f32, s_ha_h, T, M_out, K_in, L.lora_r[p], L.lora_scale[p], !is_volta_sm70, stream);
+                         y32, s_ha_f32, s_ha_h, T, M_out, K_in, L.lora_r[p], L.lora_scale[p], !is_volta_sm70, force_fp16_fwd, stream);
         };
         run_proj(VB_PROJ_Q,    s_x_norm, s_x_norm_h, s_q_pre,    Q_dim,  D);
         vb_check(stream, "fwd_proj_q", il);
@@ -1298,19 +1316,22 @@ struct VoltaBatonTrainer {
                 const int64_t blk_off = (int64_t)kv_s * blks_per_tok;
                 const int64_t n_blks  = (int64_t)T    * blks_per_tok;
                 bool copied_fwd = false;
-                if (m.fwd_k_cache_q4_1 && m.fwd_v_cache_q4_1 &&
-                    m.fwd_k_cache_q4_1[il] && m.fwd_v_cache_q4_1[il] &&
-                    kv_s >= 0 && kv_s + T <= m.fwd_kv_max_tokens) {
+                const int fwd_avail = (m.fwd_k_cache_q4_1 && m.fwd_v_cache_q4_1 &&
+                                       m.fwd_k_cache_q4_1[il] && m.fwd_v_cache_q4_1[il] &&
+                                       kv_s >= 0 && kv_s < m.fwd_kv_max_tokens)
+                    ? std::min(T, m.fwd_kv_max_tokens - kv_s)
+                    : 0;
+                if (fwd_avail == T) {
                     const size_t src_off_bytes = (size_t)blk_off * sizeof(volta_block_q4_1);
                     const size_t copy_bytes    = (size_t)n_blks  * sizeof(volta_block_q4_1);
                     const cudaError_t ek = cudaMemcpyAsync(
                         k_q4 + blk_off,
                         static_cast<const char *>(m.fwd_k_cache_q4_1[il]) + src_off_bytes,
-                        copy_bytes, cudaMemcpyDeviceToDevice, stream);
+                        copy_bytes, cudaMemcpyDefault, stream);
                     const cudaError_t ev = cudaMemcpyAsync(
                         v_q4 + blk_off,
                         static_cast<const char *>(m.fwd_v_cache_q4_1[il]) + src_off_bytes,
-                        copy_bytes, cudaMemcpyDeviceToDevice, stream);
+                        copy_bytes, cudaMemcpyDefault, stream);
                     if (ek == cudaSuccess && ev == cudaSuccess) {
                         copied_fwd = true;
                     } else {
@@ -1322,12 +1343,25 @@ struct VoltaBatonTrainer {
                     volta_bt_launch_fwht<64,  float>(s_v_pre, s_d_v, (int64_t)T * H_kv * (Hd / 64), stream);
                     volta_quantize_f32_to_q4_1(s_d_k, k_q4 + blk_off, n_blks, stream);
                     volta_quantize_f32_to_q4_1(s_d_v, v_q4 + blk_off, n_blks, stream);
+                    if (fwd_avail > 0) {
+                        const size_t src_off_bytes = (size_t)blk_off * sizeof(volta_block_q4_1);
+                        const size_t copy_bytes    = (size_t)fwd_avail * (size_t)blks_per_tok * sizeof(volta_block_q4_1);
+                        (void)cudaMemcpyAsync(
+                            k_q4 + blk_off,
+                            static_cast<const char *>(m.fwd_k_cache_q4_1[il]) + src_off_bytes,
+                            copy_bytes, cudaMemcpyDefault, stream);
+                        (void)cudaMemcpyAsync(
+                            v_q4 + blk_off,
+                            static_cast<const char *>(m.fwd_v_cache_q4_1[il]) + src_off_bytes,
+                            copy_bytes, cudaMemcpyDefault, stream);
+                    }
                 }
             }
             // 4. FlashAttention forward over Hadamard-rotated Q4_1 Global KV (saving exact LSE for STE backward) + inverse V rotation
+            const bool fa_fp16_vkq = (is_volta_sm70 && !force_fp16_fwd);
             volta_fattn_q4_1_fwd_lse(
                 s_q_h, k_q4, v_q4,
-                s_attn_o, s_lse, T, kv_s + T, kv_s, H, H_kv, 0, kq_scale, stream);
+                s_attn_o, s_lse, T, kv_s + T, kv_s, H, H_kv, 0, kq_scale, stream, fa_fp16_vkq);
             volta_bt_launch_fwht<64, float>(s_attn_o, s_attn_o, (int64_t)T * H * (Hd / 64), stream);
         } else {
             if (write_kv) {
@@ -1337,9 +1371,10 @@ struct VoltaBatonTrainer {
                 cudaMemcpyAsync(d_v_cache[il] + kv_off, s_v_h, kv_bytes, cudaMemcpyDeviceToDevice, stream);
             }
             // 4. FlashAttention forward over F16 SWA/Global KV (saving LSE for backward)
+            const bool fa_fp16_vkq = (is_volta_sm70 && !force_fp16_fwd);
             volta_fattn_f16_fwd_lse(
                 s_q_h, d_k_cache[il], d_v_cache[il],
-                s_attn_o, s_lse, T, kv_s + T, kv_s, H, H_kv, window, kq_scale, stream);
+                s_attn_o, s_lse, T, kv_s + T, kv_s, H, H_kv, window, kq_scale, stream, fa_fp16_vkq);
         }
         (void)save_lse;
         vb_check(stream, L.is_swa ? "fwd_fattn_swa" : "fwd_fattn_global", il);
@@ -1371,11 +1406,11 @@ struct VoltaBatonTrainer {
         run_proj(VB_PROJ_FFN_UP,   s_ffn_norm, s_ffn_norm_h, s_ffn_up,   I, D);
         {
             const int64_t ni = (int64_t)T * I;
-            // s_df_gate is unused during forward_layer -> holds exact unrounded FP32 SwiGLU for MMQ ffn_down!
+            // s_df_gate is unused during forward_layer -> holds exact unrounded FP32 SwiGLU for MMQ & HMMA LoRA ffn_down!
             volta_bt_swiglu_fwd_kernel<<<(int)((ni + 255) / 256), 256, 0, stream>>>(
-                s_ffn_gate, s_ffn_up, s_ffn_act_h, mmq_fwd ? s_df_gate : nullptr, ni);
+                s_ffn_gate, s_ffn_up, s_ffn_act_h, s_df_gate, ni);
         }
-        run_proj(VB_PROJ_FFN_DOWN, mmq_fwd ? s_df_gate : nullptr, s_ffn_act_h, s_ffn_down, D, I);
+        run_proj(VB_PROJ_FFN_DOWN, s_df_gate, s_ffn_act_h, s_ffn_down, D, I);
         if (save_ffn_cache && il < n_ffn_cache_layers && d_ffn_down_cache[il] != nullptr) {
             const int64_t ni = (int64_t)T * I;
             volta_bt_f32_to_f16_kernel<<<(int)((ni + 255) / 256), 256, 0, stream>>>(s_ffn_gate, d_ffn_gate_cache[il], ni);
@@ -2228,8 +2263,15 @@ bool ggml_cuda_rl_baton_fd_check(
     if (leg_len <= 0) leg_len = 512;
     if (fd_eps <= 0.0f) fd_eps = 2e-2f;
 
+    // Run smooth FP16 Global KV during FD check so 4-bit Q4_1 nibble step discontinuities do not corrupt central differences
+    volta_baton_model_desc m_fd = *model;
+    m_fd.global_kv_q4_1   = 0;
+    m_fd.fwd_k_cache_q4_1 = nullptr;
+    m_fd.fwd_v_cache_q4_1 = nullptr;
+    m_fd.fwd_kv_max_tokens= 0;
+
     std::string err;
-    if (!tr.ensure_init(*model, leg_len, stream, err)) {
+    if (!tr.ensure_init(m_fd, leg_len, stream, err)) {
         snprintf(out->err, sizeof(out->err), "%s", err.c_str());
         return false;
     }
@@ -2255,7 +2297,7 @@ bool ggml_cuda_rl_baton_fd_check(
     double loss0 = 0, k1 = 0, k3 = 0, km = 0;
     int64_t cc = 0, nt = 0;
     int32_t lg = 0, ln = 0, ph = 0;
-    if (!tr.run_episode(*model, *ep, leg_len, n_asst, 0.0f, false, true,
+    if (!tr.run_episode(m_fd, *ep, leg_len, n_asst, 0.0f, false, true,
                         loss0, k1, k3, km, cc, nt, lg, ln, ph, stream, err)) {
         tr.loss_scale = saved_ls;
         snprintf(out->err, sizeof(out->err), "%s", err.c_str());
@@ -2266,7 +2308,7 @@ bool ggml_cuda_rl_baton_fd_check(
     // 2. Test 3 probe layers: 0 (deepest chain rule!), n_layer/2 (mid), n_layer-1 (top)
     // Full-tensor directional FD along normalized gradient v_j = fd_eps * g_j / max|g| across ALL M*r elements
     // of ffn_down.lora_b! Eliminates 1-element FP16 staircase noise while staying strictly in the linear regime!
-    const int probes[3] = { 0, model->n_layer / 2, model->n_layer - 1 };
+    const int probes[3] = { 0, m_fd.n_layer / 2, m_fd.n_layer - 1 };
     double max_rel = 0.0;
     const float dir_eps = (fd_eps > 0.0f && fd_eps < 0.05f) ? fd_eps : 2e-3f;
 
@@ -2306,7 +2348,7 @@ bool ggml_cuda_rl_baton_fd_check(
             double lv = 0, tk1 = 0, tk3 = 0, tkm = 0;
             int64_t tcc = 0, tnt = 0; int32_t tlg = 0, tln = 0, tph = 0;
             std::string terr;
-            tr.run_episode(*model, *ep, leg_len, n_asst, 0.0f, false, false,
+            tr.run_episode(m_fd, *ep, leg_len, n_asst, 0.0f, false, false,
                            lv, tk1, tk3, tkm, tcc, tnt, tlg, tln, tph, stream, terr);
             cudaStreamSynchronize(stream);
             return lv;

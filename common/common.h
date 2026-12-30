@@ -456,10 +456,10 @@ struct common_params_speculative {
             return base;
         }
         if (has_dflash()) {
-            const int32_t c1 = env_int_clamped("LLAMA_SPEC_DFLASH_C1", std::max<int32_t>(base, 15), 0, 15);
-            const int32_t c2 = env_int_clamped("LLAMA_SPEC_DFLASH_C2", std::max<int32_t>(base, 11), 0, 15);
-            const int32_t c4 = env_int_clamped("LLAMA_SPEC_DFLASH_C4", base,                        0, 15);
-            const int32_t c8 = env_int_clamped("LLAMA_SPEC_DFLASH_C8", base,                        0, 15);
+            const int32_t c1 = env_int_clamped("LLAMA_SPEC_DFLASH_C1", std::min<int32_t>(base, 7), 0, 15);
+            const int32_t c2 = env_int_clamped("LLAMA_SPEC_DFLASH_C2", std::min<int32_t>(base, 7), 0, 15);
+            const int32_t c4 = env_int_clamped("LLAMA_SPEC_DFLASH_C4", std::min<int32_t>(base, 7), 0, 15);
+            const int32_t c8 = env_int_clamped("LLAMA_SPEC_DFLASH_C8", std::min<int32_t>(base, 3), 0, 15);
             if (c <= 1) return c1;
             if (c == 2) return c2;
             if (c <= 4) return c4;

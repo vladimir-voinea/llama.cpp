@@ -5814,6 +5814,7 @@ struct nb_model_desc {
     const void  * output_w_bf16;
     uint64_t lora_version;
     const nb_layer_desc * layers;
+    int mqa_kv_f8_e4m3;
 };
 } // namespace
 
@@ -6020,6 +6021,7 @@ bool llama_context::rl_baton_step(
         if (!build_nb_model_desc(model, loras.get(), cvec.get(), layer_descs, mdesc, active_lora, out->err, sizeof(out->err))) {
             return false;
         }
+        mdesc.mqa_kv_f8_e4m3 = (params_mem.type_k == GGML_TYPE_F8_E4M3) ? 1 : 0;
         const bool ok = fn_step(backend, &mdesc, episodes, n_episodes, cfg, out);
         if (ok && cfg && cfg->do_step && !out->found_inf && active_lora) {
             active_lora->version += 1;

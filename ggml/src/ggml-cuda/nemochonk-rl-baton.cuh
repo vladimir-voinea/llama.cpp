@@ -133,6 +133,7 @@ struct nemochonk_baton_model_desc {
 
     uint64_t lora_version;
     const nemochonk_baton_layer_desc * layers;
+    int mqa_kv_f8_e4m3; // 1 when ctx_tgt runs -ctk f8_e4m3 -ctv f8_e4m3 (exact STE forward/backward parity)
 };
 
 bool ggml_cuda_nemochonk_rl_baton_step(

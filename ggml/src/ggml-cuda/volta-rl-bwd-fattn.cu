@@ -173,7 +173,7 @@ __device__ __forceinline__ void fa_transpose_32x128_to_128x32(
 // 1. Forward Flash Attention (F16 or Q4_1 KV) with exact LSE save
 //    BQ=32, BK=32, Hd=128, 4 warps = 128 threads, occ=2, 0 spills
 // ---------------------------------------------------------------------------
-template <bool IS_Q4_1>
+template <bool IS_Q4_1, bool FP16_VKQ = false>
 __global__ void __launch_bounds__(128, 2)
 volta_fattn_fwd_lse_kernel(
     const half * __restrict__ Q,
@@ -287,13 +287,15 @@ volta_fattn_fwd_lse_kernel(
         fa_transpose_32x128_to_128x32<128>(sK, sVt, tid);
         __syncthreads();
 
-        const float a_even = sAlpha[i_base];
-        const float a_odd  = sAlpha[i_base + 2];
+        const float a_even = FP16_VKQ ? __half2float(__float2half_rn(sAlpha[i_base]))     : sAlpha[i_base];
+        const float a_odd  = FP16_VKQ ? __half2float(__float2half_rn(sAlpha[i_base + 2])) : sAlpha[i_base + 2];
         #pragma unroll
         for (int j = 0; j < 4; ++j)
             #pragma unroll
-            for (int l = 0; l < 8; ++l)
-                o_acc[j][l] *= (l & 2) ? a_odd : a_even;
+            for (int l = 0; l < 8; ++l) {
+                const float v = o_acc[j][l] * ((l & 2) ? a_odd : a_even);
+                o_acc[j][l] = FP16_VKQ ? __half2float(__float2half_rn(v)) : v;
+            }
 
         #pragma unroll
         for (int ks = 0; ks < 4; ++ks) {
@@ -304,6 +306,12 @@ volta_fattn_fwd_lse_kernel(
                 half2 b[4];
                 *reinterpret_cast<uint4 *>(b) = *reinterpret_cast<const uint4 *>(&sVt[warp * 32 + j * 8 + b_row_lane][ks * 4]);
                 fa_mma_m8n8k4_k8(o_acc[j], a, b);
+                if constexpr (FP16_VKQ) {
+                    #pragma unroll
+                    for (int l = 0; l < 8; ++l) {
+                        o_acc[j][l] = __half2float(__float2half_rn(o_acc[j][l]));
+                    }
+                }
             }
         }
         __syncthreads();
@@ -1584,36 +1592,58 @@ static void set_fattn_smem_carveout() {
     auto set_c = [](auto fn) {
         cudaFuncSetAttribute(fn, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
     };
-    set_c(volta_fattn_fwd_lse_kernel<false>);
-    set_c(volta_fattn_fwd_lse_kernel<true>);
+    set_c(volta_fattn_fwd_lse_kernel<false, false>);
+    set_c(volta_fattn_fwd_lse_kernel<false, true>);
+    set_c(volta_fattn_fwd_lse_kernel<true, false>);
+    set_c(volta_fattn_fwd_lse_kernel<true, true>);
     set_c(volta_fattn_bwd_dq_v3_kernel<false>);
     set_c(volta_fattn_bwd_dq_v3_kernel<true>);
     set_c(volta_fattn_bwd_dkv_leg_kernel);
     done.store(true, std::memory_order_release);
 }
 
+static inline bool volta_fa_fp16_vkq_enabled(bool req) {
+    if (!req) return false;
+    static int en = -1;
+    if (en < 0) {
+        const char * e = std::getenv("VOLTA_FA_FP16_VKQ");
+        en = (e && e[0] == '0') ? 0 : 1;
+    }
+    return en != 0;
+}
+
 void volta_fattn_f16_fwd_lse(
     const half * Q, const half * K_cache, const half * V_cache,
     float * O, float * LSE, int T, int L_kv, int s_pos,
-    int H, int H_kv, int window, float scale, cudaStream_t stream)
+    int H, int H_kv, int window, float scale, cudaStream_t stream, bool fp16_vkq)
 {
     if (T <= 0 || H <= 0) return;
     set_fattn_smem_carveout();
     dim3 grid((T + 31) / 32, H, 1);
-    volta_fattn_fwd_lse_kernel<false><<<grid, 128, 0, stream>>>(
-        Q, K_cache, V_cache, O, LSE, T, L_kv, s_pos, H, H_kv, window, scale);
+    if (volta_fa_fp16_vkq_enabled(fp16_vkq)) {
+        volta_fattn_fwd_lse_kernel<false, true><<<grid, 128, 0, stream>>>(
+            Q, K_cache, V_cache, O, LSE, T, L_kv, s_pos, H, H_kv, window, scale);
+    } else {
+        volta_fattn_fwd_lse_kernel<false, false><<<grid, 128, 0, stream>>>(
+            Q, K_cache, V_cache, O, LSE, T, L_kv, s_pos, H, H_kv, window, scale);
+    }
 }
 
 void volta_fattn_q4_1_fwd_lse(
     const half * Q, const volta_block_q4_1 * K_cache, const volta_block_q4_1 * V_cache,
     float * O, float * LSE, int T, int L_kv, int s_pos,
-    int H, int H_kv, int window, float scale, cudaStream_t stream)
+    int H, int H_kv, int window, float scale, cudaStream_t stream, bool fp16_vkq)
 {
     if (T <= 0 || H <= 0) return;
     set_fattn_smem_carveout();
     dim3 grid((T + 31) / 32, H, 1);
-    volta_fattn_fwd_lse_kernel<true><<<grid, 128, 0, stream>>>(
-        Q, K_cache, V_cache, O, LSE, T, L_kv, s_pos, H, H_kv, window, scale);
+    if (volta_fa_fp16_vkq_enabled(fp16_vkq)) {
+        volta_fattn_fwd_lse_kernel<true, true><<<grid, 128, 0, stream>>>(
+            Q, K_cache, V_cache, O, LSE, T, L_kv, s_pos, H, H_kv, window, scale);
+    } else {
+        volta_fattn_fwd_lse_kernel<true, false><<<grid, 128, 0, stream>>>(
+            Q, K_cache, V_cache, O, LSE, T, L_kv, s_pos, H, H_kv, window, scale);
+    }
 }
 
 void volta_fattn_bwd_prep_d(

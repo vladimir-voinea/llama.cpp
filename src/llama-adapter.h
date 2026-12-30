@@ -88,8 +88,14 @@ struct llama_adapter_lora {
     bool        ondemand_gpu_eligible = false;
     bool        ondemand_gpu_resident = true;
     int32_t     active_ctx_refs       = 0;
+    size_t      ondemand_total_bytes  = 0;
     std::vector<std::pair<ggml_backend_buffer_type_t, ggml_context *>> dev_ctx_pairs;
     std::vector<ondemand_tensor_slice> ondemand_slices;
+
+    static constexpr size_t TINY_ONDEMAND_THRESHOLD_BYTES = 32ULL << 20;
+    bool is_tiny_ondemand() const {
+        return ondemand_total_bytes > 0 && ondemand_total_bytes <= TINY_ONDEMAND_THRESHOLD_BYTES;
+    }
 
     explicit llama_adapter_lora(llama_model * model) : model(model) {}
     ~llama_adapter_lora();

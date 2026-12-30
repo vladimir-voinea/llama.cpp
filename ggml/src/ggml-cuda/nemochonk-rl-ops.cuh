@@ -220,7 +220,8 @@ void nemochonk_moe_mxfp4_grouped_fwd(
     int K, int M, int n_in_slots, int n_used,
     size_t nb01, size_t nb02,
     bool X_is_permuted, bool Y_is_permuted,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    bool allow_q8_act = true);
 
 // Grouped MXFP4 Backward (BN=64, BK_OUT=128, BM_RED=32):
 //   If dY_is_permuted=true, dY_f32 is [E, M] contiguous in sorted pos order.

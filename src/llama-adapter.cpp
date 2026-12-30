@@ -159,12 +159,23 @@ int llama_lora_gpu_cache_max() {
     return val;
 }
 
-bool llama_lora_ondemand_can_eager_load(int max_gpu) {
+bool llama_lora_ondemand_can_eager_load(int max_gpu, bool is_tiny) {
     if (max_gpu <= 0) {
         return true;
     }
-    std::lock_guard<std::mutex> lock(g_ondemand_lora_mu);
-    return (int) g_ondemand_lora_lru.size() < max_gpu;
+    // Tiny <= 32 MiB adapters (e.g. Uncensored 8.3 MiB) preload eagerly for 0-ms switching without consuming a full-size LRU slot;
+    // full-size >= 32 MiB --lora-scaled :0.0 adapters defer until first use (~15s faster boot + only active models materialize).
+    return is_tiny;
+}
+
+int llama_lora_ondemand_count_full_locked() {
+    int cnt = 0;
+    for (const auto * ad : g_ondemand_lora_lru) {
+        if (ad && !ad->is_tiny_ondemand()) {
+            ++cnt;
+        }
+    }
+    return cnt;
 }
 
 void llama_lora_ondemand_register_resident(llama_adapter_lora * adapter) {
@@ -225,11 +236,11 @@ bool llama_adapter_lora::ensure_gpu_resident() {
     }
 
     const int max_gpu = llama_lora_gpu_cache_max();
-    if (max_gpu > 0) {
-        while ((int) g_ondemand_lora_lru.size() >= max_gpu) {
+    if (max_gpu > 0 && !is_tiny_ondemand()) {
+        while (llama_lora_ondemand_count_full_locked() >= max_gpu) {
             auto it_victim = std::find_if(g_ondemand_lora_lru.begin(), g_ondemand_lora_lru.end(),
                 [this](const llama_adapter_lora * cand) {
-                    return cand != nullptr && cand != this && cand->active_ctx_refs <= 0;
+                    return cand != nullptr && cand != this && !cand->is_tiny_ondemand() && cand->active_ctx_refs <= 0;
                 });
             if (it_victim == g_ondemand_lora_lru.end()) {
                 break;
@@ -566,12 +577,13 @@ static void llama_adapter_lora_init_impl(llama_model & model, FILE * file, llama
                 throw std::runtime_error(format("LoRA tensor '%s' data is not within the file bounds, file is corrupted or incomplete", t_orig->name));
             }
             adapter.ondemand_slices.push_back({ t_dev, offs, size });
+            adapter.ondemand_total_bytes += size;
         }
     }
 
     const int max_gpu_loras = llama_lora_gpu_cache_max();
     adapter.ondemand_gpu_eligible = (max_gpu_loras > 0 && !adapter.gguf_source_path.empty() && all_non_host_dev);
-    const bool defer_gpu_alloc = adapter.ondemand_gpu_eligible && !llama_lora_ondemand_can_eager_load(max_gpu_loras);
+    const bool defer_gpu_alloc = adapter.ondemand_gpu_eligible && !llama_lora_ondemand_can_eager_load(max_gpu_loras, adapter.is_tiny_ondemand());
 
     if (defer_gpu_alloc) {
         adapter.ondemand_gpu_resident = false;
@@ -692,6 +704,19 @@ int32_t llama_adapter_meta_val_str_by_index(const llama_adapter_lora * adapter, 
     auto it = adapter->gguf_kv.begin();
     std::advance(it, i);
     return snprintf(buf, buf_size, "%s", it->second.c_str());
+}
+
+void llama_adapter_lora_evict_all_idle_ondemand(void) {
+    std::lock_guard<std::mutex> lock(g_ondemand_lora_mu);
+    for (auto it = g_ondemand_lora_lru.begin(); it != g_ondemand_lora_lru.end(); ) {
+        llama_adapter_lora * cand = *it;
+        if (cand && cand->active_ctx_refs <= 0) {
+            it = g_ondemand_lora_lru.erase(it);
+            cand->evict_gpu_if_idle();
+        } else {
+            ++it;
+        }
+    }
 }
 
 void llama_adapter_lora_free(llama_adapter_lora * adapter) {

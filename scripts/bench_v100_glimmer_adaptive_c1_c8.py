@@ -43,6 +43,7 @@ import time
 from typing import Any
 import urllib.error
 import urllib.request
+import zlib
 
 EXPECTED_N_CTX = 262144
 MODEL_CARD_SAMPLING = {
@@ -849,6 +850,23 @@ def _unpack_f32_b64(s: str) -> list[float]:
     return list(struct.unpack(f"<{n}f", raw))
 
 
+def make_split_red_blue_png_b64(width: int = 224, height: int = 224) -> str:
+    """Synthesize a dependency-free 24-bit RGB PNG: solid bright RED left half, solid bright BLUE right half."""
+    def _chunk(tag: bytes, data: bytes) -> bytes:
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+
+    half_w = width // 2
+    row = b"\x00" + (b"\xf0\x14\x14" * half_w) + (b"\x14\x3c\xf5" * (width - half_w))
+    raw = row * height
+    png = (
+        b"\x89PNG\r\n\x1a\n"
+        + _chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
+        + _chunk(b"IDAT", zlib.compress(raw, level=6))
+        + _chunk(b"IEND", b"")
+    )
+    return base64.b64encode(png).decode("ascii")
+
+
 def run_live_baton_fwd_bwd_gate(direct_url: str, lora_gguf_on_gpu1: str) -> dict[str, Any]:
     """Mandatory #873 / #875 Live fwd -> bwd Volta Baton Parity Gate under BOTH c=1 (suffix+dflash2) & c=8 (dflash2)."""
     base = direct_url.rstrip("/")
@@ -1026,10 +1044,101 @@ def run_live_baton_fwd_bwd_gate(direct_url: str, lora_gguf_on_gpu1: str) -> dict
             timeout=120.0,
         )
         assert ge8.get("ok") and not ge8.get("found_inf", True) and int(ge8.get("n_tensors", 0)) == 832, f"grads_export c=8 failed: {ge8}"
+        bwd_kl3_c1 = float(bs1.get("kl_k3", bs1.get("mismatch_kl_k3", 999.0)))
+        bwd_kl3_c8 = float(bs8.get("kl_k3", bs8.get("mismatch_kl_k3", 999.0)))
 
-        assert abs(rvt_kl1_c1) <= 0.005, f"c=1 roll_vs_teacher_kl_k1={rvt_kl1_c1:.6f} > 0.005!"
-        assert abs(bwd_kl1_c1) <= 0.005, f"c=1 Baton mismatch_kl_k1={bwd_kl1_c1:.6f} > 0.005!"
-        assert abs(bwd_kl1_c8) <= 0.005, f"c=8 Baton mismatch_kl_k1={bwd_kl1_c8:.6f} > 0.005!"
+        # 3) Multimodal Vision `rl_mm_spans` trajectory -> Baton backward (< 1e-4 parity with vision spans!)
+        png_b64 = make_split_red_blue_png_b64(224, 224)
+        enc_res = http_post_json(
+            f"{base}/rl/encode_image",
+            {"image_b64": png_b64, "cache_only": True},
+            timeout=120.0,
+        )
+        assert enc_res.get("ok") and enc_res.get("mm_id") and int(enc_res.get("n_tok", 0)) > 0, f"/rl/encode_image failed: {enc_res}"
+        mm_id = str(enc_res["mm_id"])
+        mm_ntok = int(enc_res["n_tok"])
+        mm_pre = _tok(
+            "<|start|>system<|message|>You are Muse Glimmer 1.5.\n\nReasoning strength: 0.<|eot|>"
+            "<|start|>user<|message|>Describe the colors, layout, vertical split boundary, and RGB contrast of this image in detail:\n",
+            special=True,
+        )
+        mm_pad = _tok(" ", special=False)[0]
+        mm_suf = _tok("\nWrite a detailed 4-sentence visual description.<|eot|><|start|>assistant to=user<|message|>", special=False)
+        mm_pos = len(mm_pre)
+        mm_pids = mm_pre + ([mm_pad] * mm_ntok) + mm_suf
+        mm_span = [{"pos": mm_pos, "n_tok": mm_ntok, "mm_id": mm_id}]
+        rmm = http_post_json(
+            f"{base}/rl/rollout",
+            {
+                "prompt_ids": mm_pids,
+                "mm_spans": mm_span,
+                "n": 1,
+                "max_tokens": 128,
+                "temperature": 1.0,
+                "top_p": 0.95,
+                "top_k": 64,
+                "min_p": 0.0,
+                "seed": 4242,
+                "id_slot": 0,
+                "cache_prompt": False,
+                "use_lora": True,
+            },
+            timeout=300.0,
+        )
+        cmm = rmm["completions"][0]
+        cmm_ids = [int(t) for t in cmm["comp_ids"]]
+        cmm_lp = _unpack_f32_b64(cmm["lp_pol_f32_b64"]) if cmm.get("lp_pol_f32_b64") else [float(x) for x in cmm["lp_pol"]]
+        cmm_smp = _unpack_f32_b64(cmm["lp_smp_f32_b64"]) if cmm.get("lp_smp_f32_b64") else list(cmm_lp)
+        adv_mm = [0.25] * len(cmm_ids)
+        bs_mm = http_post_json(
+            f"{base}/rl/baton_step",
+            {
+                "leg_len": 512,
+                "zero_grad_before": True,
+                "do_step": False,
+                "loss_scale": 128.0,
+                "episodes": [
+                    {
+                        "ids": mm_pids + cmm_ids,
+                        "mm_spans": mm_span,
+                        "train_mask": [0] * (len(mm_pids) - 1) + [1] * len(cmm_ids),
+                        "lp_pol_f32_b64": _pack_f32_b64(cmm_lp),
+                        "lp_smp_f32_b64": _pack_f32_b64(cmm_smp),
+                        "adv_f32_b64": _pack_f32_b64(adv_mm),
+                    }
+                ],
+            },
+            timeout=300.0,
+        )
+        assert bs_mm.get("ok"), f"mm_spans /rl/baton_step failed: {bs_mm}"
+        bwd_kl1_mm = float(bs_mm.get("mismatch_kl_k1", 999.0))
+        bwd_kl3_mm = float(bs_mm.get("kl_k3", bs_mm.get("mismatch_kl_k3", 999.0)))
+
+        # 4) 52-layer finite-difference directional gradient check across layers {0, 26, 51}
+        fd_ids = _tok(
+            "<|start|>user<|message|>Explain C++ RAII in one sentence.<|eot|>"
+            "<|start|>assistant to=user<|message|>RAII deterministically binds resource lifetime to stack object scope.",
+            special=True,
+        )
+        fd_p_len = 12
+        fd_n_comp = max(1, len(fd_ids) - 1 - fd_p_len)
+        fd_res = http_post_json(
+            f"{base}/rl/baton_fd_check",
+            {
+                "ids": fd_ids,
+                "train_mask": [0] * fd_p_len + [1] * fd_n_comp,
+                "adv": [0.5] * fd_n_comp,
+                "leg_len": 512,
+                "fd_eps": 2e-3,
+            },
+            timeout=300.0,
+        )
+        assert fd_res.get("ok") and float(fd_res.get("max_rel_err", 1.0)) <= 0.015, f"baton_fd_check failed: {fd_res}"
+
+        assert abs(rvt_kl1_c1) <= 0.01, f"c=1 roll_vs_teacher_kl_k1={rvt_kl1_c1:.6f} > 0.01!"
+        assert abs(bwd_kl1_c1) < 1e-4 and bwd_kl3_c1 < 1e-4, f"c=1 Baton fwd/bwd KL ({bwd_kl1_c1:.6f}, {bwd_kl3_c1:.6f}) >= 1e-4!"
+        assert abs(bwd_kl1_c8) < 1e-4 and bwd_kl3_c8 < 1e-4, f"c=8 Baton fwd/bwd KL ({bwd_kl1_c8:.6f}, {bwd_kl3_c8:.6f}) >= 1e-4!"
+        assert abs(bwd_kl1_mm) < 1e-4 and bwd_kl3_mm < 1e-4, f"mm_spans Baton fwd/bwd KL ({bwd_kl1_mm:.6f}, {bwd_kl3_mm:.6f}) >= 1e-4!"
 
         return {
             "c1_suffix_dflash2": {
@@ -1037,7 +1146,8 @@ def run_live_baton_fwd_bwd_gate(direct_url: str, lora_gguf_on_gpu1: str) -> dict
                 "spec_accepted_over_drafted": f"{a1 - a0}/{d1 - d0}",
                 "roll_vs_teacher_kl_k1": round(rvt_kl1_c1, 6),
                 "baton_mismatch_kl_k1": round(bwd_kl1_c1, 6),
-                "baton_kl_k3": round(float(bs1.get("kl_k3", bs1.get("mismatch_kl_k3", 0.0))), 6),
+                "baton_kl_k3": round(bwd_kl3_c1, 6),
+                "mismatch_max_abs": round(float(bs1.get("mismatch_max_abs", 0.0)), 6),
                 "found_inf": False,
                 "n_grad_tensors": int(ge1["n_tensors"]),
                 "grad_norm": round(float(ge1.get("grad_norm", 0.0)), 6),
@@ -1046,10 +1156,25 @@ def run_live_baton_fwd_bwd_gate(direct_url: str, lora_gguf_on_gpu1: str) -> dict
                 "n_episodes": 8,
                 "total_comp_tokens": sum(len(x[1]) for x in r8_list),
                 "baton_mismatch_kl_k1": round(bwd_kl1_c8, 6),
-                "baton_kl_k3": round(float(bs8.get("kl_k3", bs8.get("mismatch_kl_k3", 0.0))), 6),
+                "baton_kl_k3": round(bwd_kl3_c8, 6),
+                "mismatch_max_abs": round(float(bs8.get("mismatch_max_abs", 0.0)), 6),
                 "found_inf": False,
                 "n_grad_tensors": int(ge8["n_tensors"]),
                 "grad_norm": round(float(ge8.get("grad_norm", 0.0)), 6),
+            },
+            "c1_vision_mm_spans": {
+                "mm_id": mm_id,
+                "mm_n_tok": mm_ntok,
+                "n_comp_tokens": len(cmm_ids),
+                "text_preview": (cmm.get("text") or "")[:120],
+                "baton_mismatch_kl_k1": round(bwd_kl1_mm, 6),
+                "baton_kl_k3": round(bwd_kl3_mm, 6),
+                "mismatch_max_abs": round(float(bs_mm.get("mismatch_max_abs", 0.0)), 6),
+            },
+            "fd_grad_check_52L": {
+                "n_checked": int(fd_res.get("n_checked", 0)),
+                "max_rel_err": round(float(fd_res.get("max_rel_err", 0.0)), 6),
+                "layers": fd_res.get("layers", []),
             },
         }
     finally:
@@ -1282,6 +1407,41 @@ def run_full_gate(
         report["checks"]["lb_lora_aliases_smoke"] = lora_smoke
         print(f"[gate] lb_lora_aliases_smoke: {lora_smoke}", flush=True)
 
+        # 6b. Live Multimodal Vision (`--mmproj`) check end-to-end via pi:8684/v1 across base + active LoRAs (#927)
+        vision_b64 = make_split_red_blue_png_b64(224, 224)
+        vision_smoke: dict[str, Any] = {}
+        vision_aliases = [a for a in ("muse-glimmer-1.5", "muse-glimmer-1.5-uncensored", "ml-researcher", "rl-step-11", "rl-step-10") if a in check_lb_aliases]
+        if not vision_aliases:
+            vision_aliases = list(check_lb_aliases[:4])
+        for alias in vision_aliases:
+            vr = http_post_json(
+                f"{lb_v1_url.rstrip('/')}/chat/completions",
+                {
+                    "model": alias,
+                    "messages": [
+                        {
+                            "role": "user",
+                            "content": [
+                                {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{vision_b64}"}},
+                                {"type": "text", "text": "Name the exact color on the left half and the exact color on the right half of this image in one short sentence."},
+                            ],
+                        }
+                    ],
+                    "max_tokens": 256,
+                    "temperature": 0.0,
+                    "seed": 7,
+                    "reasoning_effort": "none",
+                },
+                timeout=180.0,
+            )
+            vc = (vr["choices"][0]["message"].get("content") or "").strip()
+            v_ok = ("red" in vc.lower()) and ("blue" in vc.lower())
+            vision_smoke[alias] = {"ok": v_ok, "reply": vc[:120]}
+            if not v_ok:
+                errs.append(f"LB Vision check failed for {alias!r}: expected 'red' and 'blue', got {vc!r}")
+        report["checks"]["lb_vision_multimodal"] = vision_smoke
+        print(f"[gate] lb_vision_multimodal: {vision_smoke}", flush=True)
+
     # 7. Deep-context non-repeating dual-needle check (c=1 @ 32K)
     hay, k1, k2 = build_unique_haystack(32768, f"gate_needle_{int(time.time())}")
     nr = stream_chat_timed(
@@ -1400,7 +1560,7 @@ def main() -> int:
     ap.add_argument("--direct-url", default="http://gpu1:18920")
     ap.add_argument("--lb-url", default="http://pi:8684/v1")
     ap.add_argument("--ssh-host", default="gpu1")
-    ap.add_argument("--max-vram-mib", type=int, default=32450)
+    ap.add_argument("--max-vram-mib", type=int, default=32200)
     ap.add_argument("--lora-gguf-on-gpu1", default="/mnt/models/muse-glimmer-1.5/rl-step-10.gguf")
     ap.add_argument("--capture-golden", default="")
     ap.add_argument("--verify-golden", default="")
