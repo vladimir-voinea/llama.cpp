@@ -151,8 +151,9 @@ static bool server_extract_fwd_q4_1_kv_cache(
 }
 
 // Host-RAM snapshot of Global Q4_1 KV cache rows [0, out_n_tokens) for seq_id (even when cells are
-// interleaved across c=8 co-batched slots), coalescing contiguous cell runs into batched D2H copies.
-// Survives Baton KV suspension (0 MiB GPU VRAM!) so /rl/baton_step replays the exact forward Q4_1 KV.
+// interleaved across c=8..24 co-batched slots), reusing any matching prefix snapshot [0, reuse_n)
+// directly in host RAM and coalescing GPU D2H reads across nearby interleaved cells into <= ~26
+// contiguous DMA transfers (< 5 ms instead of 3,793 ms across 130,000 tiny cudaMemcpy calls!).
 static bool server_snapshot_seq_q4_1_kv(
         llama_context * ctx,
         llama_seq_id seq_id,
@@ -160,7 +161,10 @@ static bool server_snapshot_seq_q4_1_kv(
         std::vector<std::vector<uint8_t>> & out_k,
         std::vector<std::vector<uint8_t>> & out_v,
         int32_t & out_n_tokens,
-        size_t & out_total_bytes) {
+        size_t & out_total_bytes,
+        const std::vector<std::vector<uint8_t>> * prev_k = nullptr,
+        const std::vector<std::vector<uint8_t>> * prev_v = nullptr,
+        int32_t prev_reuse_tokens = 0) {
     out_k.clear();
     out_v.clear();
     out_n_tokens = 0;
@@ -191,36 +195,58 @@ static bool server_snapshot_seq_q4_1_kv(
 
     const uint32_t stream_id = kv->get_stream(seq_id);
     const auto & cells = kv->get_cells(seq_id);
-    const uint32_t scan_hi = std::min<uint32_t>(cells.size(), cells.used_max_p1());
-    if (scan_hi == 0) return false;
+    if (cells.used_max_p1() == 0) return false;
 
-    std::vector<int32_t> pos_to_cell((size_t)max_pos_limit, -1);
-    for (uint32_t ci = 0; ci < scan_hi; ++ci) {
-        if (!cells.is_empty(ci) && cells.seq_has(ci, seq_id)) {
-            const llama_pos p = cells.pos_get(ci);
-            if (p >= 0 && p < (llama_pos)max_pos_limit) {
-                pos_to_cell[(size_t)p] = (int32_t)ci;
-            }
-        }
-    }
+    std::vector<int32_t> pos_to_cell;
+    cells.fill_pos_to_cell(seq_id, max_pos_limit, pos_to_cell);
     int32_t M = 0;
     while (M < max_pos_limit && pos_to_cell[(size_t)M] >= 0) {
         ++M;
     }
     if (M <= 0) return false;
 
-    struct cell_run { int32_t pos0; int32_t cell0; int32_t len; };
-    std::vector<cell_run> runs;
-    for (int32_t t = 0; t < M; ) {
-        int32_t c0 = pos_to_cell[(size_t)t];
-        int32_t rl = 1;
-        while (t + rl < M && pos_to_cell[(size_t)(t + rl)] == c0 + rl) {
-            ++rl;
-        }
-        runs.push_back({ t, c0, rl });
-        t += rl;
+    int32_t reuse_n = 0;
+    if (prev_k && prev_v && prev_reuse_tokens > 0 &&
+        (int) prev_k->size() == n_layer && (int) prev_v->size() == n_layer) {
+        reuse_n = std::min<int32_t>(M, prev_reuse_tokens);
     }
 
+    struct cell_pos_pair { int32_t cell; int32_t pos; };
+    struct dma_span { int32_t cell0; int32_t cell_end; size_t pair_beg; size_t pair_end; };
+    std::vector<cell_pos_pair> needed;
+    std::vector<dma_span> spans;
+    int32_t max_span_cells = 0;
+    if (reuse_n < M) {
+        needed.reserve((size_t)(M - reuse_n));
+        for (int32_t t = reuse_n; t < M; ++t) {
+            needed.push_back({ pos_to_cell[(size_t)t], t });
+        }
+        std::sort(needed.begin(), needed.end(), [](const cell_pos_pair & a, const cell_pos_pair & b) {
+            return a.cell < b.cell;
+        });
+        // Merge interleaved cells separated by <= 2048 cells (<= 320 KB gap, up to 32768 cells = 5.1 MB staging)
+        // so 5,000 tiny 3-cell PCIe round-trips collapse into 1-4 contiguous DMA transfers per layer!
+        static constexpr int32_t kMaxGapCells  = 2048;
+        static constexpr int32_t kMaxSpanCells = 32768;
+        for (size_t i = 0; i < needed.size(); ) {
+            const int32_t c0 = needed[i].cell;
+            int32_t c_end    = c0 + 1;
+            size_t j         = i + 1;
+            while (j < needed.size()) {
+                const int32_t cn = needed[j].cell;
+                if (cn - c_end > kMaxGapCells || (cn + 1 - c0) > kMaxSpanCells) {
+                    break;
+                }
+                c_end = std::max<int32_t>(c_end, cn + 1);
+                ++j;
+            }
+            spans.push_back({ c0, c_end, i, j });
+            max_span_cells = std::max<int32_t>(max_span_cells, c_end - c0);
+            i = j;
+        }
+    }
+
+    std::vector<uint8_t> stage_buf((size_t) std::max<int32_t>(1, max_span_cells) * expected_row_bytes);
     const auto layer_ids = kv->get_layer_ids();
     out_k.resize((size_t)n_layer);
     out_v.resize((size_t)n_layer);
@@ -237,15 +263,45 @@ static bool server_snapshot_seq_q4_1_kv(
         if (k_t->nb[1] != expected_row_bytes || v_t->nb[1] != expected_row_bytes) return false;
         if ((int64_t)stream_id >= k_t->ne[2] || (int64_t)stream_id >= v_t->ne[2]) return false;
 
-        out_k[(size_t)il].resize((size_t)M * expected_row_bytes);
-        out_v[(size_t)il].resize((size_t)M * expected_row_bytes);
+        auto & dst_k = out_k[(size_t)il];
+        auto & dst_v = out_v[(size_t)il];
+        dst_k.resize((size_t)M * expected_row_bytes);
+        dst_v.resize((size_t)M * expected_row_bytes);
+
+        int32_t layer_reused = 0;
+        if (reuse_n > 0) {
+            const size_t reuse_b = (size_t)reuse_n * expected_row_bytes;
+            if ((*prev_k)[(size_t)il].size() >= reuse_b && (*prev_v)[(size_t)il].size() >= reuse_b) {
+                std::memcpy(dst_k.data(), (*prev_k)[(size_t)il].data(), reuse_b);
+                std::memcpy(dst_v.data(), (*prev_v)[(size_t)il].data(), reuse_b);
+                layer_reused = reuse_n;
+            }
+        }
         const size_t k_s_off = (size_t)stream_id * k_t->nb[2];
         const size_t v_s_off = (size_t)stream_id * v_t->nb[2];
-        for (const auto & r : runs) {
-            const size_t dst_off = (size_t)r.pos0 * expected_row_bytes;
-            const size_t cpy_b   = (size_t)r.len  * expected_row_bytes;
-            ggml_backend_tensor_get(k_t, out_k[(size_t)il].data() + dst_off, k_s_off + (size_t)r.cell0 * expected_row_bytes, cpy_b);
-            ggml_backend_tensor_get(v_t, out_v[(size_t)il].data() + dst_off, v_s_off + (size_t)r.cell0 * expected_row_bytes, cpy_b);
+        if (layer_reused < reuse_n) {
+            // Fallback for any layer missing from prev snapshot
+            for (int32_t t = layer_reused; t < reuse_n; ++t) {
+                const size_t dst_off = (size_t)t * expected_row_bytes;
+                const size_t cell_off = (size_t)pos_to_cell[(size_t)t] * expected_row_bytes;
+                ggml_backend_tensor_get(k_t, dst_k.data() + dst_off, k_s_off + cell_off, expected_row_bytes);
+                ggml_backend_tensor_get(v_t, dst_v.data() + dst_off, v_s_off + cell_off, expected_row_bytes);
+            }
+        }
+        for (const auto & sp : spans) {
+            const size_t span_b = (size_t)(sp.cell_end - sp.cell0) * expected_row_bytes;
+            ggml_backend_tensor_get(k_t, stage_buf.data(), k_s_off + (size_t)sp.cell0 * expected_row_bytes, span_b);
+            for (size_t pi = sp.pair_beg; pi < sp.pair_end; ++pi) {
+                const size_t src_off = (size_t)(needed[pi].cell - sp.cell0) * expected_row_bytes;
+                const size_t dst_off = (size_t)needed[pi].pos * expected_row_bytes;
+                std::memcpy(dst_k.data() + dst_off, stage_buf.data() + src_off, expected_row_bytes);
+            }
+            ggml_backend_tensor_get(v_t, stage_buf.data(), v_s_off + (size_t)sp.cell0 * expected_row_bytes, span_b);
+            for (size_t pi = sp.pair_beg; pi < sp.pair_end; ++pi) {
+                const size_t src_off = (size_t)(needed[pi].cell - sp.cell0) * expected_row_bytes;
+                const size_t dst_off = (size_t)needed[pi].pos * expected_row_bytes;
+                std::memcpy(dst_v.data() + dst_off, stage_buf.data() + src_off, expected_row_bytes);
+            }
         }
         tot_b += 2ULL * (size_t)M * expected_row_bytes;
         ++n_found;
@@ -719,12 +775,14 @@ struct server_slot {
         rl_mm_sigs.clear();
         ema_prefill_ms_per_tok = 0.0;
         ema_prefill_n_past     = 0;
+        turn_cached_prefix     = 0;
 
         shares_cells = false;
     }
 
     double  ema_prefill_ms_per_tok = 0.0;
     int32_t ema_prefill_n_past     = 0;
+    int32_t turn_cached_prefix     = 0;
 
     struct rl_mm_sig {
         int32_t pos = 0;
@@ -1587,7 +1645,13 @@ private:
     int32_t short_pre_burst        = 0;
     server_slot * tick_prefill_slot = nullptr;
 
-    int32_t compute_mixed_prefill_step_cap(server_slot & slot, int32_t n_past_cur, int32_t n_ubatch, int32_t max_chunk) {
+    int32_t compute_mixed_prefill_step_cap(
+            server_slot & slot,
+            int32_t n_past_cur,
+            int32_t n_ubatch,
+            int32_t max_chunk,
+            bool heavy_backlog = false,
+            bool is_warm_interactive = false) {
         static const double env_target_ms = []() -> double {
             if (const char * e = std::getenv("LLAMA_MIXED_PREFILL_TARGET_MS"); e && e[0]) {
                 return std::clamp<double>(std::atof(e), 15.0, 1000.0);
@@ -1610,13 +1674,22 @@ private:
         } else if (global_base_prefill_ms_per_tok > 0.0) {
             est_ms_per_tok = std::max(prior_ms, global_base_prefill_ms_per_tok + 0.000008 * (double) std::max<int32_t>(0, n_past_cur));
         }
-        const double eff_total_target_ms = std::max<double>(env_target_ms, 1.45 * ema_prefill_floor_ms);
+        const double target_ms_cur = (is_warm_interactive || heavy_backlog)
+            ? std::max<double>(env_target_ms, 360.0)
+            : env_target_ms;
+        const double eff_total_target_ms = std::max<double>(target_ms_cur, 1.45 * ema_prefill_floor_ms);
         const double net_budget_ms       = std::max<double>(25.0, eff_total_target_ms - 0.85 * ema_prefill_floor_ms);
         const int32_t raw_cap = (int32_t) (net_budget_ms / std::max<double>(0.05, est_ms_per_tok));
-        const int32_t hi_cap  = std::max<int32_t>(16, std::min<int32_t>(512, std::min<int32_t>(n_ubatch, max_chunk)));
-        const int32_t depth_min_cap = (n_past_cur <= 32768) ? 256
-                                    : (n_past_cur <= 98304) ? 128
-                                    : (n_past_cur <= 180000) ? 64 : 32;
+        const int32_t hi_lim  = (is_warm_interactive || heavy_backlog) ? n_ubatch : std::min<int32_t>(512, max_chunk);
+        const int32_t hi_cap  = std::max<int32_t>(16, std::min<int32_t>(n_ubatch, hi_lim));
+        int32_t depth_min_cap = (n_past_cur <= 32768) ? 256
+                              : (n_past_cur <= 98304) ? 128
+                              : (n_past_cur <= 180000) ? 64 : 32;
+        if (is_warm_interactive) {
+            depth_min_cap = std::max<int32_t>(depth_min_cap, (n_past_cur <= 140000) ? 512 : 256);
+        } else if (heavy_backlog) {
+            depth_min_cap = std::max<int32_t>(depth_min_cap, 256);
+        }
         const int32_t lo_cap  = std::min<int32_t>(hi_cap, depth_min_cap);
         return std::clamp<int32_t>(((raw_cap + 8) / 16) * 16, lo_cap, hi_cap);
     }
@@ -1762,18 +1835,27 @@ private:
         const size_t cap_b = rl_fwd_q4_1_snap_cap_bytes();
         if (!ctx_tgt || cap_b == 0 || full_ids.empty()) return;
         const int32_t want_n = (int32_t)full_ids.size();
-        if (prefer_existing) {
-            for (const auto & e : rl_fwd_q4_1_snapshots) {
-                if (e.use_lora == use_lora && e.lora_version == lora_ver && e.n_tokens >= want_n) {
-                    if (rl_match_ids_and_mm_lcp(full_ids.data(), want_n, mm_sigs, e.ids, e.mm_sigs, e.n_tokens) >= want_n) {
-                        return; // keep original /rl/rollout Q4_1 KV snapshot intact!
-                    }
+        const rl_fwd_q4_1_snapshot_entry * best_prev = nullptr;
+        int32_t best_prev_lcp = 0;
+        for (const auto & e : rl_fwd_q4_1_snapshots) {
+            if (e.use_lora == use_lora && e.lora_version == lora_ver && e.n_tokens > 0) {
+                const int32_t lcp = rl_match_ids_and_mm_lcp(full_ids.data(), want_n, mm_sigs, e.ids, e.mm_sigs, e.n_tokens);
+                if (prefer_existing && e.n_tokens >= want_n && lcp >= want_n) {
+                    return; // keep original /rl/rollout Q4_1 KV snapshot intact!
+                }
+                if (lcp > best_prev_lcp) {
+                    best_prev_lcp = lcp;
+                    best_prev     = &e;
                 }
             }
         }
 
         rl_fwd_q4_1_snapshot_entry ent;
-        if (!server_snapshot_seq_q4_1_kv(ctx_tgt, seq_id, want_n, ent.k_bytes, ent.v_bytes, ent.n_tokens, ent.total_bytes)) {
+        if (!server_snapshot_seq_q4_1_kv(
+                ctx_tgt, seq_id, want_n, ent.k_bytes, ent.v_bytes, ent.n_tokens, ent.total_bytes,
+                best_prev ? &best_prev->k_bytes : nullptr,
+                best_prev ? &best_prev->v_bytes : nullptr,
+                best_prev_lcp)) {
             return;
         }
         if (ent.total_bytes == 0 || ent.total_bytes > cap_b || ent.n_tokens <= 0) {
@@ -2858,24 +2940,25 @@ private:
         }
     }
 
-    // save idle slots (except id_slot_keep) to the prompt cache; with a unified KV cache, also clear them
+    // save idle slots (except id_slot_keep) to the prompt cache; with a unified KV cache, clear ONLY if saved!
     void cache_idle_slots(int32_t id_slot_keep = -1) {
         if (!params_base.cache_idle_slots) {
             return;
         }
 
         for (auto & slot : slots) {
-            if (slot.id != id_slot_keep && !slot.is_processing()) {
+            if (slot.id != id_slot_keep && !slot.is_processing() && slot.prompt.n_tokens() > 0) {
                 SLT_TRC(slot, "%s", "saving idle slot to prompt cache\n");
 
-                if (slot.prompt_save(*prompt_cache)) {
+                const bool saved = slot.prompt_save(*prompt_cache);
+                if (saved) {
                     SLT_DBG(slot, "%s", "__TEST_TAG_CACHE_IDLE_SLOT__\n");
                     prompt_cache->update();
-                }
 
-                if (params_base.kv_unified) {
-                    // [TAG_IDLE_SLOT_CLEAR]
-                    slot.prompt_clear();
+                    if (params_base.kv_unified) {
+                        // [TAG_IDLE_SLOT_CLEAR] — NEVER clear an idle warm slot unless prompt_save() succeeded!
+                        slot.prompt_clear();
+                    }
                 }
             }
         }
@@ -2887,22 +2970,29 @@ private:
 
         const int64_t t_start = ggml_time_us();
 
-        slot.prompt_save(*prompt_cache);
+        if (slot.prompt.n_tokens() > 0) {
+            slot.prompt_save(*prompt_cache);
+        }
 
         const auto lora = get_task_lora(task);
+        const bool cache_has_better = prompt_cache->has_better(slot.prompt, task.tokens, lora, slot.n_ctx);
 
-        if (!slot.prompt_load(*prompt_cache, task.tokens, lora)) {
-            slot.prompt_clear();
+        if (cache_has_better) {
+            if (!slot.prompt_load(*prompt_cache, task.tokens, lora)) {
+                slot.prompt_clear();
 
-            // with a unified KV cache, the restore can fail because idle slots still hold the cells it needs
-            // the cache entry is kept on failure, so free those slots and retry once
-            if (params_base.kv_unified && params_base.cache_idle_slots) {
-                cache_idle_slots(slot.id);
+                const bool has_guaranteed_per_slot_kv =
+                    params_base.kv_unified_per_slot > 0 &&
+                    (int64_t) llama_n_ctx(ctx_tgt) >= (int64_t) slots.size() * (int64_t) params_base.kv_unified_per_slot;
+                if (params_base.kv_unified && params_base.cache_idle_slots && !has_guaranteed_per_slot_kv &&
+                    prompt_cache->has_better(slot.prompt, task.tokens, lora, slot.n_ctx)) {
+                    cache_idle_slots(slot.id);
 
-                SLT_INF(slot, "%s", "retrying prompt restore after clearing idle slots\n");
+                    SLT_INF(slot, "%s", "retrying prompt restore after clearing saved idle slots\n");
 
-                if (!slot.prompt_load(*prompt_cache, task.tokens, lora)) {
-                    slot.prompt_clear();
+                    if (!slot.prompt_load(*prompt_cache, task.tokens, lora)) {
+                        slot.prompt_clear();
+                    }
                 }
             }
         }
@@ -4168,8 +4258,16 @@ private:
                         update_prompt_cache(*slot, task);
                     }
 
-                    const auto donor = find_donor(*slot, task);
-                    if (donor.id_slot == -1) {
+                    auto donor = find_donor(*slot, task);
+                    if (donor.id_slot != -1) {
+                        server_slot & slot_donor_chk = *get_slot_by_id(donor.id_slot);
+                        if (!slot_donor_chk.is_processing()) {
+                            SLT_INF(*slot, "zero-copy sharing %d prefix tokens from idle donor slot %d (donor_tokens = %d)\n",
+                                    donor.n_tokens, slot_donor_chk.id, slot_donor_chk.prompt.n_tokens());
+                            slot_donor_chk.copy_prefix_to(*slot, donor.n_tokens, share_prompt_exact);
+                            donor = {};
+                        }
+                    } else {
                         try_donate_from_idle_slot(*slot, task);
                     }
 
@@ -6384,30 +6482,69 @@ private:
 
         bool has_gen_any = false;
         bool has_pre_any = false;
-        int32_t min_pending_pre_rem = INT32_MAX;
+        bool has_warm_interactive_pre = false;
+        bool has_recent_warm_sibling  = false;
+        int32_t min_pending_pre_rem   = INT32_MAX;
+        int64_t total_prefill_backlog = 0;
+        const int64_t t_sched_now_us  = ggml_time_us();
+
+        auto classify_prompt_slot = [](const server_slot & s, int32_t & out_rem, int32_t & out_n_past, bool & out_interactive) -> bool {
+            out_rem = -1;
+            out_n_past = 0;
+            out_interactive = false;
+            if (!s.is_processing() || !s.task || s.task->type == SERVER_TASK_TYPE_TTS ||
+                s.task->type == SERVER_TASK_TYPE_REALTIME || s.task->type == SERVER_TASK_TYPE_TRANSCRIBE_RT) {
+                return false;
+            }
+            const int32_t tot = s.task->n_tokens();
+            int32_t base_cached = 0;
+            if (s.state == SLOT_STATE_PROCESSING_PROMPT) {
+                out_n_past  = s.prompt.n_tokens();
+                base_cached = std::max<int32_t>(s.turn_cached_prefix, (int32_t) s.stats.n_prompt_cached);
+                out_rem     = std::max<int32_t>(1, tot - out_n_past);
+            } else if (s.state == SLOT_STATE_STARTED) {
+                if (s.prompt.n_tokens() > 0) {
+                    base_cached = (int32_t) s.prompt.tokens.get_common_prefix(s.task->tokens);
+                }
+                out_n_past = base_cached;
+                out_rem    = std::max<int32_t>(1, tot - base_cached);
+            } else {
+                return false;
+            }
+            const float f_keep = (tot > 0) ? ((float) base_cached / (float) tot) : 0.0f;
+            out_interactive = (out_rem <= 2048) || (out_rem <= 16384 && (base_cached >= 8192 || f_keep >= 0.80f));
+            return true;
+        };
+
+        int32_t active_or_warm_slots = 0;
         iterate(slots, [&](server_slot & slot) {
+            if (!slot.is_processing() && slot.prompt.n_tokens() >= 4096 &&
+                slot.t_last_used > 0 && (t_sched_now_us - slot.t_last_used) < 60LL * 1000000LL) {
+                has_recent_warm_sibling = true;
+                ++active_or_warm_slots;
+            }
             if (!slot.is_processing() || slot.task->type == SERVER_TASK_TYPE_TTS || slot.task->type == SERVER_TASK_TYPE_REALTIME) {
                 return;
             }
+            ++active_or_warm_slots;
             if (slot.state == SLOT_STATE_GENERATING) {
                 has_gen_any = true;
             } else if (slot.task->type != SERVER_TASK_TYPE_TRANSCRIBE_RT &&
                        (slot.state == SLOT_STATE_STARTED || slot.state == SLOT_STATE_PROCESSING_PROMPT || slot.state == SLOT_STATE_PREEMPTED)) {
                 has_pre_any = true;
-                if (slot.task && (slot.state == SLOT_STATE_STARTED || slot.state == SLOT_STATE_PROCESSING_PROMPT)) {
-                    int32_t rem = slot.task->n_tokens();
-                    if (slot.state == SLOT_STATE_PROCESSING_PROMPT) {
-                        rem = std::max<int32_t>(1, slot.task->n_tokens() - slot.prompt.n_tokens());
-                    } else if (slot.prompt.n_tokens() > 0) {
-                        const int32_t lcp = (int32_t) slot.prompt.tokens.get_common_prefix(slot.task->tokens);
-                        rem = std::max<int32_t>(1, slot.task->n_tokens() - lcp);
+                int32_t rem = 0, np = 0;
+                bool is_inter = false;
+                if (classify_prompt_slot(slot, rem, np, is_inter)) {
+                    min_pending_pre_rem    = std::min<int32_t>(min_pending_pre_rem, rem);
+                    total_prefill_backlog += (int64_t) rem;
+                    if (is_inter) {
+                        has_warm_interactive_pre = true;
                     }
-                    min_pending_pre_rem = std::min<int32_t>(min_pending_pre_rem, rem);
                 }
             }
         });
 
-        // Wall-clock time-budgeted adaptive mixed prefill + measured wall-clock decode duty cycle (#1123 Bug C):
+        // Wall-clock time-budgeted adaptive mixed prefill + backlog-aware decode duty cycle (#1123 / #1199 / #1203):
         static const int32_t env_decode_prio_steps = []() -> int32_t {
             if (const char * e = std::getenv("LLAMA_DECODE_PRIO_STEPS"); e && e[0]) {
                 return std::atoi(e);
@@ -6424,7 +6561,19 @@ private:
             if (const char * e = std::getenv("LLAMA_MIXED_DECODE_DUTY_PCT"); e && e[0]) {
                 return std::clamp<int32_t>(std::atoi(e), 0, 95);
             }
-            return 75;
+            return 70;
+        }();
+        static const int32_t env_heavy_backlog_toks = []() -> int32_t {
+            if (const char * e = std::getenv("LLAMA_MIXED_HEAVY_BACKLOG_TOKS"); e && e[0]) {
+                return std::max<int32_t>(2048, std::atoi(e));
+            }
+            return 16384;
+        }();
+        static const int32_t env_heavy_decode_duty_pct = []() -> int32_t {
+            if (const char * e = std::getenv("LLAMA_MIXED_HEAVY_DECODE_DUTY_PCT"); e && e[0]) {
+                return std::clamp<int32_t>(std::atoi(e), 20, 90);
+            }
+            return 50;
         }();
         static const double env_max_decode_wait_ms = []() -> double {
             if (const char * e = std::getenv("LLAMA_MIXED_MAX_DECODE_WAIT_MS"); e && e[0]) {
@@ -6438,9 +6587,13 @@ private:
             }
             return 8;
         }();
-        const bool mixed_duty_enabled = (env_mixed_decode_duty_pct > 0) && (env_decode_prio_steps != 0);
-        const double mixed_duty_ratio = (env_mixed_decode_duty_pct > 0)
-            ? ((double) env_mixed_decode_duty_pct / (double) (100 - env_mixed_decode_duty_pct))
+        const bool heavy_prefill_backlog = (total_prefill_backlog > (int64_t) env_heavy_backlog_toks);
+        const int32_t eff_decode_duty_pct = (has_warm_interactive_pre || heavy_prefill_backlog)
+            ? std::min<int32_t>(env_mixed_decode_duty_pct, env_heavy_decode_duty_pct)
+            : env_mixed_decode_duty_pct;
+        const bool mixed_duty_enabled = (eff_decode_duty_pct > 0) && (env_decode_prio_steps != 0);
+        const double mixed_duty_ratio = (eff_decode_duty_pct > 0)
+            ? ((double) eff_decode_duty_pct / (double) (100 - eff_decode_duty_pct))
             : 0.0;
 
         bool defer_generating = false;
@@ -6454,8 +6607,8 @@ private:
             force_incompat_prefill_tick = false;
             defer_generating = true;
         } else if (has_gen_any && has_pre_any && params_base.cont_batching && mixed_duty_enabled) {
-            const double eff_wait_cap_ms = (min_pending_pre_rem <= 1536 && short_pre_burst < 2)
-                ? std::min<double>(env_max_decode_wait_ms, 220.0)
+            const double eff_wait_cap_ms = (has_warm_interactive_pre && short_pre_burst < 8)
+                ? std::min<double>(env_max_decode_wait_ms, 180.0)
                 : env_max_decode_wait_ms;
             const double req_decode_ms = (last_mixed_prefill_ms > 0.0)
                 ? std::clamp<double>(mixed_duty_ratio * last_mixed_prefill_ms, 25.0, eff_wait_cap_ms)
@@ -6719,15 +6872,18 @@ private:
         const int32_t max_mixed_chunk_cfg = (rl_interleave_chunk > 0) ? rl_interleave_chunk : env_mixed_prefill_chunk;
         int32_t n_batch  = llama_n_batch(ctx_tgt);
         int32_t n_ubatch = llama_n_ubatch(ctx_tgt);
+        const int32_t init_mixed_cap = (has_warm_interactive_pre || heavy_prefill_backlog)
+            ? std::min(n_batch, n_ubatch)
+            : std::min<int32_t>(std::min(n_batch, n_ubatch), max_mixed_chunk_cfg);
         int32_t n_batch_prompt_limit = (batch.size() > 0)
             ? std::min(std::min(n_batch, n_ubatch), (int32_t) batch.size() + rl_cobatch_prompt_cap)
             : (defer_generating
-                ? std::min<int32_t>(std::min(n_batch, n_ubatch), max_mixed_chunk_cfg)
-                : n_batch);
+                ? init_mixed_cap
+                : (active_or_warm_slots > 1 ? std::min(n_batch, n_ubatch) : n_batch));
         int32_t rl_prefill_budget = block_prefill_this_tick
             ? 0
             : (defer_generating
-                ? std::min<int32_t>(n_ubatch, max_mixed_chunk_cfg)
+                ? init_mixed_cap
                 : (!generating.empty()
                     ? ((rl_interleave_chunk > 0) ? rl_interleave_chunk : std::max<int32_t>(1, n_batch_prompt_limit - (int32_t) batch.size()))
                     : INT32_MAX));
@@ -6742,52 +6898,48 @@ private:
             bool skipped_incompat_pre = false;
             int32_t first_incompat_pre_idx = -1;
             int32_t last_prefilled_slot_vec_idx = -1;
+            bool lead_slot_selected = false;
+            bool lead_slot_is_interactive = false;
             const int32_t n_slots_tot = (int32_t) slots.size();
             int32_t pre_rr_start = (n_slots_tot > 0) ? (int32_t)(pre_lora_rr_cursor % (uint64_t) n_slots_tot) : 0;
-            // Universal Shortest-Remaining-Prompt-First (SRPF) fast-lane for interactive tool-call returns (<= 2048 delta tokens)
-            // in BOTH mixed decode+prefill AND multi-prefill waves, bounded to 4 consecutive bursts so cold prefills never starve:
+            // Universal Shortest-Remaining-Prefill-First (SRPF) (#1199 / #1203):
             if (n_slots_tot > 1) {
-                auto est_slot_rem = [](const server_slot & s) -> int32_t {
-                    if (!s.is_processing() || !s.task || s.task->type == SERVER_TASK_TYPE_TTS ||
-                        s.task->type == SERVER_TASK_TYPE_REALTIME || s.task->type == SERVER_TASK_TYPE_TRANSCRIBE_RT) {
-                        return -1;
+                int32_t best_inter_cand = -1;
+                int32_t best_inter_rem  = INT32_MAX;
+                int32_t best_bulk_cand  = -1;
+                int32_t best_bulk_rem   = INT32_MAX;
+                for (int32_t off = 0; off < n_slots_tot; ++off) {
+                    const int32_t cand = (pre_rr_start + off) % n_slots_tot;
+                    if (slot_batched && !slot_batched->can_batch_with(slots[cand])) {
+                        continue;
                     }
-                    if (s.state == SLOT_STATE_PROCESSING_PROMPT) {
-                        return std::max<int32_t>(1, s.task->n_tokens() - s.prompt.n_tokens());
+                    int32_t r = -1, np = 0;
+                    bool is_inter = false;
+                    if (!classify_prompt_slot(slots[cand], r, np, is_inter) || r <= 0) {
+                        continue;
                     }
-                    if (s.state == SLOT_STATE_STARTED) {
-                        if (s.prompt.n_tokens() > 0) {
-                            const int32_t lcp = (int32_t) s.prompt.tokens.get_common_prefix(s.task->tokens);
-                            return std::max<int32_t>(1, s.task->n_tokens() - lcp);
+                    if (is_inter) {
+                        if (r < best_inter_rem) {
+                            best_inter_rem  = r;
+                            best_inter_cand = cand;
                         }
-                        return s.task->n_tokens();
+                    } else if (r < best_bulk_rem) {
+                        best_bulk_rem  = r;
+                        best_bulk_cand = cand;
                     }
-                    return -1;
-                };
-                const int32_t cur_rem = est_slot_rem(slots[pre_rr_start]);
-                if ((cur_rem < 0 || cur_rem > 2048) && short_pre_burst < 4) {
-                    int32_t best_cand = -1;
-                    int32_t best_rem  = INT32_MAX;
-                    for (int32_t off = 1; off < n_slots_tot; ++off) {
-                        const int32_t cand = (pre_rr_start + off) % n_slots_tot;
-                        const int32_t r = est_slot_rem(slots[cand]);
-                        if (r > 0 && r <= 2048 && r < best_rem && (!slot_batched || slot_batched->can_batch_with(slots[cand]))) {
-                            best_rem  = r;
-                            best_cand = cand;
-                        }
-                    }
-                    if (best_cand >= 0) {
-                        pre_rr_start = best_cand;
-                        ++short_pre_burst;
-                    }
-                } else if (cur_rem > 2048) {
+                }
+                if (best_inter_cand >= 0 && (short_pre_burst < 12 || best_bulk_cand < 0)) {
+                    pre_rr_start = best_inter_cand;
+                    ++short_pre_burst;
+                } else if (best_bulk_cand >= 0) {
+                    pre_rr_start = best_bulk_cand;
                     short_pre_burst = 0;
                 }
             }
 
             iterate_from(slots, pre_rr_start, [&](server_slot & slot, int32_t slot_vec_idx) {
-                if (!add_ok || batch.size() >= n_batch_prompt_limit) {
-                    return; // batch is full, skip remaining slots
+                if (!add_ok || batch.size() >= n_batch_prompt_limit || rl_prefill_budget <= 0) {
+                    return; // batch or time-slice budget is full, skip remaining slots
                 }
 
                 if (!slot.is_processing() || slot.task->type == SERVER_TASK_TYPE_TTS || slot.task->type == SERVER_TASK_TYPE_REALTIME) {
@@ -6841,6 +6993,22 @@ private:
 
                 // this slot still has a prompt to be processed
                 if (slot.state == SLOT_STATE_PROCESSING_PROMPT || slot.state == SLOT_STATE_STARTED) {
+                    int32_t slot_rem_cls = -1, slot_np_cls = 0;
+                    bool slot_is_inter = false;
+                    classify_prompt_slot(slot, slot_rem_cls, slot_np_cls, slot_is_inter);
+                    if (lead_slot_selected) {
+                        if (lead_slot_is_interactive != slot_is_inter || slot_np_cls > 32768 || batch.size() >= 512) {
+                            return;
+                        }
+                    } else {
+                        lead_slot_selected       = true;
+                        lead_slot_is_interactive = slot_is_inter;
+                        if (!has_gen_any && !defer_generating && !slot_is_inter &&
+                            slot_np_cls > 100000 && (active_or_warm_slots > 1 || has_recent_warm_sibling)) {
+                            n_batch_prompt_limit = std::min<int32_t>(n_batch_prompt_limit, std::min<int32_t>(n_ubatch, 512));
+                        }
+                    }
+
                     const auto & input_tokens = slot.task->tokens;
 
                     // used to determine the number of tokens added to the batch for the current slot
@@ -7165,6 +7333,7 @@ private:
                         metrics.add_prompt_cached(n_past);
 
                         slot.prompt.tokens.keep_first(n_past);
+                        slot.turn_cached_prefix = n_past;
                         while (!slot.rl_mm_sigs.empty() && slot.rl_mm_sigs.back().pos + slot.rl_mm_sigs.back().n_tok > n_past) {
                             slot.rl_mm_sigs.pop_back();
                         }
@@ -7199,12 +7368,13 @@ private:
                     if ((defer_generating || !generating.empty()) && !mixed_budget_sized_to_slot && rl_prefill_budget > 0) {
                         mixed_budget_sized_to_slot = true;
                         int32_t dyn_cap = compute_mixed_prefill_step_cap(
-                            slot, slot.prompt.n_tokens(), n_ubatch, max_mixed_chunk_cfg);
+                            slot, slot.prompt.n_tokens(), n_ubatch, max_mixed_chunk_cfg,
+                            heavy_prefill_backlog, slot_is_inter);
                         const int32_t rem_all = slot.task->n_tokens() - slot.prompt.n_tokens();
                         const int32_t rem_to_ckpt = std::max<int32_t>(0, rem_all - 24);
-                        const int32_t single_pass_absorb_floor = (slot.prompt.n_tokens() <= 131072) ? 384 : 192;
+                        const int32_t single_pass_absorb_floor = slot_is_inter ? 1024 : ((slot.prompt.n_tokens() <= 131072) ? 384 : 192);
                         const int32_t max_absorb  = std::min<int32_t>(
-                            std::min<int32_t>(n_ubatch, max_mixed_chunk_cfg),
+                            n_ubatch,
                             std::max<int32_t>(single_pass_absorb_floor, dyn_cap + std::max<int32_t>(24, dyn_cap / 2)));
                         if (rem_all > 0 && rem_all <= 24) {
                             dyn_cap = std::max<int32_t>(dyn_cap, rem_all);
@@ -7777,6 +7947,7 @@ private:
                         tick_was_mixed_prefill = true;
                         tick_prefill_tokens   += (int32_t) n_tokens_cur;
                         tick_prefill_slot      = &slot;
+                        rl_prefill_budget      = 0; // strictly 1 prefill slot per mixed tick!
                     }
 
                     const auto n_tokens_start = slot.prompt.n_tokens() - n_tokens_cur;

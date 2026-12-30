@@ -487,14 +487,23 @@ struct common_params_speculative {
         }
         const int32_t def_s1 = has_dflash() ? 15 : 12;
         const int32_t def_s2 = has_dflash() ? adaptive_neural_for_c(2) : 0;
+        const int32_t def_s3 = has_dflash() ? adaptive_neural_for_c(3) : 0;
         const int32_t def_s4 = has_dflash() ? adaptive_neural_for_c(4) : 0;
-        const int32_t s1 = env_int_clamped("LLAMA_SPEC_SUFFIX_C1", def_s1, 0, 16);
-        const int32_t s2 = env_int_clamped("LLAMA_SPEC_SUFFIX_C2", def_s2, 0, 16);
-        const int32_t s4 = env_int_clamped("LLAMA_SPEC_SUFFIX_C4", def_s4, 0, 16);
-        if (c <= 1) return s1;
-        if (c == 2) return s2;
-        if (c <= 4) return s4;
-        return 0;
+        const int32_t def_s8 = has_dflash() ? adaptive_neural_for_c(8) : 0;
+        const int32_t s1  = env_int_clamped("LLAMA_SPEC_SUFFIX_C1",  def_s1, 0, 16);
+        const int32_t s2  = env_int_clamped("LLAMA_SPEC_SUFFIX_C2",  def_s2, 0, 16);
+        const int32_t s3  = env_int_clamped("LLAMA_SPEC_SUFFIX_C3",  def_s3, 0, 16);
+        const int32_t s4  = env_int_clamped("LLAMA_SPEC_SUFFIX_C4",  def_s4, 0, 16);
+        const int32_t s8  = env_int_clamped("LLAMA_SPEC_SUFFIX_C8",  def_s8, 0, 16);
+        const int32_t s16 = env_int_clamped("LLAMA_SPEC_SUFFIX_C16", 0,      0, 16);
+        const int32_t s24 = env_int_clamped("LLAMA_SPEC_SUFFIX_C24", 0,      0, 16);
+        if (c <= 1)  return s1;
+        if (c == 2)  return s2;
+        if (c == 3)  return s3;
+        if (c <= 4)  return s4;
+        if (c <= 8)  return s8;
+        if (c <= 16) return s16;
+        return s24;
     }
 
     int32_t adaptive_max_neural() const {

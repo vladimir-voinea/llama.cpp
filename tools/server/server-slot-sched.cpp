@@ -1100,7 +1100,7 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
 
             SLT_INF(*ret, "selected slot by LRU, n_tokens = %d, t_last = %" PRId64 "\n", ret->prompt->n_tokens(), ret->t_last_used);
 
-            update_cache = true;
+            update_cache = ret->prompt->n_tokens() > 0;
         }
     }
 
@@ -1137,15 +1137,26 @@ server_slot_donor server_slot_sched::select_donor(const std::vector<server_slot_
     int32_t n_done_best = 0;
 
     for (const auto & slot : slots) {
-        if (!slot.can_donate || !slot.is_processing || slot.task == nullptr || slot.id == id_slot) {
+        if (!slot.can_donate || slot.id == id_slot) {
+            continue;
+        }
+        const bool is_active_donor = slot.is_processing && slot.task != nullptr;
+        const bool is_idle_donor   = !slot.is_processing && slot.prompt != nullptr && slot.prompt->n_tokens() > 0;
+        if (!is_active_donor && !is_idle_donor) {
             continue;
         }
 
         // what the slot has now, and what it has once its prompt is processed
-        const int32_t n_done = slot.prompt->get_shareable_prefix(task.tokens, donor_exact);
-        int32_t       n_cur  = slot.task->tokens.get_common_prefix(task.tokens);
+        int32_t n_done = slot.prompt->get_shareable_prefix(task.tokens, donor_exact);
+        if (n_done > 0 && n_done >= (int32_t) task.tokens.size()) {
+            n_done = (int32_t) task.tokens.size() - 1;
+            if (n_done > 0 && task.tokens[n_done] == LLAMA_TOKEN_NULL) {
+                n_done = 0;
+            }
+        }
+        int32_t n_cur = is_active_donor ? (int32_t) slot.task->tokens.get_common_prefix(task.tokens) : n_done;
 
-        if (donor_exact) {
+        if (is_active_donor && donor_exact) {
             // the task needs at least 1 token of its own to evaluate [TAG_PROMPT_LOGITS]
             if (n_cur > 0 && n_cur == (int32_t) task.tokens.size()) {
                 n_cur--;
