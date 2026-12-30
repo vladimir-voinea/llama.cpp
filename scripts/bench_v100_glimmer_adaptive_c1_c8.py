@@ -644,7 +644,7 @@ def run_mixed_7dec_1pre(v1_url: str, prefill_tokens: int = 16384, dec_ctx_tokens
         return stream_chat_timed(
             v1_url,
             [{"role": "user", "content": pre_prompt}],
-            max_tokens=32,
+            max_tokens=160,
             temperature=0.0,
             seed=42,
             reasoning_effort="none",
