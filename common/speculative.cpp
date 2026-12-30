@@ -2864,7 +2864,6 @@ struct common_speculative_impl_adaptive_suffix : public common_speculative_impl 
         uint32_t valid_p[HT_WAYS];
         int32_t  valid_mlen[HT_WAYS];
         llama_token valid_next1[HT_WAYS];
-        llama_token valid_next2[HT_WAYS];
         int n_valid4 = 0;
 
         for (uint32_t w = 0; w < HT_WAYS; ++w) {
@@ -2888,7 +2887,6 @@ struct common_speculative_impl_adaptive_suffix : public common_speculative_impl 
             valid_p[n_valid4]     = p;
             valid_mlen[n_valid4]  = mlen;
             valid_next1[n_valid4] = nxt1;
-            valid_next2[n_valid4] = nxt2;
             ++n_valid4;
         }
 
@@ -2917,8 +2915,8 @@ struct common_speculative_impl_adaptive_suffix : public common_speculative_impl 
                     target_cap = dp.n_max_lookup;
                 }
             } else if (cur_in_think) {
-                // Inside [THINK] ... [/THINK]: never fire on 4..7-token quoted phrases; only fire on >=8-token verbatim spans
-                if (mlen >= 8) {
+                // Inside [THINK] ... [/THINK]: skip 4..5-token generic transition phrases; fire on >=6-token verbatim code/identifier spans
+                if (mlen >= 6) {
                     best_p     = valid_p[best_idx];
                     best_mlen  = mlen;
                     target_cap = dp.n_max_lookup;
