@@ -1328,6 +1328,13 @@ extern "C" {
         char    err[256];
     };
 
+    // Extract a single token's raw input embedding row converted to FP32 [n_embd].
+    LLAMA_API bool llama_model_get_tok_embd_f32(
+            const struct llama_model * model,
+            llama_token tok,
+            float * dst,
+            int32_t n_embd);
+
     LLAMA_API bool llama_rl_baton_step(
             struct llama_context * ctx,
             const struct llama_rl_baton_episode * episodes,

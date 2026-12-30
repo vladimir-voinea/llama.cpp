@@ -6247,6 +6247,36 @@ bool llama_context::rl_baton_export_grads_gguf(
     return true;
 }
 
+bool llama_model_get_tok_embd_f32(
+        const struct llama_model * model,
+        llama_token tok,
+        float * dst,
+        int32_t n_embd) {
+    if (!model || !model->tok_embd || !dst || n_embd <= 0) {
+        return false;
+    }
+    if (model->hparams.n_embd_inp() != (uint32_t) n_embd || model->hparams.f_embedding_scale != 0.0f) {
+        return false;
+    }
+    ggml_tensor * te = model->tok_embd;
+    if (te->ne[0] != n_embd || tok < 0 || tok >= te->ne[1]) {
+        return false;
+    }
+    const size_t row_bytes = te->nb[1];
+    std::vector<uint8_t> raw(row_bytes);
+    ggml_backend_tensor_get(te, raw.data(), (size_t) tok * row_bytes, row_bytes);
+    if (te->type == GGML_TYPE_F32) {
+        std::memcpy(dst, raw.data(), (size_t) n_embd * sizeof(float));
+        return true;
+    }
+    const auto * traits = ggml_get_type_traits(te->type);
+    if (!traits || !traits->to_float) {
+        return false;
+    }
+    traits->to_float(raw.data(), dst, n_embd);
+    return true;
+}
+
 bool llama_rl_baton_step(
         struct llama_context * ctx,
         const struct llama_rl_baton_episode * episodes,
