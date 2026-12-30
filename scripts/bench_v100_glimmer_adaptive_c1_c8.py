@@ -620,7 +620,7 @@ def build_unique_haystack(target_tokens: int, tag: str) -> tuple[str, str, str]:
     return "\n".join(lines), s1, s2
 
 
-def run_mixed_7dec_1pre(v1_url: str, prefill_tokens: int = 16384, dec_ctx_tokens: int = 8192) -> dict[str, Any]:
+def run_mixed_7dec_1pre(direct_url: str, v1_url: str, prefill_tokens: int = 16384, dec_ctx_tokens: int = 8192) -> dict[str, Any]:
     """7 active decoding slots + 1 cold 16K prefill arriving mid-decode."""
     ts_tag = int(time.time())
     dec_prompts = [
@@ -635,7 +635,7 @@ def run_mixed_7dec_1pre(v1_url: str, prefill_tokens: int = 16384, dec_ctx_tokens
         return stream_chat_timed(
             v1_url,
             [{"role": "user", "content": dec_prompts[i]}],
-            max_tokens=440,
+            max_tokens=900,
             reasoning_effort="none",
             lora=[],
         )
@@ -653,10 +653,23 @@ def run_mixed_7dec_1pre(v1_url: str, prefill_tokens: int = 16384, dec_ctx_tokens
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
         dfuts = [ex.submit(_dec, i) for i in range(7)]
-        # Wait until all 7 slots finish their ~8K prefills (~70s total / ~10-14s on V100) and enter steady 7-way decode
+        # Poll /slots until all 7 decode streams finish prefilling their ~11.5K haystacks and are actively generating
         t_wait0 = time.perf_counter()
-        while time.perf_counter() - t_wait0 < 16.0:
+        while time.perf_counter() - t_wait0 < 150.0:
             time.sleep(0.5)
+            try:
+                slots = http_get_json(f"{direct_url.rstrip('/')}/slots", timeout=5.0)
+                n_gen = 0
+                for s in slots:
+                    if not s.get("is_processing"):
+                        continue
+                    nt = (s.get("next_token") or [{}])[0] if isinstance(s.get("next_token"), list) else (s.get("next_token") or {})
+                    if int(nt.get("n_decoded", 0) or s.get("n_decoded", 0)) >= 2:
+                        n_gen += 1
+                if n_gen >= 7:
+                    break
+            except Exception:
+                pass
         pfut = ex.submit(_pre)
         pout = pfut.result()
         douts = [f.result() for f in dfuts]
@@ -1368,7 +1381,7 @@ def run_full_matrix(
 
     # 6. Mixed 7x decode + 1x 16K cold prefill
     if include_mixed:
-        rows.append(run_mixed_7dec_1pre(direct_v1, prefill_tokens=16384, dec_ctx_tokens=8192))
+        rows.append(run_mixed_7dec_1pre(direct_url, direct_v1, prefill_tokens=16384, dec_ctx_tokens=8192))
 
     # 7. Deep-context c=1 (64K) and c=8 (8 x 32K = 256K unified KV)
     if include_deep:
