@@ -680,10 +680,19 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
 
     const size_t state_size_new = state_size_tgt + state_size_dft + checkpoints_size;
 
+    // Prevent single oversized deep-context states (e.g. 1.14 GiB @ 164K ctx > 45% of 2 GiB --cache-ram)
+    // from wiping all smaller cached entries, stalling unified memory with GiB memcpys, and ping-pong self-evicting.
+    static const size_t max_entry_pct = []() -> size_t {
+        if (const char * e = std::getenv("LLAMA_PROMPT_CACHE_MAX_ENTRY_PCT"); e && e[0]) {
+            return (size_t) std::clamp<int>(std::atoi(e), 10, 100);
+        }
+        return 45;
+    }();
+
     // skip over-limit entries to avoid disturbing the cache
-    if (limit_size > 0 && state_size_new > limit_size) {
-        SRV_WRN(" - prompt state size %.3f MiB exceeds cache size limit %.3f MiB, skipping\n",
-                state_size_new / (1024.0 * 1024.0), limit_size / (1024.0 * 1024.0));
+    if (limit_size > 0 && (state_size_new > limit_size || state_size_new > (limit_size * max_entry_pct) / 100)) {
+        SRV_TRC(" - prompt state size %.3f MiB exceeds per-entry cache budget (%zu%% of %.3f MiB), skipping\n",
+                state_size_new / (1024.0 * 1024.0), max_entry_pct, limit_size / (1024.0 * 1024.0));
         return nullptr;
     }
 
@@ -982,9 +991,22 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
         }
     }
 
-    // find the slot that has at least n% prompt similarity
-    if (slot_prompt_similarity != 0.0f) {
-        float f_sim_best = 0;
+    bool has_empty_free_slot = false;
+    for (const auto & slot : slots) {
+        if (task.id_slot != -1 && slot.id != task.id_slot) {
+            continue;
+        }
+        if (!slot.is_processing && slot.prompt->tokens.empty()) {
+            has_empty_free_slot = true;
+            break;
+        }
+    }
+
+    // find the slot that has at least n% prompt similarity without destructively hijacking active deep sessions
+    if (slot_prompt_similarity != 0.0f && ret == nullptr) {
+        float   f_sim_best = 0.0f;
+        int64_t score_best = INT64_MIN;
+        size_t  lcp_best   = 0;
 
         for (const auto & slot : slots) {
             if (task.id_slot != -1 && slot.id != task.id_slot) {
@@ -1011,17 +1033,44 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
                 continue;
             }
 
-            // fraction of the Longest Common Prefix length with respect to the input prompt length
-            const size_t lcp_len = tokens.get_common_prefix(task.tokens);
-            const float f_sim_cur = float(lcp_len) / task.tokens.size();
+            const size_t slot_len   = tokens.size();
+            const size_t task_len   = task.tokens.size();
+            const size_t lcp_len    = tokens.get_common_prefix(task.tokens);
+            const size_t lost_len   = (slot_len > lcp_len) ? (slot_len - lcp_len) : 0;
+            const float  f_sim_cur  = task_len > 0 ? float(lcp_len) / float(task_len) : 0.0f;
+            const float  f_keep_cur = slot_len > 0 ? float(lcp_len) / float(slot_len) : 0.0f;
 
-            SLT_TRC(slot, " - checking sim = %.3f (%zu/%zu) > %.3f\n", f_sim_cur, lcp_len, task.tokens.size(), slot_prompt_similarity);
+            SLT_TRC(slot, " - checking sim = %.3f (%zu/%zu) > %.3f, keep = %.3f, lost = %zu\n",
+                    f_sim_cur, lcp_len, task_len, slot_prompt_similarity, f_keep_cur, lost_len);
 
-            // select the current slot if the criteria match
-            if (f_sim_cur > f_sim_best && f_sim_cur > slot_prompt_similarity) {
+            if (f_sim_cur <= slot_prompt_similarity) {
+                continue;
+            }
+
+            // Anti-Hijack Invariant:
+            // 1) When an empty free slot exists, NEVER evict a warm deep session (>4096 lost tokens & <80% kept)
+            //    just to match a shared system prompt (e.g. 20K omp system prompt vs 164K session -> 144K lost!).
+            if (has_empty_free_slot && lost_len > 4096 && f_keep_cur < 0.80f) {
+                SLT_TRC(slot, " - skipping destructive hijack (empty slot available, lcp = %zu, lost = %zu, keep = %.3f)\n",
+                        lcp_len, lost_len, f_keep_cur);
+                continue;
+            }
+
+            // 2) Even when all slots are occupied, never hijack a recently-active deep tool-call slot when
+            //    overwriting it destroys >4096 tokens and more cached tokens than it reuses; fall back to LRU.
+            if (lost_len > 4096 && f_keep_cur < 0.60f && lcp_len < lost_len) {
+                SLT_TRC(slot, " - skipping net-negative hijack (lcp = %zu < lost = %zu, keep = %.3f)\n",
+                        lcp_len, lost_len, f_keep_cur);
+                continue;
+            }
+
+            // Rank candidates by net work saved rather than raw f_sim fraction
+            const int64_t score_cur = (int64_t) lcp_len - (int64_t) (lost_len / 2);
+            if (score_cur > score_best || (score_cur == score_best && lcp_len > lcp_best)) {
+                score_best = score_cur;
+                lcp_best   = lcp_len;
                 f_sim_best = f_sim_cur;
-
-                ret = &slot;
+                ret        = &slot;
             }
         }
 
