@@ -5863,13 +5863,13 @@ private:
             if (spec && !generating.empty()) {
                 const bool adaptive_spec = params_base.speculative.adaptive_mtp_enabled();
                 const int32_t base_mtp   = std::max<int32_t>(0, params_base.speculative.draft.n_max);
-                static const int32_t env_mtp_c1 = common_params_speculative::env_int_clamped("LLAMA_SPEC_MTP_C1", std::max<int32_t>(base_mtp, 3), 0, 8);
+                static const int32_t env_mtp_c1 = common_params_speculative::env_int_clamped("LLAMA_SPEC_MTP_C1", std::min<int32_t>(base_mtp, 2), 0, 8);
                 static const int32_t env_mtp_c2 = common_params_speculative::env_int_clamped("LLAMA_SPEC_MTP_C2", std::min<int32_t>(base_mtp, 2), 0, 8);
                 static const int32_t env_mtp_c4 = common_params_speculative::env_int_clamped("LLAMA_SPEC_MTP_C4", std::min<int32_t>(base_mtp, 2), 0, 8);
                 static const int32_t env_mtp_c8 = common_params_speculative::env_int_clamped("LLAMA_SPEC_MTP_C8", std::min<int32_t>(base_mtp, 1), 0, 8);
-                static const int32_t env_sfx_c1 = common_params_speculative::env_int_clamped("LLAMA_SPEC_SUFFIX_C1", 10, 0, 16);
-                static const int32_t env_sfx_c2 = common_params_speculative::env_int_clamped("LLAMA_SPEC_SUFFIX_C2", 2,  0, 16);
-                static const int32_t env_sfx_c4 = common_params_speculative::env_int_clamped("LLAMA_SPEC_SUFFIX_C4", 0,  0, 16);
+                static const int32_t env_sfx_c1 = common_params_speculative::env_int_clamped("LLAMA_SPEC_SUFFIX_C1", 8, 0, 16);
+                static const int32_t env_sfx_c2 = common_params_speculative::env_int_clamped("LLAMA_SPEC_SUFFIX_C2", 0, 0, 16);
+                static const int32_t env_sfx_c4 = common_params_speculative::env_int_clamped("LLAMA_SPEC_SUFFIX_C4", 0, 0, 16);
 
                 const int32_t n_gen_tick    = (int32_t) generating.size();
                 const int32_t n_active_tick = n_gen_tick + (has_pre_any ? 1 : 0);

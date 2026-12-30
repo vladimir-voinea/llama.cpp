@@ -443,7 +443,7 @@ struct common_params_speculative {
         if (!adaptive_mtp_enabled()) {
             return base;
         }
-        const int32_t c1 = env_int_clamped("LLAMA_SPEC_MTP_C1", std::max<int32_t>(base, 3), 0, 8);
+        const int32_t c1 = env_int_clamped("LLAMA_SPEC_MTP_C1", std::min<int32_t>(base, 2), 0, 8);
         const int32_t c2 = env_int_clamped("LLAMA_SPEC_MTP_C2", std::min<int32_t>(base, 2), 0, 8);
         const int32_t c4 = env_int_clamped("LLAMA_SPEC_MTP_C4", std::min<int32_t>(base, 2), 0, 8);
         const int32_t c8 = env_int_clamped("LLAMA_SPEC_MTP_C8", std::min<int32_t>(base, 1), 0, 8);
@@ -453,9 +453,9 @@ struct common_params_speculative {
     int32_t adaptive_max_draft() const {
         int32_t m = adaptive_max_mtp();
         if (adaptive_mtp_enabled()) {
-            const int32_t s1 = env_int_clamped("LLAMA_SPEC_SUFFIX_C1", 10, 0, 16);
-            const int32_t s2 = env_int_clamped("LLAMA_SPEC_SUFFIX_C2", 2,  0, 16);
-            const int32_t s4 = env_int_clamped("LLAMA_SPEC_SUFFIX_C4", 0,  0, 16);
+            const int32_t s1 = env_int_clamped("LLAMA_SPEC_SUFFIX_C1", 8, 0, 16);
+            const int32_t s2 = env_int_clamped("LLAMA_SPEC_SUFFIX_C2", 0, 0, 16);
+            const int32_t s4 = env_int_clamped("LLAMA_SPEC_SUFFIX_C4", 0, 0, 16);
             m = std::max({ m, s1, s2, s4 });
         }
         return m;
