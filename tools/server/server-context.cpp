@@ -1577,11 +1577,13 @@ private:
     int32_t mixed_decode_streak = 0;
     double  accum_decode_ms     = 0.0;
     double  last_mixed_prefill_ms = 0.0;
+    double  ema_prefill_floor_ms  = 0.0;
     double  global_base_prefill_ms_per_tok = 0.0;
     bool    tick_was_mixed_prefill = false;
     bool    tick_had_generating    = false;
     int32_t tick_prefill_tokens    = 0;
     int32_t tick_prefill_n_past    = 0;
+    int32_t short_pre_burst        = 0;
     server_slot * tick_prefill_slot = nullptr;
 
     int32_t compute_mixed_prefill_step_cap(server_slot & slot, int32_t n_past_cur, int32_t n_ubatch, int32_t max_chunk) {
@@ -1595,21 +1597,27 @@ private:
             slot.ema_prefill_ms_per_tok = 0.0;
             slot.ema_prefill_n_past     = 0;
         }
-        const double prior_ms = 0.25 + 0.00008 * (double) std::max<int32_t>(0, n_past_cur);
+        const double prior_ms = 0.18 + 0.000008 * (double) std::max<int32_t>(0, n_past_cur);
         double est_ms_per_tok = prior_ms;
         if (slot.ema_prefill_ms_per_tok > 0.0) {
             if (n_past_cur <= slot.ema_prefill_n_past + 8192) {
                 est_ms_per_tok = slot.ema_prefill_ms_per_tok;
             } else {
-                const double depth_delta_ms = 0.00008 * (double) (n_past_cur - slot.ema_prefill_n_past);
+                const double depth_delta_ms = 0.000008 * (double) (n_past_cur - slot.ema_prefill_n_past);
                 est_ms_per_tok = std::max(prior_ms, slot.ema_prefill_ms_per_tok + depth_delta_ms);
             }
         } else if (global_base_prefill_ms_per_tok > 0.0) {
-            est_ms_per_tok = std::max(prior_ms, global_base_prefill_ms_per_tok + 0.00008 * (double) std::max<int32_t>(0, n_past_cur));
+            est_ms_per_tok = std::max(prior_ms, global_base_prefill_ms_per_tok + 0.000008 * (double) std::max<int32_t>(0, n_past_cur));
         }
-        const int32_t raw_cap = (int32_t) (env_target_ms / std::max<double>(0.05, est_ms_per_tok));
+        const double eff_total_target_ms = std::max<double>(env_target_ms, 1.45 * ema_prefill_floor_ms);
+        const double net_budget_ms       = std::max<double>(25.0, eff_total_target_ms - 0.85 * ema_prefill_floor_ms);
+        const int32_t raw_cap = (int32_t) (net_budget_ms / std::max<double>(0.05, est_ms_per_tok));
         const int32_t hi_cap  = std::max<int32_t>(16, std::min<int32_t>(512, std::min<int32_t>(n_ubatch, max_chunk)));
-        return std::clamp<int32_t>(((raw_cap + 8) / 16) * 16, 16, hi_cap);
+        const int32_t depth_min_cap = (n_past_cur <= 65536) ? 256
+                                    : (n_past_cur <= 147456) ? 128
+                                    : (n_past_cur <= 245760) ? 64 : 32;
+        const int32_t lo_cap  = std::min<int32_t>(hi_cap, depth_min_cap);
+        return std::clamp<int32_t>(((raw_cap + 8) / 16) * 16, lo_cap, hi_cap);
     }
 
     std::mutex rl_mctx_mtx;
@@ -6107,16 +6115,27 @@ private:
             const double dt_ms = std::max<double>(0.5, (ggml_time_us() - t_tick_wall_start) / 1000.0);
             last_mixed_prefill_ms = dt_ms;
             accum_decode_ms       = 0.0;
-            if (tick_prefill_tokens >= 64 || dt_ms > env_target_ms_upd * 1.25) {
-                const double sample_ms_per_tok = dt_ms / (double) tick_prefill_tokens;
+            if (tick_prefill_tokens <= 256 && tick_prefill_n_past <= 32768) {
+                const double cand_floor = dt_ms * ((tick_prefill_tokens <= 64) ? 0.90 : 0.72);
+                ema_prefill_floor_ms = (ema_prefill_floor_ms > 0.0)
+                    ? ((cand_floor < ema_prefill_floor_ms)
+                        ? (0.5 * ema_prefill_floor_ms + 0.5 * cand_floor)
+                        : (0.9 * ema_prefill_floor_ms + 0.1 * cand_floor))
+                    : cand_floor;
+            } else if (ema_prefill_floor_ms <= 0.0) {
+                ema_prefill_floor_ms = std::min<double>(dt_ms * 0.60, 180.0);
+            }
+            if (tick_prefill_tokens >= 64) {
+                const double net_dt_ms = std::max<double>(2.0, dt_ms - 0.85 * ema_prefill_floor_ms);
+                const double sample_ms_per_tok = net_dt_ms / (double) tick_prefill_tokens;
                 if (tick_prefill_slot) {
                     auto & ps = *tick_prefill_slot;
                     ps.ema_prefill_ms_per_tok = (ps.ema_prefill_ms_per_tok > 0.0)
-                        ? (0.5 * ps.ema_prefill_ms_per_tok + 0.5 * sample_ms_per_tok)
+                        ? (0.6 * ps.ema_prefill_ms_per_tok + 0.4 * sample_ms_per_tok)
                         : sample_ms_per_tok;
                     ps.ema_prefill_n_past = tick_prefill_n_past;
                 }
-                if (tick_prefill_n_past < 8192 && tick_prefill_tokens >= 64) {
+                if (tick_prefill_n_past < 8192) {
                     global_base_prefill_ms_per_tok = (global_base_prefill_ms_per_tok > 0.0)
                         ? (0.7 * global_base_prefill_ms_per_tok + 0.3 * sample_ms_per_tok)
                         : sample_ms_per_tok;
@@ -6667,7 +6686,39 @@ private:
             int32_t first_incompat_pre_idx = -1;
             int32_t last_prefilled_slot_vec_idx = -1;
             const int32_t n_slots_tot = (int32_t) slots.size();
-            const int32_t pre_rr_start = (n_slots_tot > 0) ? (int32_t)(pre_lora_rr_cursor % (uint64_t) n_slots_tot) : 0;
+            int32_t pre_rr_start = (n_slots_tot > 0) ? (int32_t)(pre_lora_rr_cursor % (uint64_t) n_slots_tot) : 0;
+            if ((defer_generating || !generating.empty()) && n_slots_tot > 1) {
+                auto est_slot_rem = [](const server_slot & s) -> int32_t {
+                    if (!s.is_processing() || !s.task || s.task->type == SERVER_TASK_TYPE_TTS ||
+                        s.task->type == SERVER_TASK_TYPE_REALTIME || s.task->type == SERVER_TASK_TYPE_TRANSCRIBE_RT) {
+                        return -1;
+                    }
+                    if (s.state == SLOT_STATE_PROCESSING_PROMPT) {
+                        return std::max<int32_t>(1, s.task->n_tokens() - s.prompt.n_tokens());
+                    }
+                    if (s.state == SLOT_STATE_STARTED) {
+                        if (s.prompt.n_tokens() > 0 && s.task->n_tokens() >= s.prompt.n_tokens()) {
+                            return std::max<int32_t>(1, s.task->n_tokens() - s.prompt.n_tokens());
+                        }
+                        return s.task->n_tokens();
+                    }
+                    return -1;
+                };
+                const int32_t cur_rem = est_slot_rem(slots[pre_rr_start]);
+                if (cur_rem > 512 && short_pre_burst < 2) {
+                    for (int32_t off = 1; off < n_slots_tot; ++off) {
+                        const int32_t cand = (pre_rr_start + off) % n_slots_tot;
+                        const int32_t r = est_slot_rem(slots[cand]);
+                        if (r > 0 && r <= 512 && (!slot_batched || slot_batched->can_batch_with(slots[cand]))) {
+                            pre_rr_start = cand;
+                            ++short_pre_burst;
+                            break;
+                        }
+                    }
+                } else if (cur_rem > 512) {
+                    short_pre_burst = 0;
+                }
+            }
 
             iterate_from(slots, pre_rr_start, [&](server_slot & slot, int32_t slot_vec_idx) {
                 if (!add_ok || batch.size() >= n_batch_prompt_limit) {
@@ -7086,8 +7137,10 @@ private:
                             slot, slot.prompt.n_tokens(), n_ubatch, max_mixed_chunk_cfg);
                         const int32_t rem_all = slot.task->n_tokens() - slot.prompt.n_tokens();
                         const int32_t rem_to_ckpt = std::max<int32_t>(0, rem_all - 24);
-                        const int32_t max_absorb  = std::min<int32_t>(std::min<int32_t>(n_ubatch, max_mixed_chunk_cfg),
-                                                                      dyn_cap + std::max<int32_t>(24, dyn_cap / 3));
+                        const int32_t single_pass_absorb_floor = (slot.prompt.n_tokens() <= 131072) ? 384 : 192;
+                        const int32_t max_absorb  = std::min<int32_t>(
+                            std::min<int32_t>(n_ubatch, max_mixed_chunk_cfg),
+                            std::max<int32_t>(single_pass_absorb_floor, dyn_cap + std::max<int32_t>(24, dyn_cap / 2)));
                         if (rem_all > 0 && rem_all <= 24) {
                             dyn_cap = std::max<int32_t>(dyn_cap, rem_all);
                         } else if (rem_to_ckpt > dyn_cap && rem_to_ckpt <= max_absorb) {
