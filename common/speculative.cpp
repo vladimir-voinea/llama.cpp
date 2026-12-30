@@ -2677,7 +2677,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 // Pairs seamlessly ahead of draft-mtp: hits in <1 us with 0 ctx_dft draft() GPU launches and exact target
 // rejection/sample-and-match distribution (KL == 0.000000), falling through in the same tick to draft-mtp on novel text.
 struct common_speculative_impl_adaptive_suffix : public common_speculative_impl {
-    static constexpr uint32_t HT_BUCKETS = 16384; // 16K * 4 * 4 B = 256 KiB per table (fits in L2)
+    static constexpr uint32_t HT_BUCKETS = 131072; // 131K * 4 ways = 524,288 entries (2.0 MiB/slot, 0 eviction across full 524K window)
     static constexpr uint32_t HT_MASK    = HT_BUCKETS - 1;
     static constexpr uint32_t HT_WAYS    = 4;
 
