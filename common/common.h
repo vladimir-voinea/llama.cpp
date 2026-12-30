@@ -446,7 +446,7 @@ struct common_params_speculative {
         const int32_t c1 = env_int_clamped("LLAMA_SPEC_MTP_C1", std::min<int32_t>(base, 2), 0, 8);
         const int32_t c2 = env_int_clamped("LLAMA_SPEC_MTP_C2", std::min<int32_t>(base, 2), 0, 8);
         const int32_t c4 = env_int_clamped("LLAMA_SPEC_MTP_C4", std::min<int32_t>(base, 2), 0, 8);
-        const int32_t c8 = env_int_clamped("LLAMA_SPEC_MTP_C8", std::min<int32_t>(base, 1), 0, 8);
+        const int32_t c8 = env_int_clamped("LLAMA_SPEC_MTP_C8", std::min<int32_t>(base, 2), 0, 8);
         return std::max({ base, c1, c2, c4, c8 });
     }
 
