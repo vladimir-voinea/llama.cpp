@@ -2682,8 +2682,7 @@ struct common_speculative_impl_adaptive_suffix : public common_speculative_impl 
     static constexpr uint32_t HT_WAYS    = 4;
 
     struct seq_state {
-        std::vector<uint32_t> ht4; // [HT_BUCKETS * HT_WAYS], end-index p in live tokens
-        std::vector<uint32_t> ht3; // [HT_BUCKETS * HT_WAYS], end-index p in live tokens
+        std::vector<uint32_t> ht4; // [HT_BUCKETS * HT_WAYS], end-index p in live tokens (256 KiB, L2-resident)
         size_t      indexed_len       = 0;
         llama_token anchor_first      = LLAMA_TOKEN_NULL;
         llama_token anchor_mid        = LLAMA_TOKEN_NULL;
@@ -2691,36 +2690,32 @@ struct common_speculative_impl_adaptive_suffix : public common_speculative_impl 
         int32_t     consec_zero_short = 0;
         int32_t     cooldown_steps    = 0;
         bool        last_was_short    = false;
+        bool        in_think          = false;
 
         void ensure_alloc() {
             if (ht4.empty()) {
                 ht4.assign(HT_BUCKETS * HT_WAYS, UINT32_MAX);
-                ht3.assign(HT_BUCKETS * HT_WAYS, UINT32_MAX);
             }
         }
 
         void reset_index() {
             if (!ht4.empty()) {
                 std::fill(ht4.begin(), ht4.end(), UINT32_MAX);
-                std::fill(ht3.begin(), ht3.end(), UINT32_MAX);
             }
             indexed_len  = 0;
             anchor_first = LLAMA_TOKEN_NULL;
             anchor_mid   = LLAMA_TOKEN_NULL;
             anchor_last  = LLAMA_TOKEN_NULL;
+            in_think     = false;
         }
     };
 
-    const llama_vocab * vocab = nullptr;
+    const llama_vocab * vocab   = nullptr;
+    llama_token tok_think_beg_1 = LLAMA_TOKEN_NULL;
+    llama_token tok_think_end_1 = LLAMA_TOKEN_NULL;
+    llama_token tok_think_beg_2 = LLAMA_TOKEN_NULL;
+    llama_token tok_think_end_2 = LLAMA_TOKEN_NULL;
     std::vector<seq_state> states;
-
-    static inline uint32_t mix_hash3(llama_token a, llama_token b, llama_token c) {
-        uint64_t h = (uint64_t)(uint32_t) a * 0x9e3779b97f4a7c15ULL;
-        h ^= (uint64_t)(uint32_t) b * 0xbf58476d1ce4e5b9ULL + (h >> 17) + (h << 13);
-        h ^= (uint64_t)(uint32_t) c * 0x94d049bb133111ebULL + (h >> 19) + (h << 11);
-        h ^= (h >> 30);
-        return (uint32_t) h & HT_MASK;
-    }
 
     static inline uint32_t mix_hash4(llama_token a, llama_token b, llama_token c, llama_token d) {
         uint64_t h = (uint64_t)(uint32_t) a * 0x9e3779b97f4a7c15ULL;
@@ -2741,14 +2736,41 @@ struct common_speculative_impl_adaptive_suffix : public common_speculative_impl 
         b[0] = pos;
     }
 
+    inline bool is_think_beg(llama_token t) const {
+        return t >= 0 && (t == tok_think_beg_1 || t == tok_think_beg_2);
+    }
+
+    inline bool is_think_end(llama_token t) const {
+        return t >= 0 && (t == tok_think_end_1 || t == tok_think_end_2);
+    }
+
     common_speculative_impl_adaptive_suffix(const common_params_speculative & params, uint32_t n_seq)
         : common_speculative_impl(COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE, n_seq, params.adaptive_max_draft())
         , states(n_seq)
     {
         if (params.draft.ctx_tgt) {
             vocab = llama_model_get_vocab(llama_get_model(params.draft.ctx_tgt));
+            if (vocab) {
+                const int n_vocab = llama_vocab_n_tokens(vocab);
+                for (int id = 0; id < n_vocab; ++id) {
+                    const char * txt = llama_vocab_get_text(vocab, id);
+                    if (!txt) {
+                        continue;
+                    }
+                    if (std::strcmp(txt, "[THINK]") == 0) {
+                        tok_think_beg_1 = id;
+                    } else if (std::strcmp(txt, "[/THINK]") == 0) {
+                        tok_think_end_1 = id;
+                    } else if (std::strcmp(txt, "<think>") == 0) {
+                        tok_think_beg_2 = id;
+                    } else if (std::strcmp(txt, "</think>") == 0) {
+                        tok_think_end_2 = id;
+                    }
+                }
+            }
         }
-        SPC_INF("adding adaptive 0-VRAM O(1) context-suffix speculator (max_draft=%d)\n", this->n_max);
+        SPC_INF("adding adaptive 0-VRAM O(1) context-suffix speculator (max_draft=%d, think_ids=[%d,%d])\n",
+                this->n_max, (int) tok_think_beg_1, (int) tok_think_end_1);
     }
 
     bool is_lookup() const override { return true; }
@@ -2778,37 +2800,33 @@ struct common_speculative_impl_adaptive_suffix : public common_speculative_impl 
                 live[st.indexed_len - 1] != st.anchor_last))) {
             st.reset_index();
         }
-        if (N < 3 || st.indexed_len == N) {
-            if (N > 0) {
-                st.indexed_len  = N;
-                st.anchor_first = live[0];
-                st.anchor_mid   = live[N >> 1];
-                st.anchor_last  = live[N - 1];
-            }
+        if (st.indexed_len == N) {
             return;
         }
 
-        const size_t start = std::max<size_t>(2, st.indexed_len);
-        for (size_t pos = start; pos < N; ++pos) {
+        for (size_t pos = st.indexed_len; pos < N; ++pos) {
             const llama_token t0 = live[pos];
-            const llama_token t1 = live[pos - 1];
-            const llama_token t2 = live[pos - 2];
-            if (t0 < 0 || t1 < 0 || t2 < 0) {
-                continue;
+            if (is_think_beg(t0)) {
+                st.in_think = true;
+            } else if (is_think_end(t0)) {
+                st.in_think = false;
             }
-            bucket_push(&st.ht3[(size_t) mix_hash3(t2, t1, t0) * HT_WAYS], (uint32_t) pos);
             if (pos >= 3) {
+                const llama_token t1 = live[pos - 1];
+                const llama_token t2 = live[pos - 2];
                 const llama_token t3 = live[pos - 3];
-                if (t3 >= 0) {
+                if (t0 >= 0 && t1 >= 0 && t2 >= 0 && t3 >= 0) {
                     bucket_push(&st.ht4[(size_t) mix_hash4(t3, t2, t1, t0) * HT_WAYS], (uint32_t) pos);
                 }
             }
         }
 
-        st.indexed_len  = N;
-        st.anchor_first = live[0];
-        st.anchor_mid   = live[N >> 1];
-        st.anchor_last  = live[N - 1];
+        if (N > 0) {
+            st.indexed_len  = N;
+            st.anchor_first = live[0];
+            st.anchor_mid   = live[N >> 1];
+            st.anchor_last  = live[N - 1];
+        }
     }
 
     void draft_one(llama_seq_id seq_id, common_speculative_draft_params & dp) {
@@ -2826,6 +2844,7 @@ struct common_speculative_impl_adaptive_suffix : public common_speculative_impl 
         }
 
         const llama_token q0 = dp.id_last;
+        const bool cur_in_think = is_think_end(q0) ? false : (is_think_beg(q0) ? true : st.in_think);
         const llama_token q1 = live[N - 1];
         const llama_token q2 = live[N - 2];
         const llama_token q3 = live[N - 3];
@@ -2840,7 +2859,7 @@ struct common_speculative_impl_adaptive_suffix : public common_speculative_impl 
             return;
         }
 
-        // 1. Inspect 4-way recency-ordered 4-gram bucket and measure exact backward match length up to 32 tokens.
+        // Inspect 4-way recency-ordered 4-gram bucket and measure exact backward match length up to 32 tokens.
         const uint32_t * b4 = &st.ht4[(size_t) mix_hash4(q3, q2, q1, q0) * HT_WAYS];
         uint32_t valid_p[HT_WAYS];
         int32_t  valid_mlen[HT_WAYS];
@@ -2880,32 +2899,38 @@ struct common_speculative_impl_adaptive_suffix : public common_speculative_impl 
         if (n_valid4 > 0) {
             int best_idx = 0;
             for (int i = 1; i < n_valid4; ++i) {
-                // valid_p[] is already in most-recent-first order; strictly longer backward match wins
                 if (valid_mlen[i] > valid_mlen[best_idx]) {
                     best_idx = i;
                 }
             }
-            int cons2 = 0;
+            int cons1 = 0;
             for (int i = 0; i < n_valid4; ++i) {
-                if (valid_next1[i] == valid_next1[best_idx] && valid_next2[i] == valid_next2[best_idx]) {
-                    ++cons2;
+                if (valid_next1[i] == valid_next1[best_idx]) {
+                    ++cons1;
                 }
             }
             const int32_t mlen = valid_mlen[best_idx];
-            const int32_t min_mlen_req = (st.consec_zero_short > 0) ? 9 : 7;
             if (dp.lookup_exact_len) {
+                if (!cur_in_think && mlen >= 8) {
+                    best_p     = valid_p[best_idx];
+                    best_mlen  = mlen;
+                    target_cap = dp.n_max_lookup;
+                }
+            } else if (cur_in_think) {
+                // Inside [THINK] ... [/THINK]: never fire on 4..7-token quoted phrases; only fire on >=8-token verbatim spans
                 if (mlen >= 8) {
                     best_p     = valid_p[best_idx];
                     best_mlen  = mlen;
                     target_cap = dp.n_max_lookup;
                 }
             } else {
-                // Solo c=1 turbo tick:
-                // Emit ONE constant burst shape (dp.n_max_lookup = 8 -> M = 9) on high-confidence verbatim spans
-                // (mlen >= 7, or mlen >= 5 with 2-token continuation consensus across >=2 occurrences).
-                // Eliminates 5-shape ggml_cgraph + CUDA-Graph rebuild ping-pong and eliminates 1-hit 4-gram false
-                // positives inside novel [THINK] reasoning / novel code!
-                if (mlen >= min_mlen_req || (st.consec_zero_short == 0 && mlen >= 5 && cons2 >= 2)) {
+                // Outside [THINK] (code, file edits, JSON tool calls, paths, direct answer):
+                // Emit ONE constant burst shape (dp.n_max_lookup = 6 -> M = 7) immediately on >=5-token match
+                // or 4-token unique/consensus match (requiring mlen >= 6 briefly after a 0-accept miss).
+                const bool ok = (st.consec_zero_short > 0)
+                    ? (mlen >= 6)
+                    : (mlen >= 5 || (mlen >= 4 && (n_valid4 == 1 || cons1 >= 2)));
+                if (ok) {
                     best_p     = valid_p[best_idx];
                     best_mlen  = mlen;
                     target_cap = dp.n_max_lookup;
@@ -2925,12 +2950,7 @@ struct common_speculative_impl_adaptive_suffix : public common_speculative_impl 
                 break;
             }
             const llama_token tok = live[idx];
-            if (tok < 0) {
-                break;
-            }
-            const bool is_eog = vocab && llama_vocab_is_eog(vocab, tok);
-            if (is_eog) {
-                // Avoid short variable-M tail shapes on EOG; let normal 2-token MTP finish cleanly
+            if (tok < 0 || (vocab && llama_vocab_is_eog(vocab, tok))) {
                 return;
             }
             drafted.push_back(tok);
@@ -2943,13 +2963,10 @@ struct common_speculative_impl_adaptive_suffix : public common_speculative_impl 
         }
 
         *dp.result = std::move(drafted);
-        // Leave result_q empty so server-context uses common_sampler_sample_and_accept_n:
-        // for a deterministic proposal q(x) = 1[x == d_i], 1 direct draw X ~ p_tgt accepts iff X == d_i (prob p_tgt(d_i))
-        // and emits X ~ p_tgt(. | X != d_i) on mismatch — exact KL == 0.00000000, bit-exact RNG stream, and EOG-safe!
         if (dp.result_q) {
             dp.result_q->clear();
         }
-        st.last_was_short = (best_mlen < 9);
+        st.last_was_short = (best_mlen < 6);
     }
 
     void draft(common_speculative_draft_params_vec & dparams) override {
@@ -2964,16 +2981,16 @@ struct common_speculative_impl_adaptive_suffix : public common_speculative_impl 
         }
         auto & st = states[seq_id];
         if (!is_other) {
-            if (n_accepted <= 1) {
+            if (n_accepted == 0 && st.last_was_short) {
                 st.consec_zero_short = 1;
                 st.cooldown_steps    = 0;
-            } else {
+            } else if (n_accepted >= 2) {
                 st.consec_zero_short = 0;
                 st.cooldown_steps    = 0;
             }
             st.last_was_short = false;
         } else if (st.consec_zero_short > 0) {
-            if (++st.cooldown_steps >= 8) {
+            if (++st.cooldown_steps >= 4) {
                 st.consec_zero_short = 0;
                 st.cooldown_steps    = 0;
             }
