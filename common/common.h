@@ -453,9 +453,9 @@ struct common_params_speculative {
     int32_t adaptive_max_draft() const {
         int32_t m = adaptive_max_mtp();
         if (adaptive_mtp_enabled()) {
-            const int32_t s1 = env_int_clamped("LLAMA_SPEC_SUFFIX_C1", 6, 0, 16);
-            const int32_t s2 = env_int_clamped("LLAMA_SPEC_SUFFIX_C2", 0, 0, 16);
-            const int32_t s4 = env_int_clamped("LLAMA_SPEC_SUFFIX_C4", 0, 0, 16);
+            const int32_t s1 = env_int_clamped("LLAMA_SPEC_SUFFIX_C1", 12, 0, 16);
+            const int32_t s2 = env_int_clamped("LLAMA_SPEC_SUFFIX_C2", 0,  0, 16);
+            const int32_t s4 = env_int_clamped("LLAMA_SPEC_SUFFIX_C4", 0,  0, 16);
             m = std::max({ m, s1, s2, s4 });
         }
         return m;

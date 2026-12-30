@@ -5867,7 +5867,7 @@ private:
                 static const int32_t env_mtp_c2 = common_params_speculative::env_int_clamped("LLAMA_SPEC_MTP_C2", std::min<int32_t>(base_mtp, 2), 0, 8);
                 static const int32_t env_mtp_c4 = common_params_speculative::env_int_clamped("LLAMA_SPEC_MTP_C4", std::min<int32_t>(base_mtp, 2), 0, 8);
                 static const int32_t env_mtp_c8 = common_params_speculative::env_int_clamped("LLAMA_SPEC_MTP_C8", std::min<int32_t>(base_mtp, 1), 0, 8);
-                static const int32_t env_sfx_c1 = common_params_speculative::env_int_clamped("LLAMA_SPEC_SUFFIX_C1", 6, 0, 16);
+                static const int32_t env_sfx_c1 = common_params_speculative::env_int_clamped("LLAMA_SPEC_SUFFIX_C1", 12, 0, 16);
                 static const int32_t env_sfx_c2 = common_params_speculative::env_int_clamped("LLAMA_SPEC_SUFFIX_C2", 0, 0, 16);
                 static const int32_t env_sfx_c4 = common_params_speculative::env_int_clamped("LLAMA_SPEC_SUFFIX_C4", 0, 0, 16);
 
