@@ -7346,13 +7346,17 @@ private:
                                 const int32_t sub_n = std::min<int32_t>(max_sub, cbatch.size() - off);
                                 dec_res = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, cbatch.get_sub_batch(off, sub_n));
                                 if (dec_res != 0) break;
-                            }
-                            if (dec_res == 0 && slot.spec) {
-                                if (had_last_logits && cbatch.size() > 0) {
-                                    cbatch.set_output(cbatch.size() - 1, false);
-                                }
-                                if (!common_speculative_process(slot.spec, cbatch)) {
-                                    dec_res = -2;
+                                if (slot.spec) {
+                                    common_batch sub_spec(slot.ctx_tgt);
+                                    sub_spec.n_pos = cbatch.n_pos;
+                                    sub_spec.tokens.assign(cbatch.tokens.begin() + off, cbatch.tokens.begin() + off + sub_n);
+                                    if (had_last_logits && (off + sub_n == cbatch.size()) && !sub_spec.tokens.empty()) {
+                                        sub_spec.tokens.back().output = false;
+                                    }
+                                    if (!common_speculative_process(slot.spec, sub_spec)) {
+                                        dec_res = -2;
+                                        break;
+                                    }
                                 }
                             }
                         });
