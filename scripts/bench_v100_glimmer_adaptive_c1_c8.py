@@ -1187,8 +1187,10 @@ def run_full_gate(
                 "model": "muse-glimmer-1.5",
                 "messages": [{"role": "user", "content": "What is 19 + 23? Reply with ONLY the integer."}],
                 "max_tokens": 512,
+                "temperature": 0.0,
+                "seed": 42,
                 "reasoning_effort": eff,
-                **MODEL_CARD_SAMPLING,
+                "chat_template_kwargs": {"reasoning_effort": eff},
             },
             timeout=300.0,
         )
