@@ -518,9 +518,14 @@ struct server_slot {
 
         prompt.clear();
         rl_mm_sigs.clear();
+        ema_prefill_ms_per_tok = 0.0;
+        ema_prefill_n_past     = 0;
 
         shares_cells = false;
     }
+
+    double  ema_prefill_ms_per_tok = 0.0;
+    int32_t ema_prefill_n_past     = 0;
 
     struct rl_mm_sig {
         int32_t pos = 0;
@@ -1446,6 +1451,42 @@ private:
 
     int n_empty_consecutive = 0;
     int32_t mixed_decode_streak = 0;
+    double  accum_decode_ms     = 0.0;
+    double  last_mixed_prefill_ms = 0.0;
+    double  global_base_prefill_ms_per_tok = 0.0;
+    bool    tick_was_mixed_prefill = false;
+    bool    tick_had_generating    = false;
+    int32_t tick_prefill_tokens    = 0;
+    int32_t tick_prefill_n_past    = 0;
+    server_slot * tick_prefill_slot = nullptr;
+
+    int32_t compute_mixed_prefill_step_cap(server_slot & slot, int32_t n_past_cur, int32_t n_ubatch, int32_t max_chunk) {
+        static const double env_target_ms = []() -> double {
+            if (const char * e = std::getenv("LLAMA_MIXED_PREFILL_TARGET_MS"); e && e[0]) {
+                return std::clamp<double>(std::atof(e), 15.0, 1000.0);
+            }
+            return 75.0;
+        }();
+        if (slot.ema_prefill_n_past > 0 && n_past_cur + 4096 < slot.ema_prefill_n_past) {
+            slot.ema_prefill_ms_per_tok = 0.0;
+            slot.ema_prefill_n_past     = 0;
+        }
+        const double prior_ms = 0.25 + 0.00008 * (double) std::max<int32_t>(0, n_past_cur);
+        double est_ms_per_tok = prior_ms;
+        if (slot.ema_prefill_ms_per_tok > 0.0) {
+            if (n_past_cur <= slot.ema_prefill_n_past + 8192) {
+                est_ms_per_tok = slot.ema_prefill_ms_per_tok;
+            } else {
+                const double depth_delta_ms = 0.00008 * (double) (n_past_cur - slot.ema_prefill_n_past);
+                est_ms_per_tok = std::max(prior_ms, slot.ema_prefill_ms_per_tok + depth_delta_ms);
+            }
+        } else if (global_base_prefill_ms_per_tok > 0.0) {
+            est_ms_per_tok = std::max(prior_ms, global_base_prefill_ms_per_tok + 0.00008 * (double) std::max<int32_t>(0, n_past_cur));
+        }
+        const int32_t raw_cap = (int32_t) (env_target_ms / std::max<double>(0.05, est_ms_per_tok));
+        const int32_t hi_cap  = std::max<int32_t>(16, std::min<int32_t>(512, std::min<int32_t>(n_ubatch, max_chunk)));
+        return std::clamp<int32_t>(((raw_cap + 8) / 16) * 16, 16, hi_cap);
+    }
     uint64_t gen_lora_rr_cursor = 0;
     int32_t  gen_lora_streak    = 0;
     uint64_t pre_lora_rr_cursor = 0;
@@ -3336,14 +3377,35 @@ private:
     }
 
     // n_tokens_cur: the number of tokens added to the batch for the current slot
-    void create_checkpoint(server_slot & slot, const int64_t n_tokens_cur, llama_pos pos_min, llama_pos pos_max) {
+    void create_checkpoint(server_slot & slot, const int64_t n_tokens_cur, llama_pos pos_min, llama_pos pos_max, bool is_user_start = false) {
         const int id_task = slot.task->id;
+        const int64_t n_tokens_new = slot.prompt.n_tokens() - n_tokens_cur;
+        std::shared_ptr<common_prompt_checkpoint> recycled_ckpt;
+
+        // Deduplicate intra-turn non-user-start (near_prompt_end / turn-tail) checkpoints from the same id_task
+        // within checkpoint_min_step BEFORE checking n_ctx_checkpoints capacity, so multi-slice turn tails consume
+        // at most 1 checkpoint slot and never evict older conversation checkpoints (#1123 Bug B).
+        if (!is_user_start) {
+            for (auto it = slot.prompt.checkpoints.begin(); it != slot.prompt.checkpoints.end(); ) {
+                const auto & cur = **it;
+                if (cur.id_task == id_task && !cur.is_user_start &&
+                    cur.n_tokens + params_base.checkpoint_min_step > n_tokens_new) {
+                    SLT_TRC(slot, "superseding intra-turn tail checkpoint (n_tokens = %" PRId64 " -> %" PRId64 ")\n",
+                            cur.n_tokens, n_tokens_new);
+                    auto victim = std::move(*it);
+                    it = slot.prompt.checkpoints.erase(it);
+                    if (!recycled_ckpt && victim.use_count() == 1) {
+                        recycled_ckpt = std::const_pointer_cast<common_prompt_checkpoint>(std::move(victim));
+                    }
+                } else {
+                    ++it;
+                }
+            }
+        }
 
         // the checkpoints of the current task, of the last min-step tokens and the oldest one are kept
         // before the last min-step tokens, only the newest checkpoint of every min-step span is kept
         {
-            const int64_t n_tokens_new = slot.prompt.n_tokens() - n_tokens_cur;
-
             int64_t next = n_tokens_new;
             for (auto it = slot.prompt.checkpoints.end(); it != slot.prompt.checkpoints.begin(); ) {
                 --it;
@@ -3359,7 +3421,11 @@ private:
                     SLT_TRC(slot, "erasing context checkpoint too close to a later one (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
                             cur.pos_min, cur.pos_max, cur.n_tokens, (float) cur.size() / 1024 / 1024);
 
+                    auto victim = std::move(*it);
                     it = slot.prompt.checkpoints.erase(it);
+                    if (!recycled_ckpt && victim.use_count() == 1) {
+                        recycled_ckpt = std::const_pointer_cast<common_prompt_checkpoint>(std::move(victim));
+                    }
                     continue;
                 }
 
@@ -3367,7 +3433,6 @@ private:
             }
         }
 
-        std::shared_ptr<common_prompt_checkpoint> recycled_ckpt;
         while (slot.prompt.checkpoints.size() >= (size_t) params_base.n_ctx_checkpoints) {
             // make room for the new checkpoint, if needed; recycle unshared buffer capacity in-place
             auto victim = std::move(slot.prompt.checkpoints.front());
@@ -3403,6 +3468,7 @@ private:
         auto & cur = *ckpt;
 
         cur.id_task = id_task;
+        cur.is_user_start = is_user_start;
 
         // [TAG_CHECKPOINTS_FIX_POS_MIN]
         // TODO: here we incorrectly deterimne that the saved checkpoint data covers the [pos_min, pos_max] range
@@ -5582,6 +5648,13 @@ private:
             }
         }
 
+        const int64_t t_tick_wall_start = ggml_time_us();
+        tick_was_mixed_prefill = false;
+        tick_had_generating    = false;
+        tick_prefill_tokens    = 0;
+        tick_prefill_n_past    = 0;
+        tick_prefill_slot      = nullptr;
+
         try {
             scoped_timer t(t_pre_decode, n_pre_decode);
             pre_decode();
@@ -5668,6 +5741,49 @@ private:
                 abort_all_slots("post_decode() failed: " + std::string(e.what()));
                 break; // stop any further processing
             }
+        }
+
+        // Update measured wall-clock adaptive mixed-prefill & decode duty-cycle state (#1123 Bug C):
+        if (tick_was_mixed_prefill && tick_prefill_tokens > 0) {
+            static const double env_target_ms_upd = []() -> double {
+                if (const char * e = std::getenv("LLAMA_MIXED_PREFILL_TARGET_MS"); e && e[0]) {
+                    return std::clamp<double>(std::atof(e), 15.0, 1000.0);
+                }
+                return 75.0;
+            }();
+            // Intermediate prefill chunks have has_output == false and launch asynchronously; synchronize ctx_tgt
+            // here so dt_ms reflects real GPU execution time (0 ms throughput loss since next tick uses ctx_tgt).
+            llama_synchronize(ctx_tgt);
+            const double dt_ms = std::max<double>(0.5, (ggml_time_us() - t_tick_wall_start) / 1000.0);
+            last_mixed_prefill_ms = dt_ms;
+            accum_decode_ms       = 0.0;
+            // Guard against small-M fixed weight-read floor (e.g. 24-tok checkpoint tail taking ~48 ms) polluting
+            // marginal ms/tok at shallow/medium context; still update on small M whenever dt_ms > 1.25 * target_ms
+            // (deep 100K+ context where 16 tokens genuinely take 120-280 ms).
+            if (tick_prefill_tokens >= 64 || dt_ms > env_target_ms_upd * 1.25) {
+                const double sample_ms_per_tok = dt_ms / (double) tick_prefill_tokens;
+                if (tick_prefill_slot) {
+                    auto & ps = *tick_prefill_slot;
+                    ps.ema_prefill_ms_per_tok = (ps.ema_prefill_ms_per_tok > 0.0)
+                        ? (0.5 * ps.ema_prefill_ms_per_tok + 0.5 * sample_ms_per_tok)
+                        : sample_ms_per_tok;
+                    ps.ema_prefill_n_past = tick_prefill_n_past;
+                }
+                if (tick_prefill_n_past < 8192 && tick_prefill_tokens >= 64) {
+                    global_base_prefill_ms_per_tok = (global_base_prefill_ms_per_tok > 0.0)
+                        ? (0.7 * global_base_prefill_ms_per_tok + 0.3 * sample_ms_per_tok)
+                        : sample_ms_per_tok;
+                }
+            }
+        } else if (tick_had_generating) {
+            static const double env_max_decode_wait_ms = []() -> double {
+                if (const char * e = std::getenv("LLAMA_MIXED_MAX_DECODE_WAIT_MS"); e && e[0]) {
+                    return std::clamp<double>(std::atof(e), 50.0, 5000.0);
+                }
+                return 600.0;
+            }();
+            const double dt_ms = std::max<double>(0.1, (ggml_time_us() - t_tick_wall_start) / 1000.0);
+            accum_decode_ms = std::min<double>(env_max_decode_wait_ms, accum_decode_ms + dt_ms);
         }
     }
 
@@ -5871,11 +5987,12 @@ private:
             }
         });
 
-        // Decode-prioritized K:1 pure-tick interleaving for hybrid/recurrent sparse-MoE models:
-        // Avoids packing {3,3,3,1015} into balloc.split_equal() (which forces TWO 40-layer passes per tick and
-        // activates ~98% of 512 experts on every decode step, collapsing decode from ~25 tok/s to 2.9 tok/s).
-        // Instead, runs K pure sparse-MoE decode ticks (M<=12, ~19% experts, CUDA-Graph preserved, instant SSE)
-        // followed by 1 pure dense-MMA prefill micro-chunk tick (M=512, 1 single weight pass, 0 split_equal waste).
+        // Wall-clock time-budgeted adaptive mixed prefill + measured wall-clock decode duty cycle (#1123 Bug C):
+        // - Gear 1 (!has_gen_any): 0 cap -> full n_ubatch solo prefill roofline.
+        // - Gear 2 (has_gen_any && has_pre_any): sizes prefill slice dynamically to LLAMA_MIXED_PREFILL_TARGET_MS
+        //   (default 75 ms, clamped [16, min(512, n_ubatch)]) from live EMA + n_past prior, and gates the next
+        //   mixed prefill tick until pure decode ticks accumulate >= duty_ratio * last_mixed_prefill_ms
+        //   (default LLAMA_MIXED_DECODE_DUTY_PCT=75 -> 3.0x decode wall-clock, capped at 600 ms).
         static const int32_t env_decode_prio_steps = []() -> int32_t {
             if (const char * e = std::getenv("LLAMA_DECODE_PRIO_STEPS"); e && e[0]) {
                 return std::atoi(e);
@@ -5884,9 +6001,21 @@ private:
         }();
         static const int32_t env_mixed_prefill_chunk = []() -> int32_t {
             if (const char * e = std::getenv("LLAMA_MIXED_PREFILL_CHUNK"); e && e[0]) {
-                return std::max<int32_t>(64, std::atoi(e));
+                return std::max<int32_t>(16, std::atoi(e));
             }
             return 512;
+        }();
+        static const int32_t env_mixed_decode_duty_pct = []() -> int32_t {
+            if (const char * e = std::getenv("LLAMA_MIXED_DECODE_DUTY_PCT"); e && e[0]) {
+                return std::clamp<int32_t>(std::atoi(e), 0, 95);
+            }
+            return 75;
+        }();
+        static const double env_max_decode_wait_ms = []() -> double {
+            if (const char * e = std::getenv("LLAMA_MIXED_MAX_DECODE_WAIT_MS"); e && e[0]) {
+                return std::clamp<double>(std::atof(e), 50.0, 5000.0);
+            }
+            return 600.0;
         }();
         static const int32_t env_lora_rr_quantum = []() -> int32_t {
             if (const char * e = std::getenv("LLAMA_LORA_RR_QUANTUM"); e && e[0]) {
@@ -5894,17 +6023,26 @@ private:
             }
             return 8;
         }();
-        const int32_t decode_prio_steps = (env_decode_prio_steps >= 0)
-            ? env_decode_prio_steps
-            : (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS ? 4 : 0);
+        const bool mixed_duty_enabled = (env_mixed_decode_duty_pct > 0) && (env_decode_prio_steps != 0);
+        const double mixed_duty_ratio = (env_mixed_decode_duty_pct > 0)
+            ? ((double) env_mixed_decode_duty_pct / (double) (100 - env_mixed_decode_duty_pct))
+            : 0.0;
 
         bool defer_generating = false;
         bool block_prefill_this_tick = false;
-        if (force_incompat_prefill_tick && has_pre_any && params_base.cont_batching) {
+        if (!has_gen_any) {
+            mixed_decode_streak   = 0;
+            accum_decode_ms       = 0.0;
+            last_mixed_prefill_ms = 0.0;
+            force_incompat_prefill_tick = false;
+        } else if (force_incompat_prefill_tick && has_pre_any && params_base.cont_batching) {
             force_incompat_prefill_tick = false;
             defer_generating = true;
-        } else if (has_gen_any && has_pre_any && params_base.cont_batching && decode_prio_steps > 0) {
-            if (mixed_decode_streak < decode_prio_steps) {
+        } else if (has_gen_any && has_pre_any && params_base.cont_batching && mixed_duty_enabled) {
+            const double req_decode_ms = (last_mixed_prefill_ms > 0.0)
+                ? std::clamp<double>(mixed_duty_ratio * last_mixed_prefill_ms, 25.0, env_max_decode_wait_ms)
+                : 0.0;
+            if (last_mixed_prefill_ms > 0.0 && (mixed_decode_streak < 1 || accum_decode_ms < req_decode_ms)) {
                 ++mixed_decode_streak;
                 block_prefill_this_tick = true;
             } else {
@@ -5913,6 +6051,9 @@ private:
             }
         } else {
             mixed_decode_streak = 0;
+            if (!has_pre_any) {
+                last_mixed_prefill_ms = 0.0;
+            }
             force_incompat_prefill_tick = false;
         }
 
@@ -5963,34 +6104,43 @@ private:
                 const int32_t base_mtp   = std::max<int32_t>(0, params_base.speculative.draft.n_max);
                 static const int32_t env_mtp_c1 = common_params_speculative::env_int_clamped("LLAMA_SPEC_MTP_C1", std::min<int32_t>(base_mtp, 2), 0, 8);
                 static const int32_t env_mtp_c2 = common_params_speculative::env_int_clamped("LLAMA_SPEC_MTP_C2", std::min<int32_t>(base_mtp, 2), 0, 8);
+                static const int32_t env_mtp_c3 = common_params_speculative::env_int_clamped("LLAMA_SPEC_MTP_C3", std::min<int32_t>(base_mtp, 2), 0, 8);
                 static const int32_t env_mtp_c4 = common_params_speculative::env_int_clamped("LLAMA_SPEC_MTP_C4", std::min<int32_t>(base_mtp, 2), 0, 8);
-                static const int32_t env_mtp_c8 = common_params_speculative::env_int_clamped("LLAMA_SPEC_MTP_C8", std::min<int32_t>(base_mtp, 2), 0, 8);
+                static const int32_t env_mtp_c8 = common_params_speculative::env_int_clamped("LLAMA_SPEC_MTP_C8", std::min<int32_t>(base_mtp, 1), 0, 8);
                 static const int32_t env_sfx_c1 = common_params_speculative::env_int_clamped("LLAMA_SPEC_SUFFIX_C1", 12, 0, 16);
-                static const int32_t env_sfx_c2 = common_params_speculative::env_int_clamped("LLAMA_SPEC_SUFFIX_C2", 0, 0, 16);
-                static const int32_t env_sfx_c4 = common_params_speculative::env_int_clamped("LLAMA_SPEC_SUFFIX_C4", 0, 0, 16);
+                static const int32_t env_sfx_c2 = common_params_speculative::env_int_clamped("LLAMA_SPEC_SUFFIX_C2", std::min<int32_t>(base_mtp, 2), 0, 16);
+                static const int32_t env_sfx_c3 = common_params_speculative::env_int_clamped("LLAMA_SPEC_SUFFIX_C3", std::min<int32_t>(base_mtp, 2), 0, 16);
+                static const int32_t env_sfx_c4 = common_params_speculative::env_int_clamped("LLAMA_SPEC_SUFFIX_C4", std::min<int32_t>(base_mtp, 2), 0, 16);
 
+                const bool co_prefill_this_tick = has_pre_any && !block_prefill_this_tick;
                 const int32_t n_gen_tick    = (int32_t) generating.size();
-                const int32_t n_active_tick = n_gen_tick + (has_pre_any ? 1 : 0);
+                const int32_t n_active_tick = n_gen_tick + (co_prefill_this_tick ? 1 : 0);
 
                 int32_t tick_mtp_max = -1;
                 int32_t tick_sfx_max = 0;
                 if (adaptive_spec) {
-                    if (n_active_tick <= 1 && !has_pre_any) {
+                    if (n_active_tick <= 1 && !co_prefill_this_tick) {
                         tick_mtp_max = env_mtp_c1;
                         tick_sfx_max = env_sfx_c1;
-                    } else if (n_active_tick == 2 && !has_pre_any) {
+                    } else if (n_active_tick == 2 && !co_prefill_this_tick) {
                         tick_mtp_max = env_mtp_c2;
                         tick_sfx_max = env_sfx_c2;
+                    } else if (n_active_tick == 3 && !co_prefill_this_tick) {
+                        tick_mtp_max = env_mtp_c3;
+                        tick_sfx_max = env_sfx_c3;
                     } else if (n_active_tick <= 4) {
                         tick_mtp_max = env_mtp_c4;
-                        tick_sfx_max = has_pre_any ? 0 : env_sfx_c4;
+                        tick_sfx_max = co_prefill_this_tick ? 0 : env_sfx_c4;
                     } else {
                         tick_mtp_max = env_mtp_c8;
                         tick_sfx_max = 0;
                     }
-                    // When >=2 slots are co-batched in a hybrid/recurrent equal_seqs ubatch, require equal draft lengths
-                    // across all slots so split_equal never splits the verify pass into 2 ubatches.
+                    // When >=2 slots are co-batched in a hybrid/recurrent equal_seqs ubatch, clamp suffix length to
+                    // tick_mtp_max so suffix hits skip the MTP GPU draft pass while keeping uniform draft lengths.
                     if (n_gen_tick >= 2) {
+                        if (tick_sfx_max > tick_mtp_max) {
+                            tick_sfx_max = tick_mtp_max;
+                        }
                         if (tick_sfx_max != tick_mtp_max || tick_mtp_max <= 0) {
                             tick_sfx_max = 0;
                         } else {
@@ -6133,6 +6283,7 @@ private:
 
         if (!defer_generating) {
             enqueue_generating_slots();
+            tick_had_generating = !generating.empty();
         }
 
         // process in chunks of params.n_batch; when decode/speculative slots are already in `batch`
@@ -6151,16 +6302,15 @@ private:
             }
             return 0;
         }();
+        const int32_t max_mixed_chunk_cfg = (rl_interleave_chunk > 0) ? rl_interleave_chunk : env_mixed_prefill_chunk;
         int32_t rl_prefill_budget = block_prefill_this_tick
             ? 0
             : (defer_generating
-                ? std::min<int32_t>(n_ubatch, (rl_interleave_chunk > 0) ? rl_interleave_chunk : env_mixed_prefill_chunk)
+                ? std::min<int32_t>(n_ubatch, max_mixed_chunk_cfg)
                 : (!generating.empty()
                     ? ((rl_interleave_chunk > 0) ? rl_interleave_chunk : std::max<int32_t>(1, n_ubatch - batch.size()))
                     : INT32_MAX));
-        if (defer_generating) {
-            n_batch_prompt_limit = std::min<int32_t>(n_batch_prompt_limit, rl_prefill_budget);
-        }
+        bool mixed_budget_sized_to_slot = false;
 
         if (!block_prefill_this_tick && (params_base.cont_batching || batch.size() == 0)) {
             bool add_ok = true; // false means the batch is full, skip remaining slots
@@ -6618,6 +6768,32 @@ private:
                     //       the tokens added to the batch below
                     slot.print_timings_pp();
 
+                    // Size mixed-prefill slice dynamically to LLAMA_MIXED_PREFILL_TARGET_MS based on this slot's
+                    // actual n_past (after checkpoint/cache reuse!) and live EMA ms/tok (#1123 Bug C).
+                    // Avoid over-splitting routine small tool outputs that nearly fit in one target-ms batch!
+                    if ((defer_generating || !generating.empty()) && !mixed_budget_sized_to_slot && rl_prefill_budget > 0) {
+                        mixed_budget_sized_to_slot = true;
+                        int32_t dyn_cap = compute_mixed_prefill_step_cap(
+                            slot, slot.prompt.n_tokens(), n_ubatch, max_mixed_chunk_cfg);
+                        const int32_t rem_all = slot.task->n_tokens() - slot.prompt.n_tokens();
+                        const int32_t rem_to_ckpt = std::max<int32_t>(0, rem_all - 24);
+                        const int32_t max_absorb  = std::min<int32_t>(std::min<int32_t>(n_ubatch, max_mixed_chunk_cfg),
+                                                                      dyn_cap + std::max<int32_t>(24, dyn_cap / 3));
+                        if (rem_all > 0 && rem_all <= 24) {
+                            dyn_cap = std::max<int32_t>(dyn_cap, rem_all);
+                        } else if (rem_to_ckpt > dyn_cap && rem_to_ckpt <= max_absorb) {
+                            dyn_cap = rem_to_ckpt;
+                        } else if (rem_all > dyn_cap && rem_all <= max_absorb) {
+                            dyn_cap = rem_all;
+                        }
+                        rl_prefill_budget = std::min<int32_t>(rl_prefill_budget, dyn_cap);
+                        if (defer_generating) {
+                            n_batch_prompt_limit = std::min<int32_t>(n_batch_prompt_limit, rl_prefill_budget);
+                        }
+                        tick_prefill_slot   = &slot;
+                        tick_prefill_n_past = slot.prompt.n_tokens();
+                    }
+
                     // truncate any tokens that are beyond n_past for this slot
                     const llama_pos p0 = slot.prompt.tokens.pos_next();
 
@@ -6684,50 +6860,226 @@ private:
                     }
 
                     bool has_mtmd = false;
+                    const bool is_mixed_prefill_tick = (has_gen_any || defer_generating || !generating.empty());
+                    bool slot_has_pending_before_mm = false;
+                    for (const auto & bt : batch.tokens) {
+                        if (bt.id_slot == slot.id) {
+                            slot_has_pending_before_mm = true;
+                            break;
+                        }
+                    }
 
-                    // check if we should process the mtmd chunk
-                    while (true) {
-                        auto cur_token_idx = slot.prompt.n_tokens();
+                    // Fused /v1/chat/completions mtmd strip batcher (#1123 Bug A & Bug B):
+                    // Fuses consecutive [mtmd_chunk (e.g. 39-tok Pixtral row strip), <=16 text ([IMG_BREAK]), mtmd_chunk, ...]
+                    // into step_cap-bounded batches, applies slot.lora before llama_process, and yields after one
+                    // time-budgeted slice when active decode slots are running.
+                    while (!slot_has_pending_before_mm && rl_prefill_budget > 0) {
+                        const int32_t cur_pos0 = slot.prompt.n_tokens();
                         if (
-                            cur_token_idx >= slot.task->n_tokens() ||
-                            input_tokens[cur_token_idx] != LLAMA_TOKEN_NULL || // encountered a text token
-                            cur_token_idx == slot.n_tokens_split
+                            cur_pos0 >= slot.task->n_tokens() ||
+                            input_tokens[cur_pos0] != LLAMA_TOKEN_NULL || // encountered a text token
+                            cur_pos0 == slot.n_tokens_split
                         ) {
                             break;
                         }
 
-                        // process the mtmd chunk
-                        // note: it submits its own decode, potentially be async
-                        //       so the timing is queued and flushed on the next sync
-                        metrics_pre_decode();
+                        const auto & first_chunk = input_tokens.find_chunk(cur_pos0);
+                        const bool use_mrope = mtmd_decode_use_mrope(slot.mctx);
+                        const bool can_fuse_mtmd = !is_enc_dec && !mtmd_decode_use_non_causal(slot.mctx, first_chunk.get());
 
-                        // encode on the worker thread, so we can still handle metrics tasks
-                        size_t n_tokens_out = 0;
-                        int32_t res = 0;
-                        queue_tasks.yield_to_queue([&]() {
-                            std::lock_guard<std::mutex> lk(rl_mctx_mtx);
-                            res = process_mtmd_chunk(slot, slot.mbatch, cur_token_idx, n_tokens_out);
-                        });
+                        if (!can_fuse_mtmd) {
+                            metrics_pre_decode();
+                            common_set_adapter_lora(ctx_tgt, slot.lora);
+                            llama_set_embeddings(ctx_tgt, slot.need_embd());
+                            size_t n_tokens_out = 0;
+                            int32_t res = 0;
+                            queue_tasks.yield_to_queue([&]() {
+                                std::lock_guard<std::mutex> lk(rl_mctx_mtx);
+                                res = process_mtmd_chunk(slot, slot.mbatch, cur_pos0, n_tokens_out);
+                            });
+                            if (res != 0) {
+                                SLT_ERR(slot, "failed to process mtmd chunk, res = %d\n", res);
+                                send_error(slot, "failed to process mtmd chunk", ERROR_TYPE_SERVER);
+                                slot.release();
+                                return;
+                            }
+                            metrics_queue_prompt(n_tokens_out);
+                            slot.stats.n_prompt_processed += n_tokens_out;
+                            slot.stats.update_prompt_last();
+                            slot.prompt.tokens.push_back_placeholder(first_chunk.get());
+                            n_empty_consecutive = 0;
+                            has_mtmd = true;
+                            if (is_mixed_prefill_tick) {
+                                tick_was_mixed_prefill = true;
+                                tick_prefill_tokens   += (int32_t) n_tokens_out;
+                                tick_prefill_slot      = &slot;
+                                rl_prefill_budget      = 0;
+                                break;
+                            }
+                            continue;
+                        }
 
-                        if (res != 0) {
-                            SLT_ERR(slot, "failed to process mtmd chunk, res = %d\n", res);
+                        int32_t enc_res = 0;
+                        if (!slot.mbatch.contains((size_t) cur_pos0)) {
+                            queue_tasks.yield_to_queue([&]() {
+                                std::lock_guard<std::mutex> lk(rl_mctx_mtx);
+                                enc_res = encode_mtmd_chunk(slot, slot.mbatch, (size_t) cur_pos0);
+                            });
+                        }
+                        if (enc_res != 0) {
+                            SLT_ERR(slot, "failed to encode mtmd chunk, res = %d\n", enc_res);
                             send_error(slot, "failed to process mtmd chunk", ERROR_TYPE_SERVER);
                             slot.release();
-                            return; // the slot is done, skip it entirely
+                            return;
                         }
 
-                        metrics_queue_prompt(n_tokens_out);
-                        slot.stats.n_prompt_processed += n_tokens_out;
+                        const int32_t step_cap = is_mixed_prefill_tick
+                            ? std::min<int32_t>(n_ubatch, std::max<int32_t>(16, rl_prefill_budget))
+                            : n_ubatch;
+                        const int32_t n_embd_inp  = llama_model_n_embd_inp(model_tgt);
+                        const int32_t n_task_toks = slot.task->n_tokens();
+
+                        common_batch cbatch(slot.ctx_tgt);
+                        std::deque<server_media> fused_media;
+                        struct mtmd_fused_op { bool is_chunk; size_t token_idx; llama_token tok; };
+                        std::vector<mtmd_fused_op> ops;
+
+                        int32_t   cur   = cur_pos0;
+                        int32_t   cn    = 0;
+                        llama_pos p_cur = slot.prompt.tokens.pos_next();
+                        bool      had_last_logits = false;
+
+                        while (cur < n_task_toks && (cn == 0 || cn < step_cap)) {
+                            if (slot.n_tokens_split >= 0 && cur >= slot.n_tokens_split) {
+                                break;
+                            }
+                            if (input_tokens[cur] != LLAMA_TOKEN_NULL) {
+                                break;
+                            }
+                            if (!slot.mbatch.contains((size_t) cur)) {
+                                break;
+                            }
+                            const auto & ch = input_tokens.find_chunk(cur);
+                            if (mtmd_decode_use_non_causal(slot.mctx, ch.get())) {
+                                break;
+                            }
+                            const int32_t   ch_n     = (int32_t) mtmd_input_chunk_get_n_tokens(ch.get());
+                            const llama_pos ch_n_pos = mtmd_input_chunk_get_n_pos(ch.get());
+                            if (cn > 0 && (cn + ch_n) > step_cap) {
+                                break;
+                            }
+                            fused_media.emplace_back(slot.mbatch, ch.get(), p_cur, use_mrope);
+                            for (int32_t r = 0; r < ch_n; ++r) {
+                                const bool is_last = ((cur + r) == (n_task_toks - 1));
+                                const bool want_out = slot.need_embd() || is_last;
+                                if (is_last && !slot.need_embd()) {
+                                    had_last_logits = true;
+                                }
+                                fused_media.back().add(cbatch, r, (size_t) n_embd_inp, slot.id, want_out);
+                            }
+                            ops.push_back({ true, (size_t) cur, LLAMA_TOKEN_NULL });
+                            cur   += ch_n;
+                            cn    += ch_n;
+                            p_cur += ch_n_pos;
+                            if (slot.n_tokens_split >= 0 && cur >= slot.n_tokens_split) {
+                                break;
+                            }
+
+                            // Look ahead up to 16 text tokens (e.g. [IMG_BREAK] between 39-tok Pixtral strips) for an
+                            // immediately following mtmd chunk so cur lands directly on the next LLAMA_TOKEN_NULL with
+                            // zero 1-token [IMG_BREAK] MoE passes!
+                            int32_t next_mm_pos = -1;
+                            for (int32_t la = 1; la <= 16 && (cur + la) < n_task_toks; ++la) {
+                                if (slot.n_tokens_split >= 0 && (cur + la) > slot.n_tokens_split) break;
+                                if (input_tokens[cur + la - 1] == LLAMA_TOKEN_NULL) break;
+                                if (!slot.task->rl_mm_spans.empty() && slot.task->find_rl_mm_span(cur + la - 1) != nullptr) break;
+                                if (input_tokens[cur + la] == LLAMA_TOKEN_NULL) {
+                                    next_mm_pos = cur + la;
+                                    break;
+                                }
+                            }
+                            const int32_t bridge_len = (next_mm_pos > cur) ? (next_mm_pos - cur) : 0;
+                            const int32_t bridge_lim = std::min<int32_t>(n_ubatch, std::max<int32_t>(step_cap, cn + 2));
+                            if (bridge_len > 0 && (cn + bridge_len) <= bridge_lim) {
+                                bool bridge_ok = true;
+                                std::vector<const float *> bridge_ptrs;
+                                bridge_ptrs.reserve((size_t) bridge_len);
+                                for (int32_t bp = cur; bp < next_mm_pos; ++bp) {
+                                    const llama_token btok = input_tokens[bp];
+                                    const float * te = (btok != LLAMA_TOKEN_NULL) ? get_rl_tok_embd_f32(btok, n_embd_inp) : nullptr;
+                                    if (!te) { bridge_ok = false; break; }
+                                    bridge_ptrs.push_back(te);
+                                }
+                                if (bridge_ok) {
+                                    for (int32_t bi = 0; bi < bridge_len; ++bi) {
+                                        const llama_pos p_b = p_cur + bi;
+                                        const llama_pos pos_arr[GGML_MROPE_SECTIONS] = { p_b, p_b, p_b, p_b };
+                                        cbatch.add_embd({ bridge_ptrs[bi], 1, (size_t) n_embd_inp }, pos_arr, slot.id, slot.need_embd());
+                                        ops.push_back({ false, (size_t) (cur + bi), input_tokens[cur + bi] });
+                                    }
+                                    cur   += bridge_len;
+                                    cn    += bridge_len;
+                                    p_cur += bridge_len;
+                                    continue;
+                                }
+                            }
+                            break;
+                        }
+
+                        if (cn <= 0) {
+                            break;
+                        }
+
+                        metrics_pre_decode();
+                        common_set_adapter_lora(ctx_tgt, slot.lora);
+                        llama_set_embeddings(ctx_tgt, slot.need_embd());
+                        const int32_t max_sub = std::min<int32_t>(n_ubatch, llama_n_batch(ctx_tgt));
+                        int32_t dec_res = 0;
+                        queue_tasks.yield_to_queue([&]() {
+                            for (int32_t off = 0; off < cbatch.size(); off += max_sub) {
+                                const int32_t sub_n = std::min<int32_t>(max_sub, cbatch.size() - off);
+                                dec_res = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, cbatch.get_sub_batch(off, sub_n));
+                                if (dec_res != 0) break;
+                            }
+                            if (dec_res == 0 && slot.spec) {
+                                if (had_last_logits && cbatch.size() > 0) {
+                                    cbatch.set_output(cbatch.size() - 1, false);
+                                }
+                                if (!common_speculative_process(slot.spec, cbatch)) {
+                                    dec_res = -2;
+                                }
+                            }
+                        });
+
+                        if (dec_res != 0) {
+                            SLT_ERR(slot, "failed to decode fused mtmd batch, res = %d\n", dec_res);
+                            send_error(slot, "failed to process mtmd chunk", ERROR_TYPE_SERVER);
+                            slot.release();
+                            return;
+                        }
+
+                        for (const auto & op : ops) {
+                            if (op.is_chunk) {
+                                const auto & ch = input_tokens.find_chunk(op.token_idx);
+                                slot.prompt.tokens.push_back_placeholder(ch.get());
+                            } else {
+                                slot.prompt.tokens.push_back(op.tok);
+                            }
+                        }
+
+                        metrics_queue_prompt(cn);
+                        slot.stats.n_prompt_processed += cn;
                         slot.stats.update_prompt_last();
-
-                        // add the mtmd chunk to cache
-                        {
-                            const auto & chunk = input_tokens.find_chunk(cur_token_idx);
-                            // the chunk is already in the KV cache at this point, so we don't need to keep its data around
-                            slot.prompt.tokens.push_back_placeholder(chunk.get());
-                        }
-
+                        n_empty_consecutive = 0;
                         has_mtmd = true;
+
+                        if (is_mixed_prefill_tick) {
+                            tick_was_mixed_prefill = true;
+                            tick_prefill_tokens   += cn;
+                            tick_prefill_slot      = &slot;
+                            rl_prefill_budget      = 0;
+                            break;
+                        }
                     }
 
                     // Process pre-encoded /rl/rollout multimodal embedding spans (exact parity with /rl/teacher_lp & /rl/baton_step!).
@@ -6852,6 +7204,13 @@ private:
                             slot.stats.n_prompt_processed += cn;
                             slot.stats.update_prompt_last();
                             n_empty_consecutive = 0;
+                            if (is_mixed_prefill_tick) {
+                                tick_was_mixed_prefill = true;
+                                tick_prefill_tokens   += cn;
+                                tick_prefill_slot      = &slot;
+                                rl_prefill_budget      = 0;
+                                break;
+                            }
                         }
                     }
 
@@ -6860,8 +7219,18 @@ private:
 
                     const int32_t n_decision_first = slot.task->type == SERVER_TASK_TYPE_DECISION ? slot.task->decision.pos_first() : -1;
 
+                    // BUG A (#1123): When <= 24 trailing text tokens (e.g. [IMG_END][/TOOL_RESULTS][THINK]) follow an
+                    // mtmd image chunk, defer them to the next clean has_mtmd == false tick so create_checkpoint()
+                    // ALWAYS saves a pre-[THINK] recurrent GDN checkpoint right after the image!
+                    const int32_t rem_after_mtmd = slot.task->n_tokens() - slot.prompt.n_tokens();
+                    const bool defer_post_mtmd_tail_for_ckpt =
+                        has_mtmd && do_checkpoint && rem_after_mtmd > 0 && rem_after_mtmd <= 24;
+
                     // add prompt tokens for processing in the current batch
-                    while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < n_batch_prompt_limit && rl_prefill_budget > 0) {
+                    while (!defer_post_mtmd_tail_for_ckpt &&
+                           slot.prompt.n_tokens() < slot.task->n_tokens() &&
+                           batch.size() < n_batch_prompt_limit &&
+                           rl_prefill_budget > 0) {
                         // get next token to process
                         llama_token cur_tok = input_tokens[slot.prompt.n_tokens()];
                         if (cur_tok == LLAMA_TOKEN_NULL) {
@@ -6908,30 +7277,25 @@ private:
                             --rl_prefill_budget;
                         }
 
-                        // break at the last user message, or at user messages at least min step past the last checkpoint
+                        // break at user messages at least min-step past the last checkpoint AND at least n_ubatch
+                        // before the turn-end checkpoint boundary (avoids redundant extra 49 GB MoE splits on routine
+                        // short tool-result turns at c=1, since end_ckpt_24 checkpoints the turn anyway!).
                         if (do_checkpoint && spans.is_user_start(slot.prompt.n_tokens())) {
                             const auto pos = slot.prompt.n_tokens();
                             const auto & checkpoints = slot.prompt.checkpoints;
+                            const int64_t end_pos_24 = std::max<int64_t>(0, (int64_t) slot.task->n_tokens() - std::min<int32_t>(n_batch, 24));
+                            const bool due_by_step = checkpoints.empty() || pos > checkpoints.back()->n_tokens + params_base.checkpoint_min_step;
 
-                            if (pos == last_user_pos || checkpoints.empty() || pos > checkpoints.back()->n_tokens + params_base.checkpoint_min_step) {
+                            if (due_by_step && (end_pos_24 - pos >= n_ubatch)) {
                                 break;
                             }
                         }
 
-                        // process the last few tokens of the prompt separately in order to allow for a checkpoint to be created.
-                        // Use {24 + n_ubatch, 24} so stripping assistant reasoning headers on the next turn ALWAYS hits ckpt.n_tokens <= lcp (#717 Bug A)!
-                        if (do_checkpoint && (params_base.n_ctx_checkpoints > 2 || slot.prompt.checkpoints.empty())) {
-                            const int checkpoint_offsets[] = {24 + n_ubatch, 24};
-
-                            bool should_break = false;
-                            for (int offset : checkpoint_offsets) {
-                                const int n_last = std::min(n_batch, offset);
-                                if (slot.task->n_tokens() == slot.prompt.n_tokens() + n_last) {
-                                    should_break = true;
-                                    break;
-                                }
-                            }
-                            if (should_break) {
+                        // process the last 24 tokens of the prompt separately so a single pre-assistant-tail
+                        // checkpoint is created before [THINK] (eliminating the redundant 24 + n_ubatch split!).
+                        if (do_checkpoint && (params_base.n_ctx_checkpoints > 1 || slot.prompt.checkpoints.empty())) {
+                            const int n_last = std::min(n_batch, 24);
+                            if (slot.task->n_tokens() == slot.prompt.n_tokens() + n_last) {
                                 break;
                             }
                         }
@@ -6939,13 +7303,28 @@ private:
 
                     // the number of tokens added to the batch for the current slot
                     const auto n_tokens_cur = batch.size() - n_tokens_prev;
+                    if (is_mixed_prefill_tick && n_tokens_cur > 0) {
+                        tick_was_mixed_prefill = true;
+                        tick_prefill_tokens   += (int32_t) n_tokens_cur;
+                        tick_prefill_slot      = &slot;
+                    }
 
                     const auto n_tokens_start = slot.prompt.n_tokens() - n_tokens_cur;
-
-                    const bool near_prompt_end = slot.task->n_tokens() < slot.prompt.n_tokens() + n_ubatch;
+                    const int32_t rem_start   = slot.task->n_tokens() - (int32_t) n_tokens_start;
+                    const int32_t end_ckpt_24 = std::min<int32_t>(n_batch, 24);
+                    const bool post_mtmd_tail =
+                        rem_start > 0 && rem_start <= end_ckpt_24 &&
+                        n_tokens_start > 0 && input_tokens[n_tokens_start - 1] == LLAMA_TOKEN_NULL;
+                    const bool at_ckpt_boundary =
+                        rem_start == end_ckpt_24 ||
+                        post_mtmd_tail;
 
                     const bool is_user_start = spans.is_user_start(n_tokens_start);
-                    const bool is_last_user_message = n_tokens_start == last_user_pos;
+                    const int64_t end_pos_24 = std::max<int64_t>(0, (int64_t) slot.task->n_tokens() - end_ckpt_24);
+                    const bool due_by_min_step =
+                        slot.prompt.checkpoints.empty() ||
+                        n_tokens_start > slot.prompt.checkpoints.back()->n_tokens + params_base.checkpoint_min_step;
+                    const bool is_user_ckpt = is_user_start && due_by_min_step && (end_pos_24 - n_tokens_start >= n_ubatch);
 
                     // entire prompt has been processed
                     if (slot.prompt.n_tokens() == slot.task->n_tokens()) {
@@ -6966,9 +7345,9 @@ private:
 
                         slot.init_sampler();
                     } else {
-                        // skip ordinary mid-prompt checkpoints, unless the batch starts a user
-                        // message or we are near the end of the prompt
-                        if (!is_user_start && !near_prompt_end) {
+                        // skip ordinary mid-prompt checkpoints, unless the batch starts an eligible user
+                        // message or lands on the explicit turn-tail checkpoint boundary (#1123 Bug B).
+                        if (!is_user_ckpt && !at_ckpt_boundary) {
                             do_checkpoint = false;
                         }
                     }
@@ -6982,20 +7361,20 @@ private:
                         do_checkpoint = false;
                     }
 
-                    // do not checkpoint after mtmd chunks
-                    do_checkpoint = do_checkpoint && !has_mtmd;
+                    // do not checkpoint after mtmd chunks, or when 0 tokens were added in this pass
+                    do_checkpoint = do_checkpoint && !has_mtmd && (n_tokens_cur > 0);
 
-                    // no need to create checkpoints that are too close together, unless it's the last user message
+                    // no need to create checkpoints that are too close together, unless at an explicit boundary
                     do_checkpoint = do_checkpoint && (
                             slot.prompt.checkpoints.empty() ||
-                            is_last_user_message || near_prompt_end ||
-                            n_tokens_start > slot.prompt.checkpoints.back()->n_tokens + params_base.checkpoint_min_step);
+                            is_user_ckpt || at_ckpt_boundary ||
+                            due_by_min_step);
                     SLT_DBG(slot, "main/do_checkpoint = %s, pos_min = %d, pos_max = %d\n", do_checkpoint ? "yes" : "no", pos_min, pos_max);
 
                     // note: we create the checkpoint before calling llama_decode(), so the current batch is not
                     //       yet processed and therefore it is not part of the checkpoint.
                     if (do_checkpoint) {
-                        create_checkpoint(slot, n_tokens_cur, pos_min, pos_max);
+                        create_checkpoint(slot, n_tokens_cur, pos_min, pos_max, is_user_ckpt);
                     }
                 }
 

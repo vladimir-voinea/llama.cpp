@@ -1477,6 +1477,7 @@ struct common_prompt_checkpoint {
 
     // (optional) id of the task that created the checkpoint
     int id_task = -1;
+    bool is_user_start = false;
 
     llama_pos pos_min;
     llama_pos pos_max;
