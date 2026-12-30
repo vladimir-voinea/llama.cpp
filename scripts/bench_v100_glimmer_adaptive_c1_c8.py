@@ -218,15 +218,15 @@ def parse_draft_metrics(direct_url: str) -> tuple[int, int, int]:
         for line in txt.splitlines():
             if line.startswith("#") or not line.strip():
                 continue
-            if "draft" in line:
+            if "draft" in line or "spec_decode" in line:
                 parts = line.split()
                 if len(parts) >= 2:
                     k, v = parts[0], float(parts[-1])
-                    if "n_draft_tokens" in k or "drafted" in k:
+                    if "num_draft_tokens" in k or "n_draft_tokens" in k or "drafted" in k:
                         drafted = max(drafted, int(round(v)))
-                    elif "n_draft_accepted" in k or "accepted" in k:
+                    elif "num_accepted_tokens" in k or "n_draft_accepted" in k or "accepted" in k:
                         accepted = max(accepted, int(round(v)))
-                    elif "n_draft_verif_steps" in k or "drafts_total" in k:
+                    elif "num_drafts_total" in k or "n_draft_verif_steps" in k or "drafts_total" in k:
                         steps = max(steps, int(round(v)))
     except Exception:
         pass
@@ -522,6 +522,7 @@ def run_bidirectional_ramp(
     peak_c: int = 8,
     *,
     model: str = "muse-glimmer-1.5",
+    lora: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Live mid-stream 1 -> peak_c -> 1 transition test."""
     lead_prompt = (
@@ -537,6 +538,7 @@ def run_bidirectional_ramp(
             max_tokens=1500,
             model=model,
             reasoning_effort="none",
+            lora=lora,
         )
 
     def _sib(idx: int) -> dict[str, Any]:
@@ -547,6 +549,7 @@ def run_bidirectional_ramp(
             max_tokens=150,
             model=model,
             reasoning_effort="low",
+            lora=lora,
         )
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=peak_c) as ex:
@@ -633,6 +636,7 @@ def run_mixed_7dec_1pre(v1_url: str, prefill_tokens: int = 16384, dec_ctx_tokens
             [{"role": "user", "content": dec_prompts[i]}],
             max_tokens=440,
             reasoning_effort="none",
+            lora=[],
         )
 
     def _pre() -> dict[str, Any]:
@@ -643,6 +647,7 @@ def run_mixed_7dec_1pre(v1_url: str, prefill_tokens: int = 16384, dec_ctx_tokens
             temperature=0.0,
             seed=42,
             reasoning_effort="none",
+            lora=[],
         )
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
@@ -700,7 +705,7 @@ def run_deep_context_tiers(direct_url: str, v1_url: str) -> list[dict[str, Any]]
     hay64, s1, s2 = build_unique_haystack(65536, f"deep64k_{ts_tag}")
     base_msgs = [{"role": "user", "content": hay64 + "\n\nReply with ONLY the word READY."}]
     pre = stream_chat_timed(
-        v1_url, base_msgs, max_tokens=6, temperature=0.0, seed=1, reasoning_effort="none", cache_prompt=True, id_slot=0
+        v1_url, base_msgs, max_tokens=6, temperature=0.0, seed=1, reasoning_effort="none", cache_prompt=True, id_slot=0, lora=[]
     )
     pre_tps = pre["prompt_tokens"] / max(1e-6, pre["ttft_s"])
     base_msgs.append({"role": "assistant", "content": "READY"})
@@ -715,6 +720,7 @@ def run_deep_context_tiers(direct_url: str, v1_url: str) -> list[dict[str, Any]]
         reasoning_effort="none",
         cache_prompt=True,
         id_slot=0,
+        lora=[],
     )
     d1, a1, s1_m = parse_draft_metrics(direct_url)
     ds_n = max(1, s1_m - s0)
@@ -739,6 +745,7 @@ def run_deep_context_tiers(direct_url: str, v1_url: str) -> list[dict[str, Any]]
         reasoning_effort="none",
         cache_prompt=True,
         id_slot=0,
+        lora=[],
     )
     d1, a1, s1_m = parse_draft_metrics(direct_url)
     ds_o = max(1, s1_m - s0)
@@ -765,6 +772,7 @@ def run_deep_context_tiers(direct_url: str, v1_url: str) -> list[dict[str, Any]]
             reasoning_effort="none",
             cache_prompt=False,
             id_slot=i,
+            lora=[],
         )
 
     d0, a0, s0 = parse_draft_metrics(direct_url)
@@ -1106,6 +1114,7 @@ def run_full_gate(
                 "reasoning_effort": "none" if name == "omp_edit" else "low",
                 "logprobs": True,
                 "top_logprobs": 5,
+                "lora": [],
             },
             timeout=300.0,
         )
@@ -1261,6 +1270,7 @@ def run_full_gate(
         temperature=0.0,
         seed=1,
         reasoning_effort="none",
+        lora=[],
     )
     n_ok = (k1 in nr["text"]) and (k2 in nr["text"])
     report["checks"]["needle_32k_c1"] = {"prompt_tokens": nr["prompt_tokens"], "ok": n_ok}
@@ -1338,8 +1348,8 @@ def run_full_matrix(
         rows.append(run_wave(direct_url, lb_v1_url, f"lora_{alias}_code_c8", NOVEL_CODE_PROMPTS, 8, 192, model=alias, greedy=False, reasoning_effort="low"))
 
     # 5. Live bidirectional mid-stream concurrency ramps: 1 -> 4 -> 1 and 1 -> 8 -> 1
-    rows.append(run_bidirectional_ramp(direct_v1, peak_c=4))
-    rows.append(run_bidirectional_ramp(direct_v1, peak_c=8))
+    rows.append(run_bidirectional_ramp(direct_v1, peak_c=4, lora=[]))
+    rows.append(run_bidirectional_ramp(direct_v1, peak_c=8, lora=[]))
 
     # 6. Mixed 7x decode + 1x 16K cold prefill
     if include_mixed:
