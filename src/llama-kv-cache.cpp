@@ -2048,7 +2048,7 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
 
         if constexpr (!swa && !is_2d && !alibi) {
             if (seq_filter < 0 && args.dense_slices != nullptr &&
-                (args.dense_slices[s].is_dense || args.dense_slices[s].is_sink_local)) {
+                (args.dense_slices[s].is_dense || args.dense_slices[s].is_sink_local || args.dense_slices[s].is_monotonic)) {
                 const auto & dinfo = args.dense_slices[s];
                 bool all_same_seq = true;
                 for (uint32_t ii = 0; ii < n_tps; ++ii) {
@@ -2114,6 +2114,54 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
                     } else {
                         for (uint32_t ii = 0; ii < n_tps; ++ii) {
                             fill_sink_local_row(ii);
+                        }
+                    }
+                    return;
+                }
+                if (all_same_seq && dinfo.is_monotonic) {
+                    auto count_le = [](const llama_pos * arr, int64_t n, llama_pos p1) -> int64_t {
+                        if (n <= 0 || arr == nullptr) {
+                            return 0;
+                        }
+                        if (p1 >= arr[n - 1]) {
+                            return n;
+                        }
+                        if (p1 < arr[0]) {
+                            return 0;
+                        }
+                        if (n <= 32 || p1 >= arr[n - 16]) {
+                            int64_t k = n - 1;
+                            while (k >= 0 && arr[k] > p1) {
+                                --k;
+                            }
+                            return k + 1;
+                        }
+                        return (int64_t) (std::upper_bound(arr, arr + n, p1) - arr);
+                    };
+                    auto fill_monotonic_row = [&](uint32_t ii) {
+                        const uint32_t  i   = s*n_tps + ii;
+                        const uint32_t  iq  = args.block_uniform ? seq_first[dinfo.seq_id] : i;
+                        const llama_pos p1  = ubatch->pos[iq];
+                        const int64_t   keep_head = causal
+                            ? count_le(dinfo.pos_head, dinfo.count, p1)
+                            : dinfo.count;
+                        const int64_t   keep_tail = (dinfo.local_count > 0)
+                            ? (causal ? ((keep_head == dinfo.count) ? count_le(dinfo.pos_tail, dinfo.local_count, p1) : 0) : dinfo.local_count)
+                            : 0;
+                        const int64_t   keep_tot  = keep_head + keep_tail;
+                        const uint64_t  idst      = (uint64_t) n_kv * i;
+                        if (keep_tot > 0) {
+                            std::fill(data + idst, data + idst + keep_tot, mask_keep);
+                        }
+                        if (keep_tot < n_kv) {
+                            std::fill(data + idst + keep_tot, data + idst + n_kv, mask_drop);
+                        }
+                    };
+                    if (n_stream == 1 && n_tps >= 16 && (int64_t) n_tps * n_kv >= 65536) {
+                        get_kv_mask_pool().run((int) n_tps, [&](int ii) { fill_monotonic_row((uint32_t) ii); });
+                    } else {
+                        for (uint32_t ii = 0; ii < n_tps; ++ii) {
+                            fill_monotonic_row(ii);
                         }
                     }
                     return;

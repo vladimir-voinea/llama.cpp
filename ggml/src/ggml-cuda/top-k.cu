@@ -110,12 +110,14 @@ static __global__ void top_k_radix_histogram(
         const float * __restrict__ src,
         const top_k_radix_state * __restrict__ states,
         int * __restrict__ block_histograms,
-        uint8_t * __restrict__ block_all_ninf,
+        uint32_t * __restrict__ block_max_key,
         int ncols,
         int block_cols,
         int blocks_per_row,
         int shift) {
-    constexpr int NBINS = 1 << RADIX_BITS;
+    constexpr int NBINS     = 1 << RADIX_BITS;
+    constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+    constexpr int nwarps    = BLOCK_SIZE / warp_size;
 
     const int row = blockIdx.x / blocks_per_row;
     const int row_block = blockIdx.x % blocks_per_row;
@@ -123,32 +125,45 @@ static __global__ void top_k_radix_histogram(
     const float * row_src = src + (size_t) row * ncols;
     const int64_t col_begin = (int64_t) row_block * block_cols;
     const int64_t col_end   = min(col_begin + block_cols, (int64_t) ncols);
+    const size_t histogram_offset = ((size_t) row * blocks_per_row + row_block) * NBINS;
+
+    if (col_begin >= col_end) {
+        block_histograms[histogram_offset + tid] = 0;
+        if (shift == 24 && tid == 0) {
+            block_max_key[blockIdx.x] = 0u;
+        }
+        return;
+    }
 
     const top_k_radix_state state = states[row];
     const uint32_t prefix = state.prefix;
     const uint32_t pmask  = state.prefix_mask;
-    // Fast register-accumulated -INF (ordered key 0x007FFFFF) counting avoids 256-thread SMEM atomicAdd
-    // serialization on histogram[0] when 50%-87.5% of causal/multi-session scores are masked to -INF!
-    const bool track_ninf = ((0x007FFFFFu & pmask) == prefix);
-    const size_t histogram_offset = ((size_t) row * blocks_per_row + row_block) * NBINS;
 
-    // Passes 1..3: skip blocks proven 100% -INF in Pass 0 when -INF cannot match the selected prefix!
-    if (shift < 24 && !track_ninf && block_all_ninf[blockIdx.x]) {
+    // Passes 1..3: exact block-max pruning! Since lower (32 - p) bits of prefix are 0, any element with
+    // (key & pmask) == prefix must satisfy key >= prefix. If max(key in block) < prefix, zero elements match!
+    if (shift < 24 && block_max_key[blockIdx.x] < prefix) {
         block_histograms[histogram_offset + tid] = 0;
         return;
     }
 
+    // Fast register-accumulated -INF (ordered key 0x007FFFFF) counting avoids 256-thread SMEM atomicAdd
+    // serialization on histogram[0] when 50%-87.5% of causal/multi-session scores are masked to -INF!
+    const bool track_ninf = ((0x007FFFFFu & pmask) == prefix);
+
     __shared__ int histogram[NBINS];
-    __shared__ int s_ninf_total;
+    __shared__ uint32_t s_warp_max[nwarps];
     histogram[tid] = 0;
-    if (tid == 0) s_ninf_total = 0;
     __syncthreads();
 
     const uint32_t ninf_bin = (0x007FFFFFu >> shift) & (NBINS - 1);
     int ninf_cnt = 0;
+    uint32_t tmax = 0u;
 
     auto process_val = [&](float v) {
         const uint32_t key = top_k_float_to_ordered(v);
+        if (shift == 24) {
+            tmax = max(tmax, key);
+        }
         if (key == 0x007FFFFFu) {
             if (track_ninf) {
                 ++ninf_cnt;
@@ -176,19 +191,29 @@ static __global__ void top_k_radix_histogram(
         process_val(__ldg(&row_src[c]));
     }
     if (track_ninf) {
-        constexpr int warp_size = ggml_cuda_get_physical_warp_size();
         ninf_cnt = warp_reduce_sum<warp_size>(ninf_cnt);
         if ((tid % warp_size) == 0 && ninf_cnt > 0) {
             atomicAdd(&histogram[ninf_bin], ninf_cnt);
-            if (shift == 24) {
-                atomicAdd(&s_ninf_total, ninf_cnt);
-            }
+        }
+    }
+    if (shift == 24) {
+        #pragma unroll
+        for (int offset = warp_size / 2; offset > 0; offset >>= 1) {
+            tmax = max(tmax, __shfl_xor_sync(0xffffffffu, tmax, offset, warp_size));
+        }
+        if ((tid % warp_size) == 0) {
+            s_warp_max[tid / warp_size] = tmax;
         }
     }
     __syncthreads();
 
     if (shift == 24 && tid == 0) {
-        block_all_ninf[blockIdx.x] = (s_ninf_total == (int) (col_end - col_begin)) ? 1u : 0u;
+        uint32_t bmax = s_warp_max[0];
+        #pragma unroll
+        for (int w = 1; w < nwarps; ++w) {
+            bmax = max(bmax, s_warp_max[w]);
+        }
+        block_max_key[blockIdx.x] = bmax;
     }
     block_histograms[histogram_offset + tid] = histogram[tid];
 }
@@ -230,7 +255,7 @@ static __global__ void top_k_radix_gather(
         const float * __restrict__ src,
         int * __restrict__ dst,
         const int * __restrict__ block_histograms,
-        const uint8_t * __restrict__ block_all_ninf,
+        const uint32_t * __restrict__ block_max_key,
         top_k_radix_state * __restrict__ states,
         int ncols,
         int block_cols,
@@ -251,8 +276,8 @@ static __global__ void top_k_radix_gather(
     const uint32_t threshold = state->prefix;
     const int rank = state->rank;
 
-    // Skip blocks proven 100% -INF in Pass 0 whenever threshold > -INF (0x007FFFFF)!
-    if (threshold > 0x007FFFFFu && block_all_ninf[blockIdx.x]) {
+    // Exact block-max pruning: skip blocks with zero elements >= threshold (neither > threshold nor == threshold)!
+    if ((int64_t) row_block * block_cols >= (int64_t) ncols || block_max_key[blockIdx.x] < threshold) {
         return;
     }
 
@@ -535,10 +560,10 @@ static void top_k_radix_cuda(
 
     ggml_cuda_pool_alloc<top_k_radix_state> states_alloc(pool, chunk_nrows);
     ggml_cuda_pool_alloc<int> histograms_alloc(pool, (size_t) chunk_nrows * blocks_per_row * NBINS);
-    ggml_cuda_pool_alloc<uint8_t> all_ninf_alloc(pool, (size_t) chunk_nrows * blocks_per_row);
+    ggml_cuda_pool_alloc<uint32_t> block_max_alloc(pool, (size_t) chunk_nrows * blocks_per_row);
     top_k_radix_state * states = states_alloc.get();
     int * histograms = histograms_alloc.get();
-    uint8_t * block_all_ninf = all_ninf_alloc.get();
+    uint32_t * block_max_key = block_max_alloc.get();
 
     for (int64_t i = 0; i < nrows; i += chunk_nrows) {
         const int iter_nrows = std::min(chunk_nrows, nrows - i);
@@ -549,14 +574,14 @@ static void top_k_radix_cuda(
         for (int shift = 32 - RADIX_BITS; shift >= 0; shift -= RADIX_BITS) {
             top_k_radix_histogram<BLOCK_SIZE, RADIX_BITS>
                 <<<row_grid, BLOCK_SIZE, 0, stream>>>(
-                    src, states, histograms, block_all_ninf, ncols, block_cols, blocks_per_row, shift);
+                    src, states, histograms, block_max_key, ncols, block_cols, blocks_per_row, shift);
             top_k_radix_select<BLOCK_SIZE, RADIX_BITS>
                 <<<iter_nrows, BLOCK_SIZE, 0, stream>>>(histograms, states, blocks_per_row, shift);
         }
 
         top_k_radix_gather<BLOCK_SIZE, RADIX_BITS>
             <<<row_grid, BLOCK_SIZE, 0, stream>>>(
-                src, dst, histograms, block_all_ninf, states, ncols, block_cols, k, blocks_per_row);
+                src, dst, histograms, block_max_key, states, ncols, block_cols, k, blocks_per_row);
 
         src += (size_t) ncols * iter_nrows;
         dst += (size_t) k     * iter_nrows;
