@@ -1032,6 +1032,7 @@ struct server_slot {
 
         other.prompt.tokens = prompt.tokens.clone();
         other.prompt.checkpoints = prompt.checkpoints;
+        other.prompt.lora = prompt.lora;
 
         if (exact || n_tokens == prompt.n_tokens()) {
             // the receiving slot restores the checkpoint before trimming the KV
@@ -1491,10 +1492,10 @@ private:
         const double net_budget_ms       = std::max<double>(25.0, eff_total_target_ms - 0.85 * ema_prefill_floor_ms);
         const int32_t raw_cap = (int32_t) (net_budget_ms / std::max<double>(0.05, est_ms_per_tok));
         const int32_t hi_cap  = std::max<int32_t>(16, std::min<int32_t>(512, std::min<int32_t>(n_ubatch, max_chunk)));
-        // Enforce Tensor-Core-efficient minimum slice floor so full model weight reads never waste 90%+ bandwidth on 16 tokens:
-        const int32_t depth_min_cap = (n_past_cur <= 65536) ? 256
-                                    : (n_past_cur <= 147456) ? 128
-                                    : (n_past_cur <= 245760) ? 64 : 32;
+        // Enforce Tensor-Core-efficient minimum slice floor while keeping deep-context (>98K) slices smooth (~280-350 ms):
+        const int32_t depth_min_cap = (n_past_cur <= 32768) ? 256
+                                    : (n_past_cur <= 98304) ? 128
+                                    : (n_past_cur <= 180000) ? 64 : 32;
         const int32_t lo_cap  = std::min<int32_t>(hi_cap, depth_min_cap);
         return std::clamp<int32_t>(((raw_cap + 8) / 16) * 16, lo_cap, hi_cap);
     }
@@ -2441,6 +2442,47 @@ private:
         const int32_t n_have = are_lora_equal(slot.lora, task_loras) ? slot.prompt.get_shareable_prefix(task.tokens, share_prompt_exact) : 0;
 
         return slot_sched.select_donor(infos, task, slot.id, n_have);
+    }
+
+    // Zero-copy (<0.1 ms, 0 RAM memcpy) prefix cloning from an IDLE warm slot into an empty/lower-LCP slot:
+    // lets a new omp tab on an empty slot share the 16K+ checkpointed system prompt (or forked session prefix)
+    // from an idle 164K slot without hijacking or evicting the donor slot!
+    void try_donate_from_idle_slot(server_slot & slot, const server_task & task) {
+        if (!can_share_prompt || !can_share_task(task)) {
+            return;
+        }
+        const auto task_loras = get_task_lora(task);
+        if (lora_all_alora(task_loras)) {
+            return;
+        }
+        const int32_t n_have = are_lora_equal(slot.prompt.lora, task_loras)
+            ? slot.prompt.get_shareable_prefix(task.tokens, share_prompt_exact) : 0;
+        server_slot * best_donor = nullptr;
+        int32_t best_n_donor = 0;
+        for (auto & other : slots) {
+            if (other.is_processing() || other.id == slot.id || other.prompt.n_tokens() <= 0) {
+                continue;
+            }
+            if (!are_lora_equal(other.prompt.lora, task_loras)) {
+                continue;
+            }
+            const int32_t n_donor = other.prompt.get_shareable_prefix(task.tokens, share_prompt_exact);
+            if (n_donor >= (int32_t) task.tokens.size()) {
+                continue;
+            }
+            if (n_donor < n_have + std::max<int32_t>(512, slot_sched.n_donor_min)) {
+                continue;
+            }
+            if (n_donor > best_n_donor) {
+                best_n_donor = n_donor;
+                best_donor   = &other;
+            }
+        }
+        if (best_donor != nullptr) {
+            SLT_INF(slot, "zero-copy sharing %d prefix tokens from idle slot %d (n_have = %d, donor_tokens = %d)\n",
+                    best_n_donor, best_donor->id, n_have, best_donor->prompt.n_tokens());
+            best_donor->copy_prefix_to(slot, best_n_donor, share_prompt_exact);
+        }
     }
 
     // start the slots that wait for a donor, with the start of the prompt copied from it if possible
@@ -3787,6 +3829,9 @@ private:
                     }
 
                     const auto donor = find_donor(*slot, task);
+                    if (donor.id_slot == -1) {
+                        try_donate_from_idle_slot(*slot, task);
+                    }
 
                     if (task.is_parent()) {
                         if (!launch_slots_with_parent_task(*slot, child_slots, std::move(task))) {
@@ -5799,9 +5844,9 @@ private:
         } else if (tick_had_generating) {
             static const double env_max_decode_wait_ms = []() -> double {
                 if (const char * e = std::getenv("LLAMA_MIXED_MAX_DECODE_WAIT_MS"); e && e[0]) {
-                    return std::clamp<double>(std::atof(e), 50.0, 5000.0);
+                    return std::clamp<double>(std::atof(e), 50.0, 15000.0);
                 }
-                return 600.0;
+                return 4000.0;
             }();
             const double dt_ms = std::max<double>(0.1, (ggml_time_us() - t_tick_wall_start) / 1000.0);
             accum_decode_ms = std::min<double>(env_max_decode_wait_ms, accum_decode_ms + dt_ms);
@@ -5996,6 +6041,7 @@ private:
 
         bool has_gen_any = false;
         bool has_pre_any = false;
+        int32_t min_pending_pre_rem = INT32_MAX;
         iterate(slots, [&](server_slot & slot) {
             if (!slot.is_processing() || slot.task->type == SERVER_TASK_TYPE_TTS || slot.task->type == SERVER_TASK_TYPE_REALTIME) {
                 return;
@@ -6005,6 +6051,16 @@ private:
             } else if (slot.task->type != SERVER_TASK_TYPE_TRANSCRIBE_RT &&
                        (slot.state == SLOT_STATE_STARTED || slot.state == SLOT_STATE_PROCESSING_PROMPT || slot.state == SLOT_STATE_PREEMPTED)) {
                 has_pre_any = true;
+                if (slot.task && (slot.state == SLOT_STATE_STARTED || slot.state == SLOT_STATE_PROCESSING_PROMPT)) {
+                    int32_t rem = slot.task->n_tokens();
+                    if (slot.state == SLOT_STATE_PROCESSING_PROMPT) {
+                        rem = std::max<int32_t>(1, slot.task->n_tokens() - slot.prompt.n_tokens());
+                    } else if (slot.prompt.n_tokens() > 0) {
+                        const int32_t lcp = (int32_t) slot.prompt.tokens.get_common_prefix(slot.task->tokens);
+                        rem = std::max<int32_t>(1, slot.task->n_tokens() - lcp);
+                    }
+                    min_pending_pre_rem = std::min<int32_t>(min_pending_pre_rem, rem);
+                }
             }
         });
 
@@ -6034,9 +6090,9 @@ private:
         }();
         static const double env_max_decode_wait_ms = []() -> double {
             if (const char * e = std::getenv("LLAMA_MIXED_MAX_DECODE_WAIT_MS"); e && e[0]) {
-                return std::clamp<double>(std::atof(e), 50.0, 5000.0);
+                return std::clamp<double>(std::atof(e), 50.0, 15000.0);
             }
-            return 600.0;
+            return 4000.0;
         }();
         static const int32_t env_lora_rr_quantum = []() -> int32_t {
             if (const char * e = std::getenv("LLAMA_LORA_RR_QUANTUM"); e && e[0]) {
@@ -6060,8 +6116,13 @@ private:
             force_incompat_prefill_tick = false;
             defer_generating = true;
         } else if (has_gen_any && has_pre_any && params_base.cont_batching && mixed_duty_enabled) {
+            // Interactive short-turn fast lane (<= 1536 delta tokens, e.g. sibling omp tool call return) waits <= 220 ms;
+            // bulk cold prefills wait up to full 4000 ms so active tabs retain true 80%+ decode speed even at 190K ctx!
+            const double eff_wait_cap_ms = (min_pending_pre_rem <= 1536 && short_pre_burst < 2)
+                ? std::min<double>(env_max_decode_wait_ms, 220.0)
+                : env_max_decode_wait_ms;
             const double req_decode_ms = (last_mixed_prefill_ms > 0.0)
-                ? std::clamp<double>(mixed_duty_ratio * last_mixed_prefill_ms, 25.0, env_max_decode_wait_ms)
+                ? std::clamp<double>(mixed_duty_ratio * last_mixed_prefill_ms, 25.0, eff_wait_cap_ms)
                 : 0.0;
             if (last_mixed_prefill_ms > 0.0 && (mixed_decode_streak < 1 || accum_decode_ms < req_decode_ms)) {
                 ++mixed_decode_streak;
@@ -6128,6 +6189,11 @@ private:
                 static const int32_t env_mtp_c3 = common_params_speculative::env_int_clamped("LLAMA_SPEC_MTP_C3", std::min<int32_t>(base_mtp, 2), 0, 8);
                 static const int32_t env_mtp_c4 = common_params_speculative::env_int_clamped("LLAMA_SPEC_MTP_C4", std::min<int32_t>(base_mtp, 2), 0, 8);
                 static const int32_t env_mtp_c8 = common_params_speculative::env_int_clamped("LLAMA_SPEC_MTP_C8", std::min<int32_t>(base_mtp, 1), 0, 8);
+                static const int32_t env_mtp_deep_ctx = common_params_speculative::env_int_clamped("LLAMA_SPEC_MTP_DEEP_CTX", 0, 0, 1048576);
+                static const int32_t env_mtp_deep_c2  = common_params_speculative::env_int_clamped("LLAMA_SPEC_MTP_DEEP_C2", -1, -1, 8);
+                static const int32_t env_mtp_deep_c3  = common_params_speculative::env_int_clamped("LLAMA_SPEC_MTP_DEEP_C3", -1, -1, 8);
+                static const int32_t env_mtp_deep_c4  = common_params_speculative::env_int_clamped("LLAMA_SPEC_MTP_DEEP_C4", -1, -1, 8);
+                static const int32_t env_mtp_deep_c8  = common_params_speculative::env_int_clamped("LLAMA_SPEC_MTP_DEEP_C8", -1, -1, 8);
                 static const int32_t env_sfx_c1 = common_params_speculative::env_int_clamped("LLAMA_SPEC_SUFFIX_C1", 12, 0, 16);
                 static const int32_t env_sfx_c2 = common_params_speculative::env_int_clamped("LLAMA_SPEC_SUFFIX_C2", std::min<int32_t>(base_mtp, 2), 0, 16);
                 static const int32_t env_sfx_c3 = common_params_speculative::env_int_clamped("LLAMA_SPEC_SUFFIX_C3", std::min<int32_t>(base_mtp, 2), 0, 16);
@@ -6136,6 +6202,13 @@ private:
                 const bool co_prefill_this_tick = has_pre_any && !block_prefill_this_tick;
                 const int32_t n_gen_tick    = (int32_t) generating.size();
                 const int32_t n_active_tick = n_gen_tick + (co_prefill_this_tick ? 1 : 0);
+                int32_t max_gen_ctx = 0;
+                if (env_mtp_deep_ctx > 0 && n_active_tick >= 2) {
+                    for (const server_slot * s_g : generating) {
+                        max_gen_ctx = std::max<int32_t>(max_gen_ctx, s_g->prompt.n_tokens());
+                    }
+                }
+                const bool is_deep_multi = (env_mtp_deep_ctx > 0 && n_active_tick >= 2 && max_gen_ctx >= env_mtp_deep_ctx);
 
                 int32_t tick_mtp_max = -1;
                 int32_t tick_sfx_max = 0;
@@ -6144,16 +6217,16 @@ private:
                         tick_mtp_max = env_mtp_c1;
                         tick_sfx_max = env_sfx_c1;
                     } else if (n_active_tick == 2 && !co_prefill_this_tick) {
-                        tick_mtp_max = env_mtp_c2;
+                        tick_mtp_max = (is_deep_multi && env_mtp_deep_c2 >= 0) ? env_mtp_deep_c2 : env_mtp_c2;
                         tick_sfx_max = env_sfx_c2;
                     } else if (n_active_tick == 3 && !co_prefill_this_tick) {
-                        tick_mtp_max = env_mtp_c3;
+                        tick_mtp_max = (is_deep_multi && env_mtp_deep_c3 >= 0) ? env_mtp_deep_c3 : env_mtp_c3;
                         tick_sfx_max = env_sfx_c3;
                     } else if (n_active_tick <= 4) {
-                        tick_mtp_max = env_mtp_c4;
+                        tick_mtp_max = (is_deep_multi && env_mtp_deep_c4 >= 0) ? env_mtp_deep_c4 : env_mtp_c4;
                         tick_sfx_max = co_prefill_this_tick ? 0 : env_sfx_c4;
                     } else {
-                        tick_mtp_max = env_mtp_c8;
+                        tick_mtp_max = (is_deep_multi && env_mtp_deep_c8 >= 0) ? env_mtp_deep_c8 : env_mtp_c8;
                         tick_sfx_max = 0;
                     }
                     // When >=2 slots are co-batched in a hybrid/recurrent equal_seqs ubatch, clamp suffix length to
@@ -6340,9 +6413,9 @@ private:
             int32_t last_prefilled_slot_vec_idx = -1;
             const int32_t n_slots_tot = (int32_t) slots.size();
             int32_t pre_rr_start = (n_slots_tot > 0) ? (int32_t)(pre_lora_rr_cursor % (uint64_t) n_slots_tot) : 0;
-            // Shortest-Remaining-Prompt-First (SRPF) fast-lane for short tool-call returns (<= 512 new tokens)
-            // during mixed decode+prefill, bounded to 2 consecutive bursts so cold 40K+ prefills never starve:
-            if ((defer_generating || !generating.empty()) && n_slots_tot > 1) {
+            // Universal Shortest-Remaining-Prompt-First (SRPF) fast-lane for interactive tool-call returns (<= 2048 delta tokens)
+            // in BOTH mixed decode+prefill AND multi-prefill waves, bounded to 4 consecutive bursts so cold prefills never starve:
+            if (n_slots_tot > 1) {
                 auto est_slot_rem = [](const server_slot & s) -> int32_t {
                     if (!s.is_processing() || !s.task || s.task->type == SERVER_TASK_TYPE_TTS ||
                         s.task->type == SERVER_TASK_TYPE_REALTIME || s.task->type == SERVER_TASK_TYPE_TRANSCRIBE_RT) {
@@ -6352,25 +6425,31 @@ private:
                         return std::max<int32_t>(1, s.task->n_tokens() - s.prompt.n_tokens());
                     }
                     if (s.state == SLOT_STATE_STARTED) {
-                        if (s.prompt.n_tokens() > 0 && s.task->n_tokens() >= s.prompt.n_tokens()) {
-                            return std::max<int32_t>(1, s.task->n_tokens() - s.prompt.n_tokens());
+                        if (s.prompt.n_tokens() > 0) {
+                            const int32_t lcp = (int32_t) s.prompt.tokens.get_common_prefix(s.task->tokens);
+                            return std::max<int32_t>(1, s.task->n_tokens() - lcp);
                         }
                         return s.task->n_tokens();
                     }
                     return -1;
                 };
                 const int32_t cur_rem = est_slot_rem(slots[pre_rr_start]);
-                if (cur_rem > 512 && short_pre_burst < 2) {
+                if ((cur_rem < 0 || cur_rem > 2048) && short_pre_burst < 4) {
+                    int32_t best_cand = -1;
+                    int32_t best_rem  = INT32_MAX;
                     for (int32_t off = 1; off < n_slots_tot; ++off) {
                         const int32_t cand = (pre_rr_start + off) % n_slots_tot;
                         const int32_t r = est_slot_rem(slots[cand]);
-                        if (r > 0 && r <= 512 && (!slot_batched || slot_batched->can_batch_with(slots[cand]))) {
-                            pre_rr_start = cand;
-                            ++short_pre_burst;
-                            break;
+                        if (r > 0 && r <= 2048 && r < best_rem && (!slot_batched || slot_batched->can_batch_with(slots[cand]))) {
+                            best_rem  = r;
+                            best_cand = cand;
                         }
                     }
-                } else if (cur_rem > 512) {
+                    if (best_cand >= 0) {
+                        pre_rr_start = best_cand;
+                        ++short_pre_burst;
+                    }
+                } else if (cur_rem > 2048) {
                     short_pre_burst = 0;
                 }
             }
