@@ -6129,6 +6129,7 @@ private:
             bool add_ok = true; // false means the batch is full, skip remaining slots
             bool skipped_incompat_pre = false;
             int32_t first_incompat_pre_idx = -1;
+            int32_t last_prefilled_slot_vec_idx = -1;
             const int32_t n_slots_tot = (int32_t) slots.size();
             const int32_t pre_rr_start = (n_slots_tot > 0) ? (int32_t)(pre_lora_rr_cursor % (uint64_t) n_slots_tot) : 0;
 
@@ -6961,6 +6962,10 @@ private:
                     }
                 }
 
+                if (batch.size() > n_tokens_prev) {
+                    last_prefilled_slot_vec_idx = slot_vec_idx;
+                }
+
                 if (!slot_batched) {
                     slot_batched = &slot;
                 }
@@ -6982,6 +6987,9 @@ private:
                 pre_lora_streak = 0;
                 if (!has_pre_any) {
                     pre_lora_rr_cursor = 0;
+                } else if (last_prefilled_slot_vec_idx >= 0 && (!add_ok || batch.size() >= n_batch_prompt_limit) && n_slots_tot > 0) {
+                    // Strict round-robin prefill fairness across homogeneous same-LoRA slots (#936)
+                    pre_lora_rr_cursor = (uint64_t)((last_prefilled_slot_vec_idx + 1) % n_slots_tot);
                 }
             }
         }
