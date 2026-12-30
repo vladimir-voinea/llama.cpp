@@ -763,6 +763,9 @@ extern "C" {
     // NOTE: loaded adapters that are not manually freed will be freed when the associated model is deleted
     LLAMA_API void llama_adapter_lora_free(struct llama_adapter_lora * adapter);
 
+    // Evict all currently idle on-demand file-backed GPU LoRAs (active_ctx_refs == 0) to reclaim VRAM before Baton backward.
+    LLAMA_API void llama_adapter_lora_evict_all_idle_ondemand(void);
+
     // RL Training LoRA APIs (Volta Baton RL M1):
     // Initialize a mutable in-memory LoRA adapter across all dense attention/FFN projections
     // with fixed GPU buffer addresses (0 CUDA graph reallocs on in-place weight updates).

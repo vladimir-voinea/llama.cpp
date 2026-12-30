@@ -3367,14 +3367,18 @@ private:
             }
         }
 
+        std::shared_ptr<common_prompt_checkpoint> recycled_ckpt;
         while (slot.prompt.checkpoints.size() >= (size_t) params_base.n_ctx_checkpoints) {
-            // make room for the new checkpoint, if needed
-            const auto & cur = *slot.prompt.checkpoints.front();
+            // make room for the new checkpoint, if needed; recycle unshared buffer capacity in-place
+            auto victim = std::move(slot.prompt.checkpoints.front());
+            slot.prompt.checkpoints.pop_front();
 
-            SLT_WRN(slot, "erasing old context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
-                    cur.pos_min, cur.pos_max, cur.n_tokens, (float) cur.size() / 1024 / 1024);
+            SLT_TRC(slot, "recycling old context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
+                    victim->pos_min, victim->pos_max, victim->n_tokens, (float) victim->size() / 1024 / 1024);
 
-            slot.prompt.checkpoints.erase(slot.prompt.checkpoints.begin());
+            if (!recycled_ckpt && victim.use_count() == 1) {
+                recycled_ckpt = std::const_pointer_cast<common_prompt_checkpoint>(std::move(victim));
+            }
         }
 
         // replace an existing checkpoint at the same n_tokens instead of appending a duplicate
@@ -3383,14 +3387,19 @@ private:
             for (auto it = slot.prompt.checkpoints.begin(); it != slot.prompt.checkpoints.end(); ) {
                 if ((*it)->n_tokens == n_tokens_new) {
                     SLT_TRC(slot, "superseding context checkpoint at n_tokens = %" PRId64 "\n", (*it)->n_tokens);
+                    auto victim = std::move(*it);
                     it = slot.prompt.checkpoints.erase(it);
+                    if (!recycled_ckpt && victim.use_count() == 1) {
+                        recycled_ckpt = std::const_pointer_cast<common_prompt_checkpoint>(std::move(victim));
+                    }
                 } else {
                     ++it;
                 }
             }
         }
 
-        auto ckpt = std::make_shared<common_prompt_checkpoint>();
+        auto ckpt = recycled_ckpt ? std::move(recycled_ckpt) : std::make_shared<common_prompt_checkpoint>();
+        ckpt->data_spec.clear();
         auto & cur = *ckpt;
 
         cur.id_task = id_task;
