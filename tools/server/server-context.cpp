@@ -68,6 +68,9 @@ static common_speculative_output_limits server_output_limits(const common_params
 
     auto result = common_speculative_get_output_limits(
             params.n_batch, params.n_parallel, common_speculative_n_max(&params.speculative));
+    if (params.speculative.adaptive_spec_enabled()) {
+        result.total = std::min<int32_t>(params.n_batch, params.speculative.adaptive_max_total_outputs(params.n_parallel));
+    }
 
     result.total   = std::max<int32_t>(1, result.total);
     result.per_seq = std::max<int32_t>(1, result.per_seq);
@@ -152,20 +155,48 @@ static std::vector<llama_token> server_accept_replay(
         common_sampler * smpl,
         llama_context * ctx,
         const std::vector<int32_t> & idxs,
-        const llama_tokens & draft) {
+        const llama_tokens & draft,
+        std::vector<float> * out_probs = nullptr) {
+    if (out_probs) {
+        out_probs->clear();
+        out_probs->reserve(idxs.size());
+    }
     GGML_ASSERT(idxs.size() == draft.size() + 1);
 
     std::vector<llama_token> result;
     result.reserve(idxs.size());
 
+    auto push_prob_for = [&](llama_token tok_id) {
+        if (!out_probs) {
+            return;
+        }
+        const auto * cur_p = common_sampler_get_candidates(smpl, false);
+        float p_id = 0.0f;
+        if (cur_p) {
+            if (cur_p->selected >= 0 && (size_t) cur_p->selected < cur_p->size && cur_p->data[cur_p->selected].id == tok_id) {
+                p_id = cur_p->data[cur_p->selected].p;
+            } else {
+                for (size_t k = 0; k < cur_p->size; ++k) {
+                    if (cur_p->data[k].id == tok_id) {
+                        p_id = cur_p->data[k].p;
+                        break;
+                    }
+                }
+            }
+        }
+        out_probs->push_back(p_id);
+    };
+
     for (size_t i = 0; i < draft.size(); ++i) {
         // the token is discarded - the call is what advances the sampler over this position
         common_sampler_sample(smpl, ctx, idxs[i]);
+        push_prob_for(draft[i]);
         common_sampler_accept(smpl, draft[i], true);
         result.push_back(draft[i]);
     }
 
     const llama_token id = common_sampler_sample(smpl, ctx, idxs[draft.size()]);
+    push_prob_for(id);
     common_sampler_accept(smpl, id, true);
     result.push_back(id);
 
@@ -5705,7 +5736,19 @@ private:
         std::vector<server_slot *> generating;
         std::vector<server_slot *> drafting;
 
-        // determine which slots are generating and drafting
+        bool has_pre_any = false;
+        iterate(slots, [&](server_slot & slot) {
+            if (!slot.is_processing() || slot.task->type == SERVER_TASK_TYPE_TTS || slot.task->type == SERVER_TASK_TYPE_REALTIME) {
+                return;
+            }
+            if (slot.task->type != SERVER_TASK_TYPE_TRANSCRIBE_RT &&
+                (slot.state == SLOT_STATE_STARTED || slot.state == SLOT_STATE_PROCESSING_PROMPT || slot.state == SLOT_STATE_PREEMPTED)) {
+                has_pre_any = true;
+            }
+        });
+
+        // Pass 1 (O(n_parallel)): collect all generating slots co-batched in this exact tick
+        // so adaptive draft horizons respond in O(1) mid-stream on every 1 <-> 2 <-> 4 <-> 8 transition!
         iterate(slots, [&](server_slot & slot) {
             if (slot.state != SLOT_STATE_GENERATING || slot.task->type == SERVER_TASK_TYPE_TTS || slot.task->type == SERVER_TASK_TYPE_REALTIME) {
                 return;
@@ -5723,8 +5766,40 @@ private:
             }
 
             generating.push_back(&slot);
+        });
 
-            if (spec) {
+        if (spec && !generating.empty()) {
+            const bool adaptive_spec = params_base.speculative.adaptive_spec_enabled();
+            const int32_t n_gen_tick    = (int32_t) generating.size();
+            const int32_t n_active_tick = n_gen_tick + (has_pre_any ? 1 : 0);
+
+            int32_t tick_dft_max = -1;
+            int32_t tick_sfx_max = 0;
+            if (adaptive_spec) {
+                tick_dft_max = params_base.speculative.adaptive_neural_for_c(n_active_tick);
+                tick_sfx_max = has_pre_any ? 0 : params_base.speculative.adaptive_suffix_for_c(n_active_tick);
+
+                // When >=2 slots are co-batched, require equal draft lengths across all slots so target
+                // equal_seqs ubatches and DFlash-2 uniform block sizes never split into multiple passes.
+                if (n_gen_tick >= 2) {
+                    int32_t min_slot_cap = tick_dft_max;
+                    bool any_replay = false;
+                    for (const server_slot * s_chk : generating) {
+                        if (!s_chk->spec_draft.empty()) {
+                            any_replay = true;
+                        }
+                        min_slot_cap = std::min<int32_t>(min_slot_cap, s_chk->get_n_draft_max());
+                    }
+                    tick_dft_max = std::max<int32_t>(0, min_slot_cap);
+                    if (any_replay || tick_sfx_max != tick_dft_max || tick_dft_max <= 0) {
+                        tick_sfx_max = 0;
+                    }
+                }
+            }
+
+            const bool needs_prompt_copy = common_speculative_needs_prompt(spec.get());
+
+            iterate(generating, [&](server_slot & slot) {
                 common_speculative_get_draft_params(spec.get(), slot.id).drafting = false;
 
                 const bool use_ckpt_tgt = ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
@@ -5755,31 +5830,38 @@ private:
                             slot.spec_ckpt.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
                         }
 
-                        if (common_speculative_needs_prompt(spec.get())) {
+                        if (needs_prompt_copy) {
                             slot.spec_prompt = slot.prompt.tokens.get_text_tokens();
                         } else {
                             slot.spec_prompt.clear();
                         }
 
                         const bool spec_reject = slot.use_spec_rejection();
+                        const int32_t eff_dft = tick_dft_max >= 0 ? std::min<int32_t>(n_draft_max, tick_dft_max) : n_draft_max;
+                        const int32_t eff_sfx = std::min<int32_t>(n_draft_max, tick_sfx_max);
 
                         common_speculative_get_draft_params(spec.get(), slot.id) = {
-                            /* .drafting = */ true,
-                            /* .n_max    = */ n_draft_max,
-                            /* .pos0     = */ slot.prompt.tokens.pos_next(),
-                            /* .id_last  = */ slot.sampled,
-                            /* .prompt   = */ &slot.spec_prompt,
-                            /* .result   = */ &slot.spec_draft,
-                            /* .result_q = */ spec_reject ? &slot.spec_draft_q : nullptr,
-                            /* .temp     = */ slot.task->params.sampling.temp,
-                            /* .seed     = */ slot.task->params.sampling.seed,
+                            /* .drafting         = */ (eff_dft > 0 || eff_sfx > 0),
+                            /* .n_max            = */ eff_dft,
+                            /* .pos0             = */ slot.prompt.tokens.pos_next(),
+                            /* .id_last          = */ slot.sampled,
+                            /* .prompt           = */ &slot.spec_prompt,
+                            /* .result           = */ &slot.spec_draft,
+                            /* .result_q         = */ spec_reject ? &slot.spec_draft_q : nullptr,
+                            /* .temp             = */ slot.task->params.sampling.temp,
+                            /* .seed             = */ slot.task->params.sampling.seed,
+                            /* .n_max_lookup     = */ eff_sfx,
+                            /* .lookup_exact_len = */ (n_gen_tick >= 2),
+                            /* .prompt_live      = */ &slot.prompt.tokens.get_tokens_raw(),
                         };
 
-                        drafting.push_back(&slot);
+                        if (eff_dft > 0 || eff_sfx > 0) {
+                            drafting.push_back(&slot);
+                        }
                     }
                 }
-            }
-        });
+            });
+        }
 
         // generate the actual drafts (if any)
         if (!drafting.empty()) {
@@ -7306,7 +7388,7 @@ private:
                             slot.smpl.get(), slot.ctx_tgt, jb.spec_i_batch, slot.spec_draft,
                             synth_probs, slot.spec_synth_rng, slot.spec_is_replay);
                 } else if (slot.spec_is_replay) {
-                    jb.accepted = server_accept_replay(slot.smpl.get(), slot.ctx_tgt, jb.spec_i_batch, slot.spec_draft);
+                    jb.accepted = server_accept_replay(slot.smpl.get(), slot.ctx_tgt, jb.spec_i_batch, slot.spec_draft, p_out_probs);
                 } else if (use_rejection) {
                     jb.accepted = common_sampler_sample_and_accept_n_rejection(slot.smpl.get(), slot.ctx_tgt, jb.spec_i_batch, slot.spec_draft, slot.spec_draft_q, false, p_out_probs);
                 } else {
@@ -7360,7 +7442,7 @@ private:
                                 slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft,
                                 synth_probs, slot.spec_synth_rng, slot.spec_is_replay);
                     } else if (slot.spec_is_replay) {
-                        accepted = server_accept_replay(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft);
+                        accepted = server_accept_replay(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft, p_out_probs);
                     } else if (use_rejection) {
                         accepted = common_sampler_sample_and_accept_n_rejection(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft, slot.spec_draft_q, false, p_out_probs);
                     } else {

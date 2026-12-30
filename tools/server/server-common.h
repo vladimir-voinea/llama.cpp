@@ -244,6 +244,7 @@ public:
 
     // for compatibility with speculative decoding, ctx shift
     const llama_tokens & get_tokens() const;
+    const llama_tokens & get_tokens_raw() const { return tokens; }
 
     llama_tokens get_text_tokens() const;
 
