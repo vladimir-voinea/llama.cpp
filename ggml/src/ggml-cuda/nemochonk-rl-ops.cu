@@ -1385,8 +1385,16 @@ struct volta_lora_sk_scratch_t {
 static std::mutex g_volta_lora_sk_mu;
 static volta_lora_sk_scratch_t g_volta_lora_sk[GGML_CUDA_MAX_DEVICES];
 static constexpr size_t VOLTA_LORA_WS_RING         = 8ull;
-static constexpr size_t VOLTA_LORA_WS_SLOT_FLOATS  = 80ull * 32ull * 64ull;  // 640 KiB/slot (SK <= 80, N <= 64)
-static constexpr size_t VOLTA_LORA_WS_LARGE_FLOATS = 80ull * 32ull * 64ull;
+static constexpr size_t VOLTA_LORA_WS_SLOT_FLOATS  = 80ull * 32ull * 64ull;   // 640 KiB/slot (SK <= 80, N <= 64)
+static constexpr size_t VOLTA_LORA_WS_LARGE_FLOATS = 80ull * 32ull * 512ull;  // 5.0 MiB shared large buffer (exact SK parity through N=512 teacher_lp/prefill; bounded SK for N>512)
+
+static bool volta_hmma_lora_all_n_enabled() {
+    static int enabled = []() -> int {
+        const char * e = std::getenv("VOLTA_HMMA_LORA_ALL_N");
+        return (!e || !e[0] || std::atoi(e) != 0) ? 1 : 0;
+    }();
+    return enabled != 0;
+}
 
 static bool get_volta_lora_sk_scratch(int dev, cudaStream_t stream, size_t need_floats, float *& out_ws) {
     if (dev < 0 || dev >= GGML_CUDA_MAX_DEVICES) return false;
@@ -2066,7 +2074,9 @@ void nemochonk_fast_dense_lora_a_f16(
         }
         return;
     }
-    if (cc == GGML_CUDA_CC_VOLTA && vec8_ok && M <= 32 && N >= 8 && N <= 64 && (K & 63) == 0) {
+    const bool volta_all_n = volta_hmma_lora_all_n_enabled();
+    if (cc == GGML_CUDA_CC_VOLTA && vec8_ok && M <= 32 &&
+            ((N >= 8 && N <= 64) || (volta_all_n && N >= 1)) && (K & 63) == 0) {
         const int n_k64 = K >> 6;
         int k64_per_cta = (n_k64 <= 80) ? 2 : 4;
         int sk = (n_k64 + k64_per_cta - 1) / k64_per_cta;
@@ -2074,14 +2084,24 @@ void nemochonk_fast_dense_lora_a_f16(
             k64_per_cta = (n_k64 + 79) / 80;
             sk = (n_k64 + k64_per_cta - 1) / k64_per_cta;
         }
+        const size_t mn = (size_t)M * (size_t)N;
+        if (mn > 0 && (size_t)sk * mn > VOLTA_LORA_WS_LARGE_FLOATS) {
+            const int max_sk = std::max<int>(1, (int)(VOLTA_LORA_WS_LARGE_FLOATS / mn));
+            if (sk > max_sk) {
+                k64_per_cta = (n_k64 + max_sk - 1) / max_sk;
+                sk = (n_k64 + k64_per_cta - 1) / k64_per_cta;
+            }
+        }
         float * ws = nullptr;
-        const size_t need_ws = (size_t)sk * (size_t)M * (size_t)N;
+        const size_t need_ws = (size_t)sk * mn;
         if (sk > 1 && !get_volta_lora_sk_scratch(dev, stream, need_ws, ws)) {
             sk = 1;
             k64_per_cta = n_k64;
         }
-        const half * X_h_cached = (N <= 64 && stride_x == K)
-            ? ggml_cuda_volta_q4k_lookup_small_b16(dev, src1_tensor, X_f32, N, K)
+        const half * X_h_cached = (stride_x == K)
+            ? ((N <= 64 || !volta_all_n)
+                ? ggml_cuda_volta_q4k_lookup_small_b16(dev, src1_tensor, X_f32, N, K)
+                : ggml_cuda_volta_q4k_lookup_b16(dev, stream, src1_tensor, X_f32, N, K))
             : nullptr;
         const dim3 grid_a(1u, (unsigned int)((N + 63) / 64), (unsigned int)sk);
         if (X_h_cached != nullptr) {
@@ -2140,7 +2160,8 @@ void nemochonk_fast_dense_lora_b_scale_add(
     if (M <= 0 || N <= 0 || K <= 0) return;
     const int dev = ggml_cuda_get_device();
     const int cc  = ggml_cuda_info().devices[dev].cc;
-    if (cc == GGML_CUDA_CC_VOLTA && N >= 8 && ((stride_w & 7) == 0) && ((((uintptr_t) W_f16) & 15u) == 0)) {
+    if (cc == GGML_CUDA_CC_VOLTA && (N >= 8 || (N >= 1 && volta_hmma_lora_all_n_enabled())) &&
+            ((stride_w & 7) == 0) && ((((uintptr_t) W_f16) & 15u) == 0)) {
         const dim3 grid_v((unsigned int)((M + 63) / 64), (unsigned int)((N + 63) / 64), 1);
         if (K == 16) {
             k_volta_hmma_lora_b_scale_add<16><<<grid_v, 128, 0, stream>>>(

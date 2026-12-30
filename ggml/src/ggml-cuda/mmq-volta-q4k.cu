@@ -106,6 +106,27 @@ const half * ggml_cuda_volta_q4k_lookup_small_b16(int device, const void * src1_
     return nullptr;
 }
 
+const half * ggml_cuda_volta_q4k_lookup_b16(int device, cudaStream_t stream, const void * src1_tensor, const void * src1_data, int N, int K) {
+    if (device < 0 || device >= GGML_CUDA_MAX_DEVICES || src1_tensor == nullptr || src1_data == nullptr) {
+        return nullptr;
+    }
+    const volta_b16_cache_t & cache = g_b16_cache[device];
+    if (cache.last_src1 != src1_tensor || cache.last_data != src1_data || cache.last_N != N || cache.last_K != K) {
+        return nullptr;
+    }
+    if (cache.last_is_small) {
+        return cache.small_buf;
+    }
+    if (cache.buf != nullptr) {
+        cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+        const bool capturing = (cudaStreamIsCapturing(stream, &cap) != cudaSuccess || cap != cudaStreamCaptureStatusNone);
+        if (!capturing) {
+            return cache.buf;
+        }
+    }
+    return nullptr;
+}
+
 bool ggml_cuda_volta_bf16_is_f16(const void * ptr) {
     if (g_bf16_f16_count.load(std::memory_order_relaxed) == 0 || ptr == nullptr) {
         return false;
