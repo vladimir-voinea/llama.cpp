@@ -2550,12 +2550,15 @@ static __global__ void k_nb_mxfp4_grouped_fwd_wmma(
                     amax = fmaxf(amax, fmaxf(fmaxf(fabsf(v1.x), fabsf(v1.y)), fmaxf(fabsf(v1.z), fabsf(v1.w))));
                     amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1));
                     amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 2));
-                    if (amax > 0.0f) {
-                        const float d = amax * (1.0f / 127.0f);
+                    const float d = amax * (1.0f / 127.0f);
+                    if (d > 1.17549435e-38f) {
                         v0.x = d * roundf(v0.x / d); v0.y = d * roundf(v0.y / d);
                         v0.z = d * roundf(v0.z / d); v0.w = d * roundf(v0.w / d);
                         v1.x = d * roundf(v1.x / d); v1.y = d * roundf(v1.y / d);
                         v1.z = d * roundf(v1.z / d); v1.w = d * roundf(v1.w / d);
+                    } else {
+                        v0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                        v1 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
                     }
                 }
                 if (xrow >= 0 && gk < K) {
@@ -2640,12 +2643,15 @@ static __global__ void k_nb_mxfp4_grouped_fwd_wmma(
                     amax = fmaxf(amax, fmaxf(fmaxf(fabsf(v1.x), fabsf(v1.y)), fmaxf(fabsf(v1.z), fabsf(v1.w))));
                     amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1));
                     amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 2));
-                    if (amax > 0.0f) {
-                        const float d = amax * (1.0f / 127.0f);
+                    const float d = amax * (1.0f / 127.0f);
+                    if (d > 1.17549435e-38f) {
                         v0.x = d * roundf(v0.x / d); v0.y = d * roundf(v0.y / d);
                         v0.z = d * roundf(v0.z / d); v0.w = d * roundf(v0.w / d);
                         v1.x = d * roundf(v1.x / d); v1.y = d * roundf(v1.y / d);
                         v1.z = d * roundf(v1.z / d); v1.w = d * roundf(v1.w / d);
+                    } else {
+                        v0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                        v1 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
                     }
                 }
                 if (xrow >= 0 && gk < K) {

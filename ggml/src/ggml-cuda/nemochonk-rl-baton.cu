@@ -4483,7 +4483,7 @@ static bool nb_run_episode(
                         lat_b, r_ids, moe_offsets, moe_sorted_te, moe_tiles, moe_n_tiles, max_tiles,
                         uexp_b, moe_lora_tmp, moe_lora_y,
                         m.moe_latent, m.moe_ff, m.n_expert, 1, m.n_expert_used, T,
-                        /*X_is_permuted=*/false, /*Y_is_permuted=*/fast_tc, stream);
+                        /*X_is_permuted=*/false, /*Y_is_permuted=*/fast_tc, stream, moe_q8_act);
                     k_nb_relu2_clamp_fwd<<<int((((size_t(T) * m.n_expert_used * m.moe_ff + 3) >> 2) + 255) / 256), 256, 0, stream>>>(
                         uexp_b, aexp_b, int64_t(T) * m.n_expert_used * m.moe_ff, m.relu_clamp);
                     nb_moe_exp_fwd(fast_tc, L.ffn_down_exps, L.ffn_down_exps_nb1, L.ffn_down_exps_nb2,
@@ -4491,7 +4491,7 @@ static bool nb_run_episode(
                         aexp_b, r_ids, moe_offsets, moe_sorted_te, moe_tiles, moe_n_tiles, max_tiles,
                         oexp_b, moe_lora_tmp, moe_lora_y,
                         m.moe_ff, m.moe_latent, m.n_expert, m.n_expert_used, m.n_expert_used, T,
-                        /*X_is_permuted=*/fast_tc, /*Y_is_permuted=*/fast_tc, stream);
+                        /*X_is_permuted=*/fast_tc, /*Y_is_permuted=*/fast_tc, stream, moe_q8_act);
                     if (fast_tc) {
                         nemochonk_moe_unperm_reduce_fwd(oexp_b, moe_inv_perm, r_w, latout_b, T, m.n_expert_used, m.moe_latent, stream);
                     } else {
