@@ -3961,6 +3961,102 @@ private:
             }
         }
 
+        // Server-wide checkpoint RAM cap + live /proc/meminfo MemAvailable floor (#1251 / #1252)
+        {
+            static const size_t env_max_ckpt_bytes = []() -> size_t {
+                int64_t mib = 2560;
+                if (const char * e = std::getenv("LLAMA_MAX_CKPT_RAM_MIB"); e && e[0]) {
+                    mib = std::max<int64_t>(0, std::atoll(e));
+                }
+                return (size_t) mib * 1024ull * 1024ull;
+            }();
+            static const int64_t env_min_avail_mib = []() -> int64_t {
+                int64_t mib = 0;
+                if (const char * e = std::getenv("LLAMA_CKPT_MIN_AVAIL_MIB"); e && e[0]) {
+                    mib = std::max<int64_t>(0, std::atoll(e));
+                }
+                return mib;
+            }();
+            auto read_mem_avail_mib = []() -> int64_t {
+#ifdef __linux__
+                std::ifstream mf("/proc/meminfo");
+                std::string k;
+                int64_t val_kb = -1;
+                std::string unit;
+                while (mf >> k >> val_kb >> unit) {
+                    if (k == "MemAvailable:") {
+                        return val_kb / 1024;
+                    }
+                }
+#endif
+                return INT64_MAX;
+            };
+            size_t total_bytes   = 0;
+            size_t max_one_bytes = 0;
+            for (const auto & s : slots) {
+                for (const auto & cp : s.prompt.checkpoints) {
+                    if (cp) {
+                        const size_t sz = cp->size();
+                        total_bytes += sz;
+                        if (sz > max_one_bytes) {
+                            max_one_bytes = sz;
+                        }
+                    }
+                }
+            }
+            const size_t est_one = max_one_bytes > 0 ? max_one_bytes : (128ull * 1024ull * 1024ull);
+            auto evict_one_global = [&](bool allow_last) -> bool {
+                server_slot * best_s = nullptr;
+                int64_t best_tok = INT64_MAX;
+                for (auto & s : slots) {
+                    if (s.prompt.checkpoints.empty()) {
+                        continue;
+                    }
+                    if (!allow_last && s.prompt.checkpoints.size() <= 1 && &s != &slot) {
+                        continue;
+                    }
+                    const int64_t nt = s.prompt.checkpoints.front()->n_tokens;
+                    if (nt < best_tok) {
+                        best_tok = nt;
+                        best_s = &s;
+                    }
+                }
+                if (!best_s) {
+                    return false;
+                }
+                auto victim = std::move(best_s->prompt.checkpoints.front());
+                const size_t vsz = victim ? victim->size() : 0;
+                best_s->prompt.checkpoints.pop_front();
+                if (total_bytes >= vsz) {
+                    total_bytes -= vsz;
+                }
+                if (!recycled_ckpt && victim && victim.use_count() == 1) {
+                    recycled_ckpt = std::const_pointer_cast<common_prompt_checkpoint>(std::move(victim));
+                }
+                return true;
+            };
+            while (env_max_ckpt_bytes > 0 && (total_bytes + (recycled_ckpt ? 0 : est_one)) > env_max_ckpt_bytes) {
+                if (!evict_one_global(false) && !evict_one_global(true)) {
+                    break;
+                }
+            }
+            if (env_min_avail_mib > 0 && !recycled_ckpt) {
+                while (read_mem_avail_mib() < env_min_avail_mib) {
+                    if (!evict_one_global(false) && !evict_one_global(true)) {
+                        break;
+                    }
+                    if (recycled_ckpt) {
+                        break;
+                    }
+                }
+                if (!recycled_ckpt && read_mem_avail_mib() < env_min_avail_mib) {
+                    SLT_WRN(slot, "skipping checkpoint allocation at n_tokens = %" PRId64 " because MemAvailable < %" PRId64 " MiB\n",
+                            n_tokens_new, env_min_avail_mib);
+                    return;
+                }
+            }
+        }
+
         auto ckpt = recycled_ckpt ? std::move(recycled_ckpt) : std::make_shared<common_prompt_checkpoint>();
         ckpt->data_spec.clear();
         auto & cur = *ckpt;
@@ -6499,6 +6595,7 @@ private:
         bool has_pre_any = false;
         bool has_warm_interactive_pre = false;
         bool has_recent_warm_sibling  = false;
+        bool has_tool_turnaround_sibling = false;
         int32_t min_pending_pre_rem   = INT32_MAX;
         int64_t total_prefill_backlog = 0;
         const int64_t t_sched_now_us  = ggml_time_us();
@@ -6534,6 +6631,10 @@ private:
         int32_t active_or_warm_slots = 0;
         int32_t min_gen_tokens       = INT32_MAX;
         iterate(slots, [&](server_slot & slot) {
+            if (!slot.is_processing() && slot.prompt.n_tokens() >= 2048 &&
+                slot.t_last_used > 0 && (t_sched_now_us - slot.t_last_used) < 3000000LL) {
+                has_tool_turnaround_sibling = true;
+            }
             if (!slot.is_processing() && slot.prompt.n_tokens() >= 4096 &&
                 slot.t_last_used > 0 && (t_sched_now_us - slot.t_last_used) < 60LL * 1000000LL) {
                 has_recent_warm_sibling = true;
@@ -7072,13 +7173,16 @@ private:
                     bool slot_is_inter = false;
                     classify_prompt_slot(slot, slot_rem_cls, slot_np_cls, slot_is_inter);
                     if (lead_slot_selected) {
-                        if (lead_slot_is_interactive != slot_is_inter || slot_np_cls > 32768 || batch.size() >= 512) {
+                        if (lead_slot_is_interactive || !slot_is_inter || slot_np_cls > 32768 || batch.size() >= 512) {
                             return;
                         }
                     } else {
                         lead_slot_selected       = true;
                         lead_slot_is_interactive = slot_is_inter;
-                        if (!has_gen_any && !defer_generating && !slot_is_inter &&
+                        if (!has_gen_any && !defer_generating && !slot_is_inter && has_tool_turnaround_sibling) {
+                            n_batch_prompt_limit = std::min<int32_t>(n_batch_prompt_limit, std::min<int32_t>(512, n_ubatch));
+                            rl_prefill_budget    = std::min<int32_t>(rl_prefill_budget,    std::min<int32_t>(512, n_ubatch));
+                        } else if (!has_gen_any && !defer_generating && !slot_is_inter &&
                             slot_np_cls > 163840 && (active_or_warm_slots > 1 || has_recent_warm_sibling)) {
                             n_batch_prompt_limit = std::min<int32_t>(n_batch_prompt_limit, std::max<int32_t>(1024, n_ubatch));
                         }
@@ -7594,7 +7698,8 @@ private:
                     }
 
                     bool has_mtmd = false;
-                    const bool is_mixed_prefill_tick = (has_gen_any || defer_generating || !generating.empty());
+                    const bool is_mixed_prefill_tick  = (has_gen_any || defer_generating || !generating.empty());
+                    const bool is_sliced_prefill_tick = is_mixed_prefill_tick || (!slot_is_inter && has_tool_turnaround_sibling);
                     bool slot_has_pending_before_mm = false;
                     for (const auto & bt : batch.tokens) {
                         if (bt.id_slot == slot.id) {
@@ -7652,7 +7757,7 @@ private:
 
                         int32_t enc_res = 0;
                         if (!slot.mbatch.contains((size_t) cur_pos0)) {
-                            const int max_mm_chunks = is_mixed_prefill_tick ? 1 : INT32_MAX;
+                            const int max_mm_chunks = is_sliced_prefill_tick ? 1 : INT32_MAX;
                             queue_tasks.yield_to_queue([&]() {
                                 std::lock_guard<std::mutex> lk(rl_mctx_mtx);
                                 enc_res = encode_mtmd_chunk(slot, slot.mbatch, (size_t) cur_pos0, max_mm_chunks);
@@ -7665,7 +7770,7 @@ private:
                             return;
                         }
 
-                        const int32_t step_cap = is_mixed_prefill_tick
+                        const int32_t step_cap = is_sliced_prefill_tick
                             ? std::min<int32_t>(n_ubatch, std::max<int32_t>(16, rl_prefill_budget))
                             : n_ubatch;
                         const int32_t n_embd_inp  = llama_model_n_embd_inp(model_tgt);
@@ -7711,7 +7816,7 @@ private:
                                 slot.mtmd_chunk_pos_end = 0;
                                 break;
                             }
-                            if (is_mixed_prefill_tick && rem_rows > (step_cap - cn)) {
+                            if (is_sliced_prefill_tick && rem_rows > (step_cap - cn)) {
                                 if (cn > 0) {
                                     break;
                                 }
@@ -7862,6 +7967,10 @@ private:
                             tick_prefill_tokens   += cn;
                             tick_prefill_slot      = &slot;
                             rl_prefill_budget      = 0;
+                            break;
+                        }
+                        if (is_sliced_prefill_tick) {
+                            rl_prefill_budget = 0;
                             break;
                         }
                     }
