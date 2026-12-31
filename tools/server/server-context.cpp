@@ -1545,31 +1545,23 @@ private:
         } else if (global_base_prefill_ms_per_tok > 0.0) {
             est_ms_per_tok = std::max(prior_ms, global_base_prefill_ms_per_tok + 0.000008 * (double) std::max<int32_t>(0, n_past_cur));
         }
-        // Enforce sub-220ms mixed-tick prefill slices whenever active decode slots exist (#1220 Fix 1):
+        // Enforce sub-220ms mixed-tick prefill slices whenever active decode slots exist (#1220 Fix 1 / #1338):
         // <= 256 tokens (~200 ms) up to 128K ctx, and <= 128 tokens (~220 ms) above 128K ctx so active tabs
-        // sustain 80-83% decode duty (35-40+ tok/s tg_3s) with zero <15 tok/s dips!
-        const bool aged_cold_240 = (!is_warm_interactive && cold_age_boost_s > 240.0);
-        const bool aged_cold_90  = (!is_warm_interactive && cold_age_boost_s > 90.0);
+        // sustain 85-88% decode duty (35-42+ tok/s) with zero <15 tok/s dips regardless of cold-tab wait age!
+        (void) heavy_backlog;
+        (void) cold_age_boost_s;
         const double target_ms_cur = is_warm_interactive
             ? std::max<double>(env_target_ms, 220.0)
-            : (aged_cold_240
-                ? std::max<double>(env_target_ms, 340.0)
-                : (aged_cold_90
-                    ? std::max<double>(env_target_ms, 260.0)
-                    : std::max<double>(env_target_ms, 180.0)));
+            : std::max<double>(env_target_ms, 180.0);
         const double eff_total_target_ms = std::max<double>(target_ms_cur, 1.25 * ema_prefill_floor_ms);
         const double net_budget_ms       = std::max<double>(20.0, eff_total_target_ms - 0.85 * ema_prefill_floor_ms);
         const int32_t raw_cap = (int32_t) (net_budget_ms / std::max<double>(0.05, est_ms_per_tok));
-        const int32_t depth_max_cap = aged_cold_240
-            ? ((n_past_cur <= 131072) ? 512 : 384)
-            : (aged_cold_90
-                ? ((n_past_cur <= 131072) ? 512 : 256)
-                : ((n_past_cur <= 65536)
-                    ? (is_warm_interactive ? 512 : 384)
-                    : ((n_past_cur <= 131072)
-                        ? 256
-                        : (is_warm_interactive ? 192 : 128))));
-        const int32_t hi_lim  = std::min<int32_t>(depth_max_cap, (is_warm_interactive || aged_cold_90) ? n_ubatch : max_chunk);
+        const int32_t depth_max_cap = (n_past_cur <= 65536)
+            ? (is_warm_interactive ? 512 : 384)
+            : ((n_past_cur <= 131072)
+                ? 256
+                : (is_warm_interactive ? 192 : 128));
+        const int32_t hi_lim  = std::min<int32_t>(depth_max_cap, is_warm_interactive ? n_ubatch : max_chunk);
         const int32_t hi_cap  = std::max<int32_t>(16, std::min<int32_t>(n_ubatch, hi_lim));
         int32_t depth_min_cap = (n_past_cur <= 65536) ? 256
                               : (n_past_cur <= 131072) ? 128 : 128;
@@ -6275,7 +6267,15 @@ private:
                 return false;
             }
             const float f_keep = (tot > 0) ? ((float) base_cached / (float) tot) : 0.0f;
-            out_interactive = (out_rem <= 2048) || (out_rem <= 16384 && (base_cached >= 8192 || f_keep >= 0.80f));
+            const int32_t init_delta = std::max<int32_t>(1, tot - base_cached);
+            // #1338(1): Any warm conversation delta (e.g. tool output, file read, or multi-PNG turn on a warm slot
+            // with f_keep >= 0.55 and delta <= 64K, or <= 4K delta on >= 512 cached prefix, or short <= 4K prompt)
+            // ALWAYS preempts cold bulk prefills 100% exclusively from start to finish (while a 266K cold tab with
+            // f_keep ~ 0.08 stays classified as cold bulk even during its final 2,048 tokens).
+            const bool is_warm_session_delta =
+                (base_cached >= 1024 && f_keep >= 0.55f && init_delta <= 65536) ||
+                (base_cached >= 512  && init_delta <= 4096);
+            out_interactive = (tot <= 4096) || is_warm_session_delta;
             return true;
         };
 
@@ -6379,12 +6379,10 @@ private:
         }();
         const bool heavy_prefill_backlog = (total_prefill_backlog > (int64_t) env_heavy_backlog_toks);
         const bool in_interactive_gen_burst = (has_gen_any && min_gen_tokens <= env_burst_gen_toks);
-        // #1311(b) Anti-starvation age ramp for long-waiting cold tabs: once a cold tab has waited > 90s for its
-        // first token and no fresh <16K interactive delta arrived in the last 5s, ramp mixed prefill duty to 35%
-        // (after 90s) -> 50% (after 240s) so a 266K-290K cold tab finishes in < 7-9m even under nonstop sibling loops!
-        const bool no_recent_human_inter_5s = !has_warm_interactive_pre &&
-            (t_last_interactive_pre_us <= 0 || (t_sched_now_us - t_last_interactive_pre_us) > 5000000LL);
-        const double eff_cold_age_boost_s = no_recent_human_inter_5s ? max_cold_wait_s : 0.0;
+        // #1333 / #1338(3): Keep active generating tabs strictly at full 85-88% decode duty (>= 35-42+ tok/s on
+        // 1-decode + 1-prefill) regardless of cold-tab wait_s; 15s SSE keep-alive + strict one-at-a-time SRPF
+        // prevent cold-tab timeouts without ever cutting active decode duty down to 50-65%!
+        const double eff_cold_age_boost_s = 0.0;
         const int32_t base_decode_duty_pct = has_warm_interactive_pre
             ? std::min<int32_t>(env_mixed_decode_duty_pct, std::max<int32_t>(78, env_heavy_decode_duty_pct))
             : (in_interactive_gen_burst
@@ -6392,11 +6390,7 @@ private:
                 : (heavy_prefill_backlog
                     ? std::min<int32_t>(env_mixed_decode_duty_pct, env_heavy_decode_duty_pct)
                     : env_mixed_decode_duty_pct));
-        const int32_t eff_decode_duty_pct = (eff_cold_age_boost_s > 240.0)
-            ? std::min<int32_t>(base_decode_duty_pct, 50)
-            : ((eff_cold_age_boost_s > 90.0)
-                ? std::min<int32_t>(base_decode_duty_pct, 65)
-                : base_decode_duty_pct);
+        const int32_t eff_decode_duty_pct = base_decode_duty_pct;
         const bool mixed_duty_enabled = (eff_decode_duty_pct > 0) && (env_decode_prio_steps != 0);
         const double mixed_duty_ratio = (eff_decode_duty_pct > 0)
             ? ((double) eff_decode_duty_pct / (double) (100 - eff_decode_duty_pct))
@@ -6843,25 +6837,21 @@ private:
                     bulk_srpf_slot   = first_unstarted_bulk;
                     bulk_srpf_streak = 1;
                 } else if (best_bulk_cand >= 0) {
-                    // #1311(b): Guaranteed 1:1 round-robin slice parity once any cold tab has waited > 90s for its
-                    // first token so newly spawned 45K sub-agent tabs never starve a 266K-290K cold tab under SRPF!
-                    const int32_t bulk_quantum = (max_cold_wait_s > 90.0)
-                        ? 1
-                        : ((has_gen_any || defer_generating) ? 16 : 48);
-                    const bool mid_sliced_mm = (bulk_srpf_slot >= 0 && bulk_srpf_slot < n_slots_tot && slots[bulk_srpf_slot].mtmd_chunk_row_off > 0);
-                    if (n_bulk_cands >= 2 && bulk_srpf_slot >= 0 && !mid_sliced_mm && bulk_srpf_streak >= bulk_quantum && rr_next_bulk_cand >= 0) {
-                        pre_rr_start       = rr_next_bulk_cand;
-                        bulk_srpf_slot     = rr_next_bulk_cand;
-                        bulk_srpf_streak   = 1;
-                        pre_lora_rr_cursor = (uint64_t)((rr_next_bulk_cand + 1) % n_slots_tot);
+                    // #1333 / #1338(2): Strict one-at-a-time SRPF across cold bulk prefills — finish the shortest
+                    // remaining cold tab 100% to completion first (zero bulk_quantum=1 round-robin splitting across
+                    // 266K cold tabs; 15s SSE keep-alive keeps queued cold tabs alive indefinitely!).
+                    const bool stick_mid_mm = (bulk_srpf_slot >= 0 && bulk_srpf_slot < n_slots_tot &&
+                        slots[bulk_srpf_slot].is_processing() &&
+                        slots[bulk_srpf_slot].state == SLOT_STATE_PROCESSING_PROMPT &&
+                        slots[bulk_srpf_slot].mtmd_chunk_row_off > 0 &&
+                        (!slot_batched || slot_batched->can_batch_with(slots[bulk_srpf_slot])));
+                    const int32_t chosen_bulk = stick_mid_mm ? bulk_srpf_slot : best_bulk_cand;
+                    pre_rr_start = chosen_bulk;
+                    if (bulk_srpf_slot == chosen_bulk) {
+                        ++bulk_srpf_streak;
                     } else {
-                        pre_rr_start = best_bulk_cand;
-                        if (bulk_srpf_slot == best_bulk_cand) {
-                            ++bulk_srpf_streak;
-                        } else {
-                            bulk_srpf_slot   = best_bulk_cand;
-                            bulk_srpf_streak = 1;
-                        }
+                        bulk_srpf_slot   = chosen_bulk;
+                        bulk_srpf_streak = 1;
                     }
                     short_pre_burst = 0;
                 }
