@@ -3560,6 +3560,103 @@ private:
             }
         }
 
+        // Server-wide checkpoint RAM cap + live /proc/meminfo MemAvailable floor (#1251 / #1252):
+        // Prevents multi-slot recurrent/GDN checkpoints from exhausting GB10 UMA headroom.
+        {
+            static const size_t env_max_ckpt_bytes = []() -> size_t {
+                int64_t mib = 2560; // default 2.5 GiB across all slots combined
+                if (const char * e = std::getenv("LLAMA_MAX_CKPT_RAM_MIB"); e && e[0]) {
+                    mib = std::max<int64_t>(0, std::atoll(e));
+                }
+                return (size_t) mib * 1024ull * 1024ull;
+            }();
+            static const int64_t env_min_avail_mib = []() -> int64_t {
+                int64_t mib = 0;
+                if (const char * e = std::getenv("LLAMA_CKPT_MIN_AVAIL_MIB"); e && e[0]) {
+                    mib = std::max<int64_t>(0, std::atoll(e));
+                }
+                return mib;
+            }();
+            auto read_mem_avail_mib = []() -> int64_t {
+#ifdef __linux__
+                std::ifstream mf("/proc/meminfo");
+                std::string k;
+                int64_t val_kb = -1;
+                std::string unit;
+                while (mf >> k >> val_kb >> unit) {
+                    if (k == "MemAvailable:") {
+                        return val_kb / 1024;
+                    }
+                }
+#endif
+                return INT64_MAX;
+            };
+            size_t total_bytes   = 0;
+            size_t max_one_bytes = 0;
+            for (const auto & s : slots) {
+                for (const auto & cp : s.prompt.checkpoints) {
+                    if (cp) {
+                        const size_t sz = cp->size();
+                        total_bytes += sz;
+                        if (sz > max_one_bytes) {
+                            max_one_bytes = sz;
+                        }
+                    }
+                }
+            }
+            const size_t est_one = max_one_bytes > 0 ? max_one_bytes : (224ull * 1024ull * 1024ull);
+            auto evict_one_global = [&](bool allow_last) -> bool {
+                server_slot * best_s = nullptr;
+                int64_t best_tok = INT64_MAX;
+                for (auto & s : slots) {
+                    if (s.prompt.checkpoints.empty()) {
+                        continue;
+                    }
+                    if (!allow_last && s.prompt.checkpoints.size() <= 1 && &s != &slot) {
+                        continue;
+                    }
+                    const int64_t nt = s.prompt.checkpoints.front()->n_tokens;
+                    if (nt < best_tok) {
+                        best_tok = nt;
+                        best_s = &s;
+                    }
+                }
+                if (!best_s) {
+                    return false;
+                }
+                auto victim = std::move(best_s->prompt.checkpoints.front());
+                const size_t vsz = victim ? victim->size() : 0;
+                best_s->prompt.checkpoints.pop_front();
+                if (total_bytes >= vsz) {
+                    total_bytes -= vsz;
+                }
+                if (!recycled_ckpt && victim && victim.use_count() == 1) {
+                    recycled_ckpt = std::const_pointer_cast<common_prompt_checkpoint>(std::move(victim));
+                }
+                return true;
+            };
+            while (env_max_ckpt_bytes > 0 && (total_bytes + (recycled_ckpt ? 0 : est_one)) > env_max_ckpt_bytes) {
+                if (!evict_one_global(false) && !evict_one_global(true)) {
+                    break;
+                }
+            }
+            if (env_min_avail_mib > 0 && !recycled_ckpt) {
+                while (read_mem_avail_mib() < env_min_avail_mib) {
+                    if (!evict_one_global(false) && !evict_one_global(true)) {
+                        break;
+                    }
+                    if (recycled_ckpt) {
+                        break;
+                    }
+                }
+                if (!recycled_ckpt && read_mem_avail_mib() < env_min_avail_mib) {
+                    SLT_WRN(slot, "skipping checkpoint allocation at n_tokens = %" PRId64 " because MemAvailable < %" PRId64 " MiB\n",
+                            n_tokens_new, env_min_avail_mib);
+                    return;
+                }
+            }
+        }
+
         auto ckpt = recycled_ckpt ? std::move(recycled_ckpt) : std::make_shared<common_prompt_checkpoint>();
         ckpt->data_spec.clear();
         auto & cur = *ckpt;
@@ -6096,6 +6193,7 @@ private:
         bool has_pre_any = false;
         bool has_warm_interactive_pre = false;
         bool has_recent_warm_sibling  = false;
+        bool has_tool_turnaround_sibling = false;
         int32_t min_pending_pre_rem   = INT32_MAX;
         int64_t total_prefill_backlog = 0;
         const int64_t t_sched_now_us  = ggml_time_us();
@@ -6131,6 +6229,10 @@ private:
         int32_t active_or_warm_slots = 0;
         int32_t min_gen_tokens       = INT32_MAX;
         iterate(slots, [&](server_slot & slot) {
+            if (!slot.is_processing() && slot.prompt.n_tokens() >= 2048 &&
+                slot.t_last_used > 0 && (t_sched_now_us - slot.t_last_used) < 3000000LL) {
+                has_tool_turnaround_sibling = true;
+            }
             if (!slot.is_processing() && slot.prompt.n_tokens() >= 4096 &&
                 slot.t_last_used > 0 && (t_sched_now_us - slot.t_last_used) < 60LL * 1000000LL) {
                 has_recent_warm_sibling = true;
@@ -6684,17 +6786,21 @@ private:
                     bool slot_is_inter = false;
                     classify_prompt_slot(slot, slot_rem_cls, slot_np_cls, slot_is_inter);
                     if (lead_slot_selected) {
-                        // NEVER co-batch a cold bulk prefill behind a warm interactive turn, or co-batch multiple
-                        // deep (>32K) cold-prefill tabs into one multi-second GPU lock (#1196 / #1203)!
-                        if (lead_slot_is_interactive != slot_is_inter || slot_np_cls > 32768 || batch.size() >= 512) {
+                        // NEVER co-batch ANY second slot behind a warm interactive turn, nor co-batch a cold bulk prefill
+                        // with an interactive turn, nor co-batch multiple deep (>32K) cold-prefill tabs (#1196 / #1260)!
+                        if (lead_slot_is_interactive || !slot_is_inter || slot_np_cls > 32768 || batch.size() >= 512) {
                             return;
                         }
                     } else {
                         lead_slot_selected       = true;
                         lead_slot_is_interactive = slot_is_inter;
-                        // When generating.empty(), run full n_batch (2048) up to 160K ctx and full n_ubatch (1024) above 160K
-                        // so idle-decode gaps achieve 100% GPU prefill roofline (850-1,000+ tok/s, #1220 Fix 1)!
-                        if (!has_gen_any && !defer_generating && !slot_is_inter &&
+                        // 3.0s tool-turnaround window (#1260): right after a warm tab finishes a tool call, cap cold bulk
+                        // prefill slices to 512 tokens (~450 ms, still ~900 tok/s!) so the returning tool turn never blocks
+                        // 3.6s behind a 2048-tok or 3,025-tok image chunk; after 3.0s, ramp straight back to full 2048!
+                        if (!has_gen_any && !defer_generating && !slot_is_inter && has_tool_turnaround_sibling) {
+                            n_batch_prompt_limit = std::min<int32_t>(n_batch_prompt_limit, std::min<int32_t>(512, n_ubatch));
+                            rl_prefill_budget    = std::min<int32_t>(rl_prefill_budget,    std::min<int32_t>(512, n_ubatch));
+                        } else if (!has_gen_any && !defer_generating && !slot_is_inter &&
                             slot_np_cls > 163840 && (active_or_warm_slots > 1 || has_recent_warm_sibling)) {
                             n_batch_prompt_limit = std::min<int32_t>(n_batch_prompt_limit, std::max<int32_t>(1024, n_ubatch));
                         }
@@ -7250,7 +7356,8 @@ private:
                     }
 
                     bool has_mtmd = false;
-                    const bool is_mixed_prefill_tick = (has_gen_any || defer_generating || !generating.empty());
+                    const bool is_mixed_prefill_tick  = (has_gen_any || defer_generating || !generating.empty());
+                    const bool is_sliced_prefill_tick = is_mixed_prefill_tick || (!slot_is_inter && has_tool_turnaround_sibling);
                     bool slot_has_pending_before_mm = false;
                     for (const auto & bt : batch.tokens) {
                         if (bt.id_slot == slot.id) {
@@ -7311,7 +7418,7 @@ private:
 
                         int32_t enc_res = 0;
                         if (!slot.mbatch.contains((size_t) cur_pos0)) {
-                            const int max_mm_chunks = is_mixed_prefill_tick ? 1 : INT32_MAX;
+                            const int max_mm_chunks = is_sliced_prefill_tick ? 1 : INT32_MAX;
                             queue_tasks.yield_to_queue([&]() {
                                 std::lock_guard<std::mutex> lk(rl_mctx_mtx);
                                 enc_res = encode_mtmd_chunk(slot, slot.mbatch, (size_t) cur_pos0, max_mm_chunks);
@@ -7324,7 +7431,7 @@ private:
                             return;
                         }
 
-                        const int32_t step_cap = is_mixed_prefill_tick
+                        const int32_t step_cap = is_sliced_prefill_tick
                             ? std::min<int32_t>(n_ubatch, std::max<int32_t>(16, rl_prefill_budget))
                             : n_ubatch;
                         const int32_t n_embd_inp  = llama_model_n_embd_inp(model_tgt);
@@ -7372,7 +7479,7 @@ private:
                             }
                             // Sub-slice large single-chunk images (e.g. 3,025-tok 1080p PNGs) into step_cap (~180 ms)
                             // slices on mixed decode+prefill ticks so active tabs never stall for 6-7.6s (#1246)!
-                            if (is_mixed_prefill_tick && rem_rows > (step_cap - cn)) {
+                            if (is_sliced_prefill_tick && rem_rows > (step_cap - cn)) {
                                 if (cn > 0) {
                                     break;
                                 }
@@ -7526,6 +7633,10 @@ private:
                             tick_prefill_tokens   += cn;
                             tick_prefill_slot      = &slot;
                             rl_prefill_budget      = 0;
+                            break;
+                        }
+                        if (is_sliced_prefill_tick) {
+                            rl_prefill_budget = 0;
                             break;
                         }
                     }
@@ -7739,14 +7850,21 @@ private:
                             }
                         }
 
-                        // Early 4K-stride checkpoints across the first 24K tokens (shared omp system+tools+skills prefix)
-                        // so sibling cold tabs inherit 4K..24K prefixes zero-copy even when user start is at ~21K (#1231b)!
-                        if (do_checkpoint && can_share_prompt && slot.prompt.n_tokens() <= 24576 &&
-                            (slot.prompt.n_tokens() % 4096 == 0) &&
+                        // Single shared system+tools+skills prefix checkpoint at 20,480 tokens (only if no slot already
+                        // holds an early >= 16K checkpoint), avoiding 6x 4K-stride 208 MiB checkpoint bloat (#1251).
+                        if (do_checkpoint && can_share_prompt && slot.prompt.n_tokens() == 20480 &&
                             (slot.task->n_tokens() - slot.prompt.n_tokens() >= 256)) {
-                            const auto pos = slot.prompt.n_tokens();
-                            const auto & checkpoints = slot.prompt.checkpoints;
-                            if (checkpoints.empty() || pos >= checkpoints.back()->n_tokens + 4096) {
+                            bool any_early = false;
+                            for (const auto & s : slots) {
+                                for (const auto & cp : s.prompt.checkpoints) {
+                                    if (cp && cp->n_tokens >= 16384 && cp->n_tokens <= 24576) {
+                                        any_early = true;
+                                        break;
+                                    }
+                                }
+                                if (any_early) break;
+                            }
+                            if (!any_early) {
                                 break;
                             }
                         }
@@ -7786,9 +7904,8 @@ private:
                         slot.prompt.checkpoints.empty() ||
                         n_tokens_start > slot.prompt.checkpoints.back()->n_tokens + params_base.checkpoint_min_step;
                     const bool due_early_prefix_ckpt =
-                        can_share_prompt && n_tokens_start > 0 && n_tokens_start <= 24576 &&
-                        (n_tokens_start % 4096 == 0) &&
-                        (slot.prompt.checkpoints.empty() || n_tokens_start >= slot.prompt.checkpoints.back()->n_tokens + 4096);
+                        can_share_prompt && n_tokens_start == 20480 &&
+                        (slot.prompt.checkpoints.empty() || n_tokens_start >= slot.prompt.checkpoints.back()->n_tokens + 8192);
                     const bool is_user_ckpt = (is_user_start && due_by_min_step && (end_pos_24 - n_tokens_start >= n_ubatch)) || due_early_prefix_ckpt;
 
                     // entire prompt has been processed

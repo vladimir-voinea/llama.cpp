@@ -3612,7 +3612,20 @@ llama_kv_cache_context::llama_kv_cache_context(
     n_kv = kv->get_size();
 
     // worst case for graph reservation, only a unified cache splits into per-sequence lists
-    n_kv_rows = kv->get_n_stream() == 1 ? n_kv : 0;
+    if (kv->get_n_stream() == 1) {
+        static const uint32_t reserve_cap = []() -> uint32_t {
+            if (const char * e = std::getenv("LLAMA_GRAPH_RESERVE_MAX_KV_ROWS"); e && e[0]) {
+                const int64_t v = std::atoll(e);
+                if (v >= 4096) {
+                    return (uint32_t) GGML_PAD(v, 256);
+                }
+            }
+            return 0;
+        }();
+        n_kv_rows = (reserve_cap > 0 && reserve_cap < n_kv) ? reserve_cap : n_kv;
+    } else {
+        n_kv_rows = 0;
+    }
 
     const uint32_t n_stream = kv->get_n_stream();
 
