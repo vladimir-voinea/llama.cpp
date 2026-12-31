@@ -8113,7 +8113,15 @@ private:
 
                         // process the last 24 tokens of the prompt separately so a single pre-assistant-tail
                         // checkpoint is created before [THINK] (eliminating the redundant 24 + n_ubatch split!).
+                        // On cold long re-prefills (<=1 checkpoint so far, e.g. mid-[THINK] hot-swap continuation),
+                        // also save a safety checkpoint > checkpoint_min_step back so stripping [THINK] on Turn 2 hits it!
+                        const int32_t cold_gdn_safety_offset = (slot.prompt.checkpoints.size() <= 1 &&
+                            params_base.n_ctx_checkpoints >= 3 && slot.task->n_tokens() >= 28672)
+                            ? std::max<int32_t>(4128, params_base.checkpoint_min_step + 64) : 0;
                         if (do_checkpoint && (params_base.n_ctx_checkpoints > 1 || slot.prompt.checkpoints.empty())) {
+                            if (cold_gdn_safety_offset > 0 && slot.task->n_tokens() == slot.prompt.n_tokens() + cold_gdn_safety_offset) {
+                                break;
+                            }
                             const int n_last = std::min(n_batch, 24);
                             if (slot.task->n_tokens() == slot.prompt.n_tokens() + n_last) {
                                 break;
@@ -8138,8 +8146,12 @@ private:
                         n_tokens_start > 0 && (
                             input_tokens[n_tokens_start - 1] == LLAMA_TOKEN_NULL ||
                             (!slot.task->rl_mm_spans.empty() && slot.task->find_rl_mm_span(n_tokens_start - 1) != nullptr));
+                    const int32_t cold_gdn_safety_ckpt_off = (slot.prompt.checkpoints.size() <= 1 &&
+                        params_base.n_ctx_checkpoints >= 3 && slot.task->n_tokens() >= 28672)
+                        ? std::max<int32_t>(4128, params_base.checkpoint_min_step + 64) : 0;
                     const bool at_ckpt_boundary =
                         rem_start == end_ckpt_24 ||
+                        (cold_gdn_safety_ckpt_off > 0 && rem_start == cold_gdn_safety_ckpt_off) ||
                         post_mtmd_tail;
 
                     const bool is_user_start = spans.is_user_start(n_tokens_start);

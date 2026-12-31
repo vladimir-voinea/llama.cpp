@@ -2951,14 +2951,15 @@ struct nemochonk_baton_state {
     // LM-head chunk buffers
     nb_buf b_lm_logits, b_lm_dlogits, b_lm_dlogits_bf16;
 
-    // Cross-episode shared-prefix PASS 1 forward state cache (up to 8,192 mask==0 tokens across g=8 episodes!)
-    bool                 pfx_valid      = false;
-    bool                 pfx_has_h_last = false;
-    uint64_t             pfx_lora_ver   = 0;
-    uint64_t             pfx_opt_step   = 0;
-    int                  pfx_leg_len    = 0;
-    int                  pfx_n_legs     = 0;
-    std::vector<int32_t> pfx_ids;
+    // Cross-episode / cross-window shared-prefix PASS 1 forward state cache (up to 65,536 mask==0 tokens, partial LCP + mm_spans!)
+    bool                  pfx_valid      = false;
+    bool                  pfx_has_h_last = false;
+    uint64_t              pfx_lora_ver   = 0;
+    uint64_t              pfx_opt_step   = 0;
+    int                   pfx_leg_len    = 0;
+    int                   pfx_n_legs     = 0;
+    std::vector<int32_t>  pfx_ids;
+    std::vector<uint64_t> pfx_leg_mm_hash;
     nb_buf b_pfx_H, b_pfx_conv, b_pfx_K, b_pfx_V, b_pfx_idx_k, b_pfx_idx_topk, b_pfx_h_last;
 
     // Detached blk.40 MTP drafter rider transient buffers
@@ -2970,7 +2971,9 @@ struct nemochonk_baton_state {
     void release_prefix_cache() {
         pfx_valid      = false;
         pfx_has_h_last = false;
+        pfx_n_legs     = 0;
         pfx_ids.clear();
+        pfx_leg_mm_hash.clear();
         b_pfx_H.release(); b_pfx_conv.release();
         b_pfx_K.release(); b_pfx_V.release();
         b_pfx_idx_k.release(); b_pfx_idx_topk.release();
@@ -4413,53 +4416,120 @@ static bool nb_run_episode(
     const int fwd_end_leg = do_backward ? last_active_leg : (n_legs - 1);
     const auto p1_wall_0 = std::chrono::steady_clock::now();
 
-    // Cross-episode shared-prefix PASS 1 cache (skips shared mask==0 prompt prefix legs across g=8 episodes!)
+    // Cross-episode & cross-continuation-window shared-prefix PASS 1 cache (#1470):
+    // Supports partial LCP leg reuse + exact mm_spans embedding content hashing up to 65,536 tokens (32 legs = ~1.72 GiB)!
     int p1_start_leg = 0;
     int p1_save_pfx_legs = 0;
+    std::vector<uint64_t> cur_pfx_mm_hashes;
     const bool allow_ep_pfx = (trunk_bwd && fast_tc && !bctx && router_id_mode == 0 && leg_len >= 256 && h_stride == 1);
     if (allow_ep_pfx) {
-        int first_mm_pos = N;
-        for (int ms = 0; ms < ep.n_mm_spans; ++ms) {
-            first_mm_pos = std::min(first_mm_pos, std::max(0, ep.mm_spans[ms].pos));
-        }
+        const int default_max_pfx_toks = want_mtp ? 32768 : 65536;
+        const int env_max_pfx_toks = std::getenv("NB_PFX_MAX_TOKENS")
+            ? std::clamp<int>(std::atoi(std::getenv("NB_PFX_MAX_TOKENS")), 0, 131072)
+            : default_max_pfx_toks;
+        auto compute_leg_mm_hash = [&](int p0, int T) -> uint64_t {
+            uint64_t h = 0ULL;
+            bool any = false;
+            auto mix64 = [&](uint64_t v) {
+                h ^= v;
+                h *= 1099511628211ULL;
+            };
+            for (int ms = 0; ms < ep.n_mm_spans; ++ms) {
+                const auto & sp = ep.mm_spans[ms];
+                const int s0 = std::max(p0, sp.pos);
+                const int s1 = std::min(p0 + T, sp.pos + sp.n_tok);
+                if (s0 < s1) {
+                    if (!any) { h = 14695981039346656037ULL; any = true; }
+                    const int cnt = s1 - s0;
+                    const int src_off = s0 - sp.pos;
+                    mix64((uint64_t)(uint32_t)(s0 - p0));
+                    mix64((uint64_t)(uint32_t)cnt);
+                    if (sp.embd_f32) {
+                        mix64(1ULL);
+                        const uint8_t * bytes = reinterpret_cast<const uint8_t *>(sp.embd_f32 + size_t(src_off) * D);
+                        const size_t nbytes = size_t(cnt) * size_t(D) * sizeof(float);
+                        size_t bi = 0;
+                        for (; bi + 8 <= nbytes; bi += 8) {
+                            uint64_t w64 = 0;
+                            std::memcpy(&w64, bytes + bi, sizeof(uint64_t));
+                            mix64(w64);
+                        }
+                        for (; bi < nbytes; ++bi) mix64(bytes[bi]);
+                    } else if (sp.embd_f16) {
+                        mix64(2ULL);
+                        const uint8_t * bytes = reinterpret_cast<const uint8_t *>(reinterpret_cast<const half *>(sp.embd_f16) + size_t(src_off) * D);
+                        const size_t nbytes = size_t(cnt) * size_t(D) * sizeof(half);
+                        size_t bi = 0;
+                        for (; bi + 8 <= nbytes; bi += 8) {
+                            uint64_t w64 = 0;
+                            std::memcpy(&w64, bytes + bi, sizeof(uint64_t));
+                            mix64(w64);
+                        }
+                        for (; bi < nbytes; ++bi) mix64(bytes[bi]);
+                    }
+                }
+            }
+            return any ? (h ? h : 1ULL) : 0ULL;
+        };
+
         int max_clean_legs = 0;
         while (max_clean_legs < last_active_leg &&
                !leg_has_active[max_clean_legs] &&
-               (leg_p0[max_clean_legs] + leg_T[max_clean_legs]) <= std::min(first_mm_pos, 8192) &&
+               (leg_p0[max_clean_legs] + leg_T[max_clean_legs]) <= env_max_pfx_toks &&
                leg_T[max_clean_legs] == leg_len) {
+            cur_pfx_mm_hashes.push_back(compute_leg_mm_hash(leg_p0[max_clean_legs], leg_T[max_clean_legs]));
             ++max_clean_legs;
         }
+        int Lh_hit = 0;
         if (st.pfx_valid &&
             (!want_mtp || (st.pfx_has_h_last && st.b_pfx_h_last.ptr != nullptr)) &&
             st.pfx_lora_ver == st.cached_lora_ver &&
             st.pfx_opt_step == st.opt_step &&
             st.pfx_leg_len == leg_len &&
             st.pfx_n_legs > 0 &&
-            st.pfx_n_legs <= max_clean_legs &&
             (int) st.pfx_ids.size() == st.pfx_n_legs * leg_len &&
-            std::equal(st.pfx_ids.begin(), st.pfx_ids.end(), ep.ids)) {
-            const int Lh = st.pfx_n_legs;
-            const int Ph = Lh * leg_len;
-            CUDA_CHECK(cudaMemcpyAsync(H_legs,    st.b_pfx_H.ptr,    size_t(Lh + 1) * n_gdp * H_one_sz    * sizeof(float), cudaMemcpyDeviceToDevice, stream));
-            CUDA_CHECK(cudaMemcpyAsync(conv_legs, st.b_pfx_conv.ptr, size_t(Lh + 1) * n_gdp * conv_one_sz * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+            (int) st.pfx_leg_mm_hash.size() == st.pfx_n_legs) {
+            const int cand_legs = std::min(st.pfx_n_legs, max_clean_legs);
+            while (Lh_hit < cand_legs &&
+                   cur_pfx_mm_hashes[Lh_hit] == st.pfx_leg_mm_hash[Lh_hit] &&
+                   std::memcmp(st.pfx_ids.data() + size_t(Lh_hit) * leg_len,
+                               ep.ids + size_t(Lh_hit) * leg_len,
+                               size_t(leg_len) * sizeof(int32_t)) == 0) {
+                ++Lh_hit;
+            }
+        }
+        if (Lh_hit > 0) {
+            const int Ph_hit   = Lh_hit * leg_len;
+            const int Ph_saved = st.pfx_n_legs * leg_len;
+            CUDA_CHECK(cudaMemcpyAsync(H_legs,    st.b_pfx_H.ptr,    size_t(Lh_hit + 1) * n_gdp * H_one_sz    * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+            CUDA_CHECK(cudaMemcpyAsync(conv_legs, st.b_pfx_conv.ptr, size_t(Lh_hit + 1) * n_gdp * conv_one_sz * sizeof(float), cudaMemcpyDeviceToDevice, stream));
             if (want_mtp && h_last_ep) {
-                CUDA_CHECK(cudaMemcpyAsync(h_last_ep, st.b_pfx_h_last.ptr, size_t(Ph) * D * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+                CUDA_CHECK(cudaMemcpyAsync(h_last_ep, st.b_pfx_h_last.ptr, size_t(Ph_hit) * D * sizeof(float), cudaMemcpyDeviceToDevice, stream));
             }
             for (int mi = 0; mi < n_mqa; ++mi) {
-                CUDA_CHECK(cudaMemcpyAsync(K_all + size_t(mi) * N * Hd, st.b_pfx_K.as<float>() + size_t(mi) * Ph * Hd, size_t(Ph) * Hd * sizeof(float), cudaMemcpyDeviceToDevice, stream));
-                CUDA_CHECK(cudaMemcpyAsync(V_all + size_t(mi) * N * Hd, st.b_pfx_V.as<float>() + size_t(mi) * Ph * Hd, size_t(Ph) * Hd * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+                CUDA_CHECK(cudaMemcpyAsync(K_all + size_t(mi) * N * Hd, st.b_pfx_K.as<float>() + size_t(mi) * Ph_saved * Hd, size_t(Ph_hit) * Hd * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+                CUDA_CHECK(cudaMemcpyAsync(V_all + size_t(mi) * N * Hd, st.b_pfx_V.as<float>() + size_t(mi) * Ph_saved * Hd, size_t(Ph_hit) * Hd * sizeof(float), cudaMemcpyDeviceToDevice, stream));
                 if (need_sparse && idx_k_all && st.b_pfx_idx_k.ptr) {
-                    CUDA_CHECK(cudaMemcpyAsync(idx_k_all + size_t(mi) * N * m.idx_head_dim, st.b_pfx_idx_k.as<float>() + size_t(mi) * Ph * m.idx_head_dim, size_t(Ph) * m.idx_head_dim * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+                    CUDA_CHECK(cudaMemcpyAsync(idx_k_all + size_t(mi) * N * m.idx_head_dim, st.b_pfx_idx_k.as<float>() + size_t(mi) * Ph_saved * m.idx_head_dim, size_t(Ph_hit) * m.idx_head_dim * sizeof(float), cudaMemcpyDeviceToDevice, stream));
                 }
                 if (need_sparse && idx_topk_all && st.b_pfx_idx_topk.ptr) {
-                    CUDA_CHECK(cudaMemcpyAsync(idx_topk_all + size_t(mi) * N * K_sp, st.b_pfx_idx_topk.as<int32_t>() + size_t(mi) * Ph * K_sp, size_t(Ph) * K_sp * sizeof(int32_t), cudaMemcpyDeviceToDevice, stream));
+                    CUDA_CHECK(cudaMemcpyAsync(idx_topk_all + size_t(mi) * N * K_sp, st.b_pfx_idx_topk.as<int32_t>() + size_t(mi) * Ph_saved * K_sp, size_t(Ph_hit) * K_sp * sizeof(int32_t), cudaMemcpyDeviceToDevice, stream));
                 }
             }
-            p1_start_leg = Lh;
-            stats.prefix_hits += Lh;
+            p1_start_leg = Lh_hit;
+            stats.prefix_hits += Lh_hit;
+            if (max_clean_legs > st.pfx_n_legs) {
+                p1_save_pfx_legs = max_clean_legs;
+            }
         } else if (max_clean_legs > 0) {
             p1_save_pfx_legs = max_clean_legs;
         }
+    }
+
+    if (trunk_bwd) {
+        fprintf(stderr, "[nb-baton] N=%d legs=%d active=%d h_stride=%d tk_ring=%d s_win=%d pfx_hit=%d save_pfx=%d uma_pool=%.2fG\n",
+                N, n_legs, n_active_legs, h_stride, eff_tk_stride, n_s_cache_legs, p1_start_leg, p1_save_pfx_legs,
+                double(total_uma_pool) / double(size_t(1) << 30));
     }
 
     const int eff_win_start = std::max(s_win_start, p1_start_leg);
@@ -4494,6 +4564,9 @@ static bool nb_run_episode(
             k_nb_rmsnorm_fwd<<<T, 256, 0, stream>>>(h_in, m.output_norm, h_last_ep + size_t(p0) * D, T, D, m.rms_eps);
         }
         if (p1_save_pfx_legs > 0 && lg == p1_save_pfx_legs - 1) {
+            if (p1_start_leg > 0) {
+                CUDA_CHECK(cudaStreamSynchronize(stream));
+            }
             const int Lh = p1_save_pfx_legs;
             const int Ph = Lh * leg_len;
             auto * pH  = st.b_pfx_H.ensure<float>(size_t(Lh + 1) * n_gdp * H_one_sz);
@@ -4520,12 +4593,15 @@ static bool nb_run_episode(
                     }
                 }
                 st.pfx_ids.assign(ep.ids, ep.ids + Ph);
+                st.pfx_leg_mm_hash.assign(cur_pfx_mm_hashes.begin(), cur_pfx_mm_hashes.begin() + Lh);
                 st.pfx_lora_ver   = st.cached_lora_ver;
                 st.pfx_opt_step   = st.opt_step;
                 st.pfx_leg_len    = leg_len;
                 st.pfx_n_legs     = Lh;
                 st.pfx_has_h_last = (pHL != nullptr);
                 st.pfx_valid      = true;
+            } else {
+                st.release_prefix_cache();
             }
         }
         if (cache_this_leg && S_final_legs) {
