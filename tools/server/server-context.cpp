@@ -6243,6 +6243,7 @@ private:
 
         bool has_gen_any = false;
         bool has_pre_any = false;
+        bool has_ready_pre_any = false;
         bool has_warm_interactive_pre = false;
         bool has_recent_warm_sibling  = false;
         bool has_tool_turnaround_sibling = false;
@@ -6301,6 +6302,11 @@ private:
             } else if (slot.task->type != SERVER_TASK_TYPE_TRANSCRIBE_RT &&
                        (slot.state == SLOT_STATE_STARTED || slot.state == SLOT_STATE_PROCESSING_PROMPT || slot.state == SLOT_STATE_PREEMPTED)) {
                 has_pre_any = true;
+                const bool blocked_on_async_mm = (slot.state == SLOT_STATE_PROCESSING_PROMPT &&
+                    slot.async_mtmd.is_inflight() && slot.async_mtmd.pos0 == slot.prompt.n_tokens());
+                if (!blocked_on_async_mm) {
+                    has_ready_pre_any = true;
+                }
                 int32_t rem = 0, np = 0;
                 bool is_inter = false;
                 if (classify_prompt_slot(slot, rem, np, is_inter)) {
@@ -6403,10 +6409,10 @@ private:
             accum_decode_ms       = 0.0;
             last_mixed_prefill_ms = 0.0;
             force_incompat_prefill_tick = false;
-        } else if (force_incompat_prefill_tick && has_pre_any && params_base.cont_batching) {
+        } else if (force_incompat_prefill_tick && has_ready_pre_any && params_base.cont_batching) {
             force_incompat_prefill_tick = false;
             defer_generating = true;
-        } else if (has_gen_any && has_pre_any && params_base.cont_batching && mixed_duty_enabled) {
+        } else if (has_gen_any && has_ready_pre_any && params_base.cont_batching && mixed_duty_enabled) {
             // Small single-pass warm tool returns (<= 512 tokens) wait <= 180 ms for instant turnaround;
             // larger multi-slice warm deltas honor the 78-82% decode duty (~900 ms) so active streaming tabs stay 35-40+ tok/s (#1220)!
             const double eff_wait_cap_ms = (has_warm_interactive_pre && min_pending_pre_rem <= 512 && short_pre_burst < 4)
@@ -6474,6 +6480,31 @@ private:
                 }
             }
 
+            // #1312(1a): If any slot in a co-batched tick (generating.size() >= 2) holds a leftover 1-tick
+            // speculative checkpoint replay (!spec_draft.empty(), e.g. from a prior c=1 k_sfx=12 burst),
+            // isolate matching-length replay slot(s) on this single tick so split_equal never splits into 2 ubatches!
+            if (spec && generating.size() >= 2) {
+                size_t replay_len = 0;
+                for (const server_slot * s_g : generating) {
+                    if (!s_g->spec_draft.empty()) {
+                        replay_len = s_g->spec_draft.size();
+                        break;
+                    }
+                }
+                if (replay_len > 0) {
+                    std::vector<server_slot *> replay_only;
+                    for (server_slot * s_g : generating) {
+                        if (s_g->spec_draft.size() == replay_len) {
+                            replay_only.push_back(s_g);
+                        }
+                    }
+                    if (!replay_only.empty()) {
+                        generating   = std::move(replay_only);
+                        slot_batched = generating.front();
+                    }
+                }
+            }
+
             if (spec && !generating.empty()) {
                 const bool adaptive_spec = params_base.speculative.adaptive_mtp_enabled();
                 const int32_t base_mtp   = std::max<int32_t>(0, params_base.speculative.draft.n_max);
@@ -6523,23 +6554,31 @@ private:
                         tick_mtp_max = (is_deep_multi && env_mtp_deep_c8 >= 0) ? env_mtp_deep_c8 : env_mtp_c8;
                         tick_sfx_max = co_prefill_this_tick ? 0 : env_sfx_c8;
                     }
-                    // When >=2 slots are co-batched in a hybrid/recurrent equal_seqs ubatch, clamp suffix length to
-                    // tick_mtp_max so suffix hits skip the MTP GPU draft pass while keeping uniform draft lengths.
+                    // When >=2 slots are co-batched in a hybrid/recurrent equal_seqs ubatch, clamp both MTP and suffix
+                    // lengths to min_slot_cap across all generating slots so every co-batched slot proposes identical k (#1312)!
                     if (n_gen_tick >= 2) {
+                        int32_t min_slot_cap = tick_mtp_max;
+                        bool any_replay = false;
+                        for (const server_slot * s_chk : generating) {
+                            if (!s_chk->spec_draft.empty()) {
+                                any_replay = true;
+                            }
+                            min_slot_cap = std::min<int32_t>(min_slot_cap, s_chk->get_n_draft_max());
+                        }
+                        tick_mtp_max = std::max<int32_t>(0, min_slot_cap);
                         if (tick_sfx_max > tick_mtp_max) {
                             tick_sfx_max = tick_mtp_max;
                         }
-                        if (tick_sfx_max != tick_mtp_max || tick_mtp_max <= 0) {
+                        if (any_replay || tick_sfx_max != tick_mtp_max || tick_mtp_max <= 0) {
                             tick_sfx_max = 0;
-                        } else {
-                            for (const server_slot * s_chk : generating) {
-                                if (!s_chk->spec_draft.empty() || s_chk->get_n_draft_max() < tick_mtp_max) {
-                                    tick_sfx_max = 0;
-                                    break;
-                                }
-                            }
                         }
                     }
+                } else if (n_gen_tick >= 2) {
+                    int32_t min_slot_cap = base_mtp;
+                    for (const server_slot * s_chk : generating) {
+                        min_slot_cap = std::min<int32_t>(min_slot_cap, s_chk->get_n_draft_max());
+                    }
+                    tick_mtp_max = std::max<int32_t>(0, min_slot_cap);
                 }
 
                 const bool needs_prompt_copy = common_speculative_needs_prompt(spec.get());
@@ -6617,6 +6656,25 @@ private:
                 });
             }
 
+            // #1312(1b): Enforce strict uniform (1 + min_drafted) verify length across all co-batched generating
+            // slots (generating.size() >= 2) so hybrid Mamba-2/GDN+DSA split_equal NEVER splits into 2x 95B ubatches!
+            if (generating.size() >= 2) {
+                size_t min_drafted = SIZE_MAX;
+                for (const server_slot * s_g : generating) {
+                    min_drafted = std::min<size_t>(min_drafted, s_g->spec_draft.size());
+                }
+                if (min_drafted < SIZE_MAX) {
+                    for (server_slot * s_g : generating) {
+                        if (s_g->spec_draft.size() > min_drafted) {
+                            s_g->spec_draft.resize(min_drafted);
+                            if (!s_g->spec_draft_q.empty()) {
+                                s_g->spec_draft_q.resize(min_drafted);
+                            }
+                        }
+                    }
+                }
+            }
+
             // make checkpoints if needed
             iterate(drafting, [&](server_slot & slot) {
                 auto & draft = slot.spec_draft;
@@ -6672,6 +6730,11 @@ private:
         if (!defer_generating) {
             enqueue_generating_slots();
             tick_had_generating = !generating.empty();
+            // #1312(2): Keep decode ticks 100% pure decode even if a new HTTP prompt request arrived mid-tick inside
+            // yield_to_queue during common_speculative_draft (prevents split_equal double-ubatch splits & CUDA Graph breaks)!
+            if (tick_had_generating && mixed_duty_enabled && env_decode_prio_steps != 0) {
+                block_prefill_this_tick = true;
+            }
         }
 
         // When generating.empty() (!has_gen_any && !defer_generating), allow full n_batch (2048) prefill roofline (#1220)!
