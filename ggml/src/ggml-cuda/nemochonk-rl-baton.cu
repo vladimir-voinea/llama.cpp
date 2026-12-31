@@ -1791,7 +1791,7 @@ static __global__ void k_nb_indexer_scores(
     const int lane   = threadIdx.x; // 0..31
     const int warp   = threadIdx.y; // 0..7
     const int tid    = warp * 32 + lane; // 0..255
-    if (t >= T) return;
+    if (t >= T || j_base > pos0 + t) return;
 
     __shared__ float sm_q[4 * 128];
     __shared__ float sm_w[4];
