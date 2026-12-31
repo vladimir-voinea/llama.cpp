@@ -8355,7 +8355,7 @@ private:
                     const int32_t end_ckpt_offset = std::min(n_batch, 24);
                     const int32_t cold_swa_safety_offset = (pure_swa_part && slot.prompt.checkpoints.empty() &&
                         params_base.n_ctx_checkpoints >= 2 && slot.task->n_tokens() >= 8192)
-                        ? 4096 : 0;
+                        ? std::max<int32_t>(4128, params_base.checkpoint_min_step + 64) : 0;
                     const int64_t end_ckpt_pos    = std::max<int64_t>(0, (int64_t) slot.task->n_tokens() - end_ckpt_offset);
                     const int64_t last_ckpt_ntok  = slot.prompt.checkpoints.empty() ? -1 : slot.prompt.checkpoints.back()->n_tokens;
                     bool has_uncheckpointed_media = has_any_mm;
