@@ -1556,11 +1556,14 @@ private:
         const double eff_total_target_ms = std::max<double>(target_ms_cur, 1.25 * ema_prefill_floor_ms);
         const double net_budget_ms       = std::max<double>(20.0, eff_total_target_ms - 0.85 * ema_prefill_floor_ms);
         const int32_t raw_cap = (int32_t) (net_budget_ms / std::max<double>(0.05, est_ms_per_tok));
-        const int32_t depth_max_cap = (n_past_cur <= 65536)
+        const int32_t base_depth_max = (n_past_cur <= 65536)
             ? (is_warm_interactive ? 512 : 384)
             : ((n_past_cur <= 131072)
                 ? 256
                 : (is_warm_interactive ? 192 : 128));
+        const int32_t depth_max_cap = (max_chunk > 512)
+            ? std::max<int32_t>(base_depth_max, max_chunk)
+            : base_depth_max;
         const int32_t hi_lim  = std::min<int32_t>(depth_max_cap, is_warm_interactive ? n_ubatch : max_chunk);
         const int32_t hi_cap  = std::max<int32_t>(16, std::min<int32_t>(n_ubatch, hi_lim));
         int32_t depth_min_cap = (n_past_cur <= 65536) ? 256
@@ -6341,9 +6344,13 @@ private:
             }
             return 82;
         }();
+        static const bool env_burst_decode_duty_explicit = []() -> bool {
+            const char * e = std::getenv("LLAMA_MIXED_BURST_DECODE_DUTY_PCT");
+            return (e && e[0]);
+        }();
         static const int32_t env_burst_decode_duty_pct = []() -> int32_t {
             if (const char * e = std::getenv("LLAMA_MIXED_BURST_DECODE_DUTY_PCT"); e && e[0]) {
-                return std::clamp<int32_t>(std::atoi(e), 20, 95);
+                return std::clamp<int32_t>(std::atoi(e), 0, 95);
             }
             return 83;
         }();
@@ -6361,9 +6368,15 @@ private:
         }();
         static const int32_t env_heavy_decode_duty_pct = []() -> int32_t {
             if (const char * e = std::getenv("LLAMA_MIXED_HEAVY_DECODE_DUTY_PCT"); e && e[0]) {
-                return std::clamp<int32_t>(std::atoi(e), 20, 90);
+                return std::clamp<int32_t>(std::atoi(e), 0, 90);
             }
             return 80;
+        }();
+        static const bool env_prefill_fifo = []() -> bool {
+            if (const char * e = std::getenv("LLAMA_PREFILL_SCHED"); e && e[0]) {
+                return (std::strcmp(e, "fifo") == 0 || std::strcmp(e, "rr") == 0);
+            }
+            return false;
         }();
         static const double env_max_decode_wait_ms = []() -> double {
             if (const char * e = std::getenv("LLAMA_MIXED_MAX_DECODE_WAIT_MS"); e && e[0]) {
@@ -6383,15 +6396,21 @@ private:
         // 1-decode + 1-prefill) regardless of cold-tab wait_s; 15s SSE keep-alive + strict one-at-a-time SRPF
         // prevent cold-tab timeouts without ever cutting active decode duty down to 50-65%!
         const double eff_cold_age_boost_s = 0.0;
-        const int32_t base_decode_duty_pct = has_warm_interactive_pre
-            ? std::min<int32_t>(env_mixed_decode_duty_pct, std::max<int32_t>(78, env_heavy_decode_duty_pct))
-            : (in_interactive_gen_burst
-                ? std::max<int32_t>(env_mixed_decode_duty_pct, env_burst_decode_duty_pct)
-                : (heavy_prefill_backlog
-                    ? std::min<int32_t>(env_mixed_decode_duty_pct, env_heavy_decode_duty_pct)
-                    : env_mixed_decode_duty_pct));
+        const int32_t eff_burst_duty_pct = env_burst_decode_duty_explicit
+            ? env_burst_decode_duty_pct
+            : ((env_mixed_decode_duty_pct < 82) ? env_mixed_decode_duty_pct : env_burst_decode_duty_pct);
+        const int32_t base_decode_duty_pct = (env_mixed_decode_duty_pct <= 0)
+            ? 0
+            : (has_warm_interactive_pre
+                ? std::min<int32_t>(env_mixed_decode_duty_pct, std::max<int32_t>(std::min<int32_t>(78, env_mixed_decode_duty_pct), env_heavy_decode_duty_pct))
+                : (in_interactive_gen_burst
+                    ? std::max<int32_t>(env_mixed_decode_duty_pct, eff_burst_duty_pct)
+                    : (heavy_prefill_backlog
+                        ? std::min<int32_t>(env_mixed_decode_duty_pct, env_heavy_decode_duty_pct)
+                        : env_mixed_decode_duty_pct)));
         const int32_t eff_decode_duty_pct = base_decode_duty_pct;
         const bool mixed_duty_enabled = (eff_decode_duty_pct > 0) && (env_decode_prio_steps != 0);
+        const bool rl_throughput_prefill = !mixed_duty_enabled || (env_mixed_decode_duty_pct <= 25) || env_prefill_fifo;
         const double mixed_duty_ratio = (eff_decode_duty_pct > 0)
             ? ((double) eff_decode_duty_pct / (double) (100 - eff_decode_duty_pct))
             : 0.0;
@@ -6782,6 +6801,11 @@ private:
                 int32_t best_bulk_rem        = INT32_MAX;
                 int32_t first_unstarted_bulk = -1;
                 int32_t rr_next_bulk_cand    = -1;
+                int32_t oldest_ready_cand    = -1;
+                int32_t oldest_ready_task_id = INT32_MAX;
+                int32_t oldest_any_cand      = -1;
+                int32_t oldest_any_task_id   = INT32_MAX;
+                int32_t mid_mm_cand          = -1;
                 int32_t n_bulk_cands         = 0;
                 bool    has_warm_donor_ready = false;
                 for (int32_t s_i = 0; s_i < n_slots_tot; ++s_i) {
@@ -6800,15 +6824,27 @@ private:
                     if (slot_batched && !slot_batched->can_batch_with(slots[cand])) {
                         continue;
                     }
+                    const bool cand_mm_inflight = slots[cand].async_mtmd.is_inflight();
+                    const int32_t cand_tid = slots[cand].task ? slots[cand].task->id : INT32_MAX;
+                    if (mid_mm_cand < 0 && slots[cand].state == SLOT_STATE_PROCESSING_PROMPT &&
+                        slots[cand].mtmd_chunk_row_off > 0 && !cand_mm_inflight) {
+                        mid_mm_cand = cand;
+                    }
+                    if (!cand_mm_inflight && cand_tid < oldest_ready_task_id) {
+                        oldest_ready_task_id = cand_tid;
+                        oldest_ready_cand    = cand;
+                    }
+                    if (cand_tid < oldest_any_task_id) {
+                        oldest_any_task_id = cand_tid;
+                        oldest_any_cand    = cand;
+                    }
                     if (is_inter) {
-                        const bool cand_mm_inflight = slots[cand].async_mtmd.is_inflight();
                         if (!cand_mm_inflight && r < best_inter_rem) {
                             best_inter_rem  = r;
                             best_inter_cand = cand;
                         }
                     } else {
                         ++n_bulk_cands;
-                        const bool cand_mm_inflight = slots[cand].async_mtmd.is_inflight();
                         if (first_unstarted_bulk < 0 && slots[cand].state == SLOT_STATE_STARTED) {
                             first_unstarted_bulk = cand;
                         }
@@ -6824,7 +6860,18 @@ private:
                         }
                     }
                 }
-                if (best_inter_cand >= 0) {
+                if (rl_throughput_prefill) {
+                    // #1455: Strict oldest-pending task.id FIFO (+ round-robin cursor tie-break) in RL throughput mode —
+                    // prevents slots 0..7 from ever cutting ahead of slots 8..23!
+                    const int32_t chosen_fifo = (mid_mm_cand >= 0) ? mid_mm_cand
+                        : ((oldest_ready_cand >= 0) ? oldest_ready_cand : oldest_any_cand);
+                    if (chosen_fifo >= 0) {
+                        pre_rr_start   = chosen_fifo;
+                        bulk_srpf_slot = chosen_fifo;
+                    }
+                    short_pre_burst  = 0;
+                    bulk_srpf_streak = 0;
+                } else if (best_inter_cand >= 0) {
                     // Warm turn deltas (<=16K delta on warm tab, or <=2K short request) ALWAYS run strictly ahead of
                     // cold (>16K remaining) bulk prefills without ever yielding back after 12 slices (#1282)!
                     pre_rr_start = best_inter_cand;
@@ -6916,22 +6963,22 @@ private:
                     int32_t slot_rem_cls = -1, slot_np_cls = 0;
                     bool slot_is_inter = false;
                     classify_prompt_slot(slot, slot_rem_cls, slot_np_cls, slot_is_inter);
-                    if (lead_slot_selected) {
+                    if (lead_slot_selected && !rl_throughput_prefill) {
                         // NEVER co-batch ANY second slot behind a warm interactive turn, nor co-batch a cold bulk prefill
                         // with an interactive turn, nor co-batch multiple deep (>32K) cold-prefill tabs (#1196 / #1260)!
                         if (lead_slot_is_interactive || !slot_is_inter || slot_np_cls > 32768 || batch.size() >= 512) {
                             return;
                         }
-                    } else {
+                    } else if (!lead_slot_selected) {
                         lead_slot_selected       = true;
                         lead_slot_is_interactive = slot_is_inter;
                         // 3.0s tool-turnaround window (#1260): right after a warm tab finishes a tool call, cap cold bulk
                         // prefill slices to 512 tokens (~450 ms, still ~900 tok/s!) so the returning tool turn never blocks
                         // 3.6s behind a 2048-tok or 3,025-tok image chunk; after 3.0s, ramp straight back to full 2048!
-                        if (!has_gen_any && !defer_generating && !slot_is_inter && has_tool_turnaround_sibling) {
+                        if (!rl_throughput_prefill && !has_gen_any && !defer_generating && !slot_is_inter && has_tool_turnaround_sibling) {
                             n_batch_prompt_limit = std::min<int32_t>(n_batch_prompt_limit, std::min<int32_t>(512, n_ubatch));
                             rl_prefill_budget    = std::min<int32_t>(rl_prefill_budget,    std::min<int32_t>(512, n_ubatch));
-                        } else if (!has_gen_any && !defer_generating && !slot_is_inter &&
+                        } else if (!rl_throughput_prefill && !has_gen_any && !defer_generating && !slot_is_inter &&
                             slot_np_cls > 163840 && (active_or_warm_slots > 1 || has_recent_warm_sibling)) {
                             n_batch_prompt_limit = std::min<int32_t>(n_batch_prompt_limit, std::max<int32_t>(1024, n_ubatch));
                         }
@@ -7385,7 +7432,7 @@ private:
                     // Size mixed-prefill slice dynamically to LLAMA_MIXED_PREFILL_TARGET_MS based on this slot's
                     // actual n_past (after checkpoint/cache reuse!) and live EMA ms/tok (#1123 Bug C).
                     // Avoid over-splitting routine small tool outputs that nearly fit in one target-ms batch!
-                    if ((defer_generating || !generating.empty()) && !mixed_budget_sized_to_slot && rl_prefill_budget > 0) {
+                    if (!rl_throughput_prefill && (defer_generating || !generating.empty()) && !mixed_budget_sized_to_slot && rl_prefill_budget > 0) {
                         mixed_budget_sized_to_slot = true;
                         const int32_t eff_n_past_slot = slot.prompt.n_tokens() + std::max<int32_t>(0, slot.mtmd_chunk_row_off);
                         const int32_t rem_all = std::max<int32_t>(0, slot.task->n_tokens() - eff_n_past_slot);
@@ -8150,8 +8197,8 @@ private:
                 pre_lora_streak = 0;
                 if (!has_pre_any) {
                     pre_lora_rr_cursor = 0;
-                } else if (last_prefilled_slot_vec_idx >= 0 && (!add_ok || batch.size() >= n_batch_prompt_limit) && n_slots_tot > 0) {
-                    // Strict round-robin prefill fairness across homogeneous same-LoRA slots (#936)
+                } else if (last_prefilled_slot_vec_idx >= 0 && (rl_throughput_prefill || !add_ok || batch.size() >= n_batch_prompt_limit || rl_prefill_budget <= 0) && n_slots_tot > 0) {
+                    // Strict round-robin prefill fairness across homogeneous same-LoRA slots (#936 / #1455)
                     pre_lora_rr_cursor = (uint64_t)((last_prefilled_slot_vec_idx + 1) % n_slots_tot);
                 }
             }
