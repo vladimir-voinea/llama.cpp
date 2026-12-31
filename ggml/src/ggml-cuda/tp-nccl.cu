@@ -90,6 +90,10 @@ bool send_all(int fd, const void * buf, size_t n) {
 
 bool recv_all(int fd, void * buf, size_t n) {
     uint8_t * p = static_cast<uint8_t *>(buf);
+#ifdef TCP_QUICKACK
+    int one = 1;
+    ::setsockopt(fd, IPPROTO_TCP, TCP_QUICKACK, &one, sizeof(one));
+#endif
     while (n > 0) {
         ssize_t r = ::recv(fd, p, n, 0);
         if (r <= 0) {
@@ -99,12 +103,18 @@ bool recv_all(int fd, void * buf, size_t n) {
         p += r;
         n -= (size_t) r;
     }
+#ifdef TCP_QUICKACK
+    ::setsockopt(fd, IPPROTO_TCP, TCP_QUICKACK, &one, sizeof(one));
+#endif
     return true;
 }
 
 void set_nodelay(int fd) {
     int one = 1;
     ::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+#ifdef TCP_QUICKACK
+    ::setsockopt(fd, IPPROTO_TCP, TCP_QUICKACK, &one, sizeof(one));
+#endif
 }
 
 bool load_nccl_symbols(tp_state & s) {

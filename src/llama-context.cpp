@@ -1,4 +1,94 @@
 #include "llama-context.h"
+#include "llama-context.h"
+#include "llama-tp-ctrl.h"
+static bool llama_tp_dump_cb(struct ggml_tensor * t, bool ask, void *);
+
+
+static bool llama_tp_dump_cb(struct ggml_tensor * t, bool ask, void *) {
+    if (ask) {
+        const char * n = t->name;
+        return n && (
+            strcmp(n, "attn_norm-0") == 0 || strcmp(n, "l_out-0") == 0 ||
+            strstr(n, "gdp_mixed0") != nullptr || strstr(n, "gdp_core0") != nullptr || strstr(n, "gdp_out0") != nullptr || strstr(n, "ffn_norm0") != nullptr || strstr(n, "ffn_out0") != nullptr || strstr(n, "attn_out3") != nullptr || strstr(n, "ffn_norm3") != nullptr || strstr(n, "ffn_out3") != nullptr || strstr(n, "attn_norm-4") != nullptr || strcmp(n, "attn_norm-1") == 0 || strcmp(n, "attn_norm-2") == 0 || strcmp(n, "attn_norm-3") == 0 || strcmp(n, "kqv_out-3") == 0 ||
+            strcmp(n, "l_out-3") == 0 || strcmp(n, "result_norm") == 0 ||
+            strcmp(n, "result_output") == 0
+        );
+    }
+    static int calls = 0;
+    if (calls < 28 && t->type == GGML_TYPE_F32 && t->ne[0] >= 4) {
+        ++calls;
+        const size_t nbytes = ggml_nbytes(t);
+        std::vector<float> buf(nbytes / 4);
+        ggml_backend_tensor_get(t, buf.data(), 0, nbytes);
+        double sq = 0.0;
+        int n_nan = 0;
+        for (float v : buf) { if (!std::isfinite(v)) ++n_nan; else sq += (double)v * v; }
+        double rms = std::sqrt(sq / std::max<size_t>(1, buf.size()));
+        fprintf(stderr, "TP_DUMP %-14s ne=[%lld,%lld] rms=%.5f nan=%d [%.4f,%.4f,%.4f,%.4f]\n",
+                t->name, (long long)t->ne[0], (long long)t->ne[1], rms, n_nan,
+                buf[0], buf[1], buf[2], buf[3]);
+    }
+    return true;
+}
+
+static inline bool llama_tp_is_master() {
+    return llama_tp_world() > 1 && llama_tp_rank() == 0;
+}
+
+static llama_memory_t g_tp_dft_mem = nullptr;
+
+static void llama_tp_send_batch(uint32_t ctx_kind, const llama_batch & b, int32_t n_embd) {
+    const int32_t nt = b.n_tokens;
+    if (nt <= 0) return;
+    if (b.embd != nullptr) {
+        // Hybrid or embedding batch -> cmd=9 preserving both token and embd entries
+        llama_tp_step_hdr hdr{0x54503430u, 9u, ctx_kind, nt, n_embd, nt, 0, 0, 0};
+        llama_tp_bcast(&hdr, sizeof(hdr));
+        std::vector<llama_pos> pos(nt, 0);
+        std::vector<llama_seq_id> sid(nt, 0);
+        std::vector<int8_t> lgt(nt, 0);
+        std::vector<llama_token> tok(nt, 0);
+        std::vector<uint8_t> flags(nt, 0);
+        std::vector<int32_t> eidx(nt, -1);
+        for (int32_t i = 0; i < nt; ++i) {
+            if (b.pos) pos[i] = b.pos[i];
+            if (b.seq_id && b.seq_id[i]) sid[i] = b.seq_id[i][0];
+            if (b.logits) lgt[i] = b.logits[i];
+            const bool is_e = (b.token == nullptr || b.token[i] < 0);
+            if (is_e) {
+                flags[i] = 1;
+                eidx[i] = i;
+            } else {
+                tok[i] = b.token[i];
+            }
+        }
+        llama_tp_bcast(pos.data(), nt * sizeof(llama_pos));
+        llama_tp_bcast(sid.data(), nt * sizeof(llama_seq_id));
+        llama_tp_bcast(lgt.data(), nt * sizeof(int8_t));
+        llama_tp_bcast(tok.data(), nt * sizeof(llama_token));
+        llama_tp_bcast(flags.data(), nt * sizeof(uint8_t));
+        llama_tp_bcast(eidx.data(), nt * sizeof(int32_t));
+        llama_tp_bcast((void *) b.embd, (size_t) nt * n_embd * sizeof(float));
+        return;
+    }
+    const bool is_tok = (b.token != nullptr);
+    llama_tp_step_hdr hdr{0x54503430u, is_tok ? 1u : 2u, ctx_kind, nt, n_embd, 0, 0, 0, 0};
+    static int _tp_log_n = 0; if (_tp_log_n < 30 && std::getenv("LLAMA_TP_TRACE")) { ++_tp_log_n; fprintf(stderr, "TP_TX cmd=%u ck=%u nt=%d s=%d sd=%d p0=%d p1=%d\n", hdr.cmd, hdr.ctx_kind, hdr.n_tokens, hdr.seq_src, hdr.seq_dst, hdr.pos0, hdr.pos1); } llama_tp_bcast(&hdr, sizeof(hdr));
+    std::vector<llama_pos> pos(nt, 0);
+    std::vector<llama_seq_id> sid(nt, 0);
+    std::vector<int8_t> lgt(nt, 0);
+    for (int32_t i = 0; i < nt; ++i) {
+        if (b.pos) pos[i] = b.pos[i];
+        if (b.seq_id && b.seq_id[i]) sid[i] = b.seq_id[i][0];
+        if (b.logits) lgt[i] = b.logits[i];
+    }
+    llama_tp_bcast(pos.data(), nt * sizeof(llama_pos));
+    llama_tp_bcast(sid.data(), nt * sizeof(llama_seq_id));
+    llama_tp_bcast(lgt.data(), nt * sizeof(int8_t));
+    if (is_tok) {
+        llama_tp_bcast((void *) b.token, nt * sizeof(llama_token));
+    }
+}
 
 #include "ggml.h"
 #include "llama-arch.h"
@@ -612,6 +702,7 @@ llama_context::llama_context(
         };
 
         memory.reset(model.create_memory(params_mem, cparams));
+    if (llama_tp_is_master() && cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP) { g_tp_dft_mem = memory.get(); }
 
         // a model whose memory keeps no layer in the file does not support it (the draft heads may have none)
         if (!cparams.kv_offload_dir.empty() && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && params.ctx_other == nullptr &&
@@ -6674,6 +6765,12 @@ bool llama_get_embeddings_nextn_rows(llama_context * ctx, int64_t row0, int64_t 
 }
 
 bool llama_set_embeddings_nextn_rows(llama_context * ctx, int64_t row0, int64_t n_rows, const float * data) {
+    if (llama_tp_is_master() && ctx && data && n_rows > 0) {
+        const int32_t ne = (int32_t) ctx->get_model().hparams.n_embd;
+        llama_tp_step_hdr hdr{0x54503430u, 8u, 0u, (int32_t) n_rows, ne, 0, 0, (int32_t) row0, 0};
+        llama_tp_bcast(&hdr, sizeof(hdr));
+        llama_tp_bcast((void *) data, (size_t) n_rows * ne * sizeof(float));
+    }
     return ctx->set_h_nextn_rows(row0, n_rows, data);
 }
 
@@ -6819,6 +6916,10 @@ int32_t llama_set_adapter_cvec(
 //
 
 void llama_memory_clear(llama_memory_t mem, bool data) {
+    if (llama_tp_is_master()) {
+        llama_tp_step_hdr hdr{0x54503430u, 5u, (mem == g_tp_dft_mem) ? 1u : 0u, 0, 0, 0, 0, data ? 1 : 0, 0};
+        static int _tp_log_n = 0; if (_tp_log_n < 30 && std::getenv("LLAMA_TP_TRACE")) { ++_tp_log_n; fprintf(stderr, "TP_TX cmd=%u ck=%u nt=%d s=%d sd=%d p0=%d p1=%d\n", hdr.cmd, hdr.ctx_kind, hdr.n_tokens, hdr.seq_src, hdr.seq_dst, hdr.pos0, hdr.pos1); } llama_tp_bcast(&hdr, sizeof(hdr));
+    }
     if (!mem) {
         return;
     }
@@ -6835,6 +6936,10 @@ bool llama_memory_seq_rm(
         return true;
     }
 
+    if (llama_tp_is_master()) {
+        llama_tp_step_hdr hdr{0x54503430u, 3u, (mem == g_tp_dft_mem) ? 1u : 0u, 0, 0, seq_id, 0, p0, p1};
+        static int _tp_log_n = 0; if (_tp_log_n < 30 && std::getenv("LLAMA_TP_TRACE")) { ++_tp_log_n; fprintf(stderr, "TP_TX cmd=%u ck=%u nt=%d s=%d sd=%d p0=%d p1=%d\n", hdr.cmd, hdr.ctx_kind, hdr.n_tokens, hdr.seq_src, hdr.seq_dst, hdr.pos0, hdr.pos1); } llama_tp_bcast(&hdr, sizeof(hdr));
+    }
     return mem->seq_rm(seq_id, p0, p1);
 }
 
@@ -6848,6 +6953,10 @@ void llama_memory_seq_cp(
         return;
     }
 
+    if (llama_tp_is_master()) {
+        llama_tp_step_hdr hdr{0x54503430u, 4u, (mem == g_tp_dft_mem) ? 1u : 0u, 0, 0, seq_id_src, seq_id_dst, p0, p1};
+        static int _tp_log_n = 0; if (_tp_log_n < 30 && std::getenv("LLAMA_TP_TRACE")) { ++_tp_log_n; fprintf(stderr, "TP_TX cmd=%u ck=%u nt=%d s=%d sd=%d p0=%d p1=%d\n", hdr.cmd, hdr.ctx_kind, hdr.n_tokens, hdr.seq_src, hdr.seq_dst, hdr.pos0, hdr.pos1); } llama_tp_bcast(&hdr, sizeof(hdr));
+    }
     mem->seq_cp(seq_id_src, seq_id_dst, p0, p1);
 }
 
@@ -7043,6 +7152,10 @@ int32_t llama_encode(
 int32_t llama_decode(
         llama_context * ctx,
           llama_batch   batch) {
+    if (llama_tp_is_master()) {
+        const uint32_t ck = (ctx->get_cparams().ctx_type == LLAMA_CONTEXT_TYPE_MTP) ? 1u : 0u;
+        llama_tp_send_batch(ck, batch, ctx->get_model().hparams.n_embd);
+    }
     const int ret = ctx->decode(batch);
     if (ret != 0 && ret != 1) {
         LLAMA_LOG_ERROR("%s: failed to decode, ret = %d\n", __func__, ret);
@@ -7120,7 +7233,90 @@ void llama_opt_epoch(
 int32_t llama_process(llama_context * ctx, llama_process_type type, llama_batch_ext * batch) {
     switch (type) {
         case LLAMA_PROCESS_TYPE_ENCODE: return ctx->encode(*batch);
-        case LLAMA_PROCESS_TYPE_DECODE: return ctx->decode(*batch);
+        case LLAMA_PROCESS_TYPE_DECODE:
+            if (llama_tp_is_master() && batch && !batch->tokens.empty()) {
+                const uint32_t ck = (ctx->get_cparams().ctx_type == LLAMA_CONTEXT_TYPE_MTP) ? 1u : 0u;
+                const int32_t nt = (int32_t) batch->tokens.size();
+                const int32_t ne = batch->n_embd > 0 ? (int32_t) batch->n_embd : (int32_t) ctx->get_model().hparams.n_embd;
+                bool any_e = false;
+                bool any_erow = false;
+                for (int32_t i = 0; i < nt; ++i) {
+                    if (batch->tokens[i].has_embd && !batch->embd.empty()) any_e = true;
+                    if ((batch->tokens[i].embd_row >= 0 || batch->tokens[i].has_embd) && batch->embd_tensor != nullptr) any_erow = true;
+                }
+                const bool has_srow = (batch->tokens[0].state_row >= 0);
+                const bool has_s = !has_srow && !batch->state.empty() && batch->tokens[0].has_state;
+                if ((any_e || any_erow) && !has_s) {
+                    const uint32_t mcmd = has_srow ? 10u : 9u;
+                    const int32_t ne_eff = (any_erow && batch->embd_tensor) ? (int32_t) batch->embd_tensor->ne[0] : ne;
+                    std::vector<llama_pos> pos(nt, 0);
+                    std::vector<llama_seq_id> sid(nt, 0);
+                    std::vector<int8_t> lgt(nt, 0);
+                    std::vector<llama_token> tok(nt, 0);
+                    std::vector<uint8_t> flags(nt, 0);
+                    std::vector<int32_t> eidx(nt, -1);
+                    std::vector<float> erow_host;
+                    int32_t n_erows = 0;
+                    if (any_erow) {
+                        const size_t row_bytes = (size_t) ne_eff * sizeof(float);
+                        for (int32_t i = 0; i < nt; ++i) {
+                            pos[i] = batch->tokens[i].pos[0];
+                            if (!batch->tokens[i].seq_ids.empty()) sid[i] = *batch->tokens[i].seq_ids.begin();
+                            lgt[i] = batch->tokens[i].output ? 1 : 0;
+                            if (batch->tokens[i].embd_row >= 0 || batch->tokens[i].has_embd) {
+                                flags[i] = 1;
+                                eidx[i] = n_erows++;
+                            } else {
+                                tok[i] = batch->tokens[i].id;
+                            }
+                        }
+                        erow_host.resize((size_t) n_erows * ne_eff);
+                        int32_t dst_r = 0;
+                        for (int32_t i = 0; i < nt; ++i) {
+                            if (batch->tokens[i].embd_row >= 0 || batch->tokens[i].has_embd) {
+                                const int32_t src_r = (batch->tokens[i].embd_row >= 0) ? (int32_t) batch->tokens[i].embd_row : dst_r;
+                                ggml_backend_tensor_get(batch->embd_tensor,
+                                        erow_host.data() + (size_t) dst_r * ne_eff,
+                                        (size_t) src_r * batch->embd_tensor->nb[1],
+                                        row_bytes);
+                                ++dst_r;
+                            }
+                        }
+                    } else {
+                        n_erows = (int32_t) (batch->embd.size() / (size_t) ne_eff);
+                        int32_t cur_e = 0;
+                        for (int32_t i = 0; i < nt; ++i) {
+                            pos[i] = batch->tokens[i].pos[0];
+                            if (!batch->tokens[i].seq_ids.empty()) sid[i] = *batch->tokens[i].seq_ids.begin();
+                            lgt[i] = batch->tokens[i].output ? 1 : 0;
+                            if (batch->tokens[i].has_embd) {
+                                flags[i] = 1;
+                                eidx[i] = cur_e++;
+                            } else {
+                                tok[i] = batch->tokens[i].id;
+                            }
+                        }
+                    }
+                    llama_tp_step_hdr hdr{0x54503430u, mcmd, ck, nt, ne_eff, n_erows, 0, 0, 0};
+                    llama_tp_bcast(&hdr, sizeof(hdr));
+                    llama_tp_bcast(pos.data(), nt * sizeof(llama_pos));
+                    llama_tp_bcast(sid.data(), nt * sizeof(llama_seq_id));
+                    llama_tp_bcast(lgt.data(), nt * sizeof(int8_t));
+                    llama_tp_bcast(tok.data(), nt * sizeof(llama_token));
+                    llama_tp_bcast(flags.data(), nt * sizeof(uint8_t));
+                    llama_tp_bcast(eidx.data(), nt * sizeof(int32_t));
+                    if (n_erows > 0) {
+                        void * eptr = any_erow ? (void *) erow_host.data() : (void *) batch->embd.data();
+                        llama_tp_bcast(eptr, (size_t) n_erows * ne_eff * sizeof(float));
+                    }
+                    if (has_srow) {
+                        std::vector<int32_t> srow(nt, -1);
+                        for (int32_t i = 0; i < nt; ++i) srow[i] = batch->tokens[i].state_row;
+                        llama_tp_bcast(srow.data(), (size_t) nt * sizeof(int32_t));
+                    }
+                }
+            }
+            return ctx->decode(*batch);
     }
     return -1;
 }
