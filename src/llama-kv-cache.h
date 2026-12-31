@@ -128,6 +128,9 @@ public:
     // the K/V of layer il are in the file-backed host buffer
     bool layer_in_file(int32_t il) const { return kv_file_layers.count(il) > 0; }
 
+    // true iff all allocated KV layers in this cache reside on `dev` (and none in host file)
+    bool all_layers_on_device(ggml_backend_dev_t dev) const;
+
     // t (or the tensor it views) is in a --kv-offload-dir file, also in a no-alloc load
     static bool tensor_in_file(const ggml_tensor * t);
 
@@ -181,6 +184,10 @@ public:
 
     std::vector<uint32_t> get_layer_ids() const;
     ggml_tensor * get_k_storage(int32_t il) const;
+    ggml_tensor * get_v_storage(int32_t il) const;
+    bool          get_v_trans() const { return v_trans; }
+    uint32_t      get_n_rot_k() const { return n_rot_k; }
+    uint32_t      get_n_rot_v() const { return n_rot_v; }
 
     const llama_kv_cells & get_cells(llama_seq_id seq_id) const;
 
@@ -458,6 +465,7 @@ public:
 
     uint32_t get_n_kv() const;
     uint32_t get_n_kv_rows() const;
+    bool     all_layers_on_device(ggml_backend_dev_t dev) const;
 
     ggml_type type_k() const;
     ggml_type type_v() const;

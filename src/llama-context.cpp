@@ -983,6 +983,16 @@ bool llama_context::sched_shareable() const {
         return false;
     }
 
+    // DFlash alternates between embd_row feature injection and noise-block token drafting every round;
+    // sharing the target's compute buffer invalidates ggml_backend_sched_can_reuse(ctx_tgt->sched) on
+    // 100% of decode rounds and prevents target CUDA graph reuse.
+    if (model.arch == LLM_ARCH_DFLASH) {
+        const char * env = getenv("LLAMA_SHARE_COMPUTE_BUFFERS");
+        if (!env || atoi(env) != 1) {
+            return false;
+        }
+    }
+
     {
         const char * env = getenv("LLAMA_SHARE_COMPUTE_BUFFERS");
         if (env && atoi(env) == 0) {
@@ -1502,7 +1512,7 @@ bool llama_context::eval_rl_target_logprobs(
 
     // Fast host path: when logits are already materialized on host, logits[j, tok] - rl_lse_buf[j]
     // is bit-identical to the GPU gather kernel with zero kernel launches or stream syncs!
-    if (logits.data != nullptr && rl_lse_buf.data != nullptr) {
+    if (logits.data != nullptr && rl_lse_buf.data != nullptr && rl_logits_on_host) {
         bool ok_host = true;
         for (int32_t q = 0; q < n_queries; ++q) {
             const int64_t j = output_resolve_row(batch_idxs[q]);
@@ -1567,7 +1577,7 @@ bool llama_context::eval_rl_target_logprobs(
         return true;
     }
 
-    if (logits.data != nullptr && rl_lse_buf.data != nullptr) {
+    if (logits.data != nullptr && rl_lse_buf.data != nullptr && rl_logits_on_host) {
         for (int32_t q = 0; q < n_queries; ++q) {
             const int64_t j = output_resolve_row(batch_idxs[q]);
             const int32_t tok = (int32_t) tgt_toks[q];
@@ -1580,6 +1590,87 @@ bool llama_context::eval_rl_target_logprobs(
         return true;
     }
     return false;
+}
+
+bool llama_context::eval_rl_gpu_sample(
+        const int32_t * batch_idxs,
+        const llama_rl_gpu_sample_req * reqs,
+        int32_t n_queries,
+        llama_rl_gpu_sample_out * outs) {
+    if (!batch_idxs || !reqs || !outs || n_queries <= 0) {
+        return false;
+    }
+    if (!rl_last_t_logits || !rl_last_logits_backend || rl_last_n_outputs <= 0) {
+        return false;
+    }
+    output_reorder();
+    const int32_t n_vocab = model.vocab.n_tokens();
+
+    std::vector<llama_rl_gpu_sample_req> dev_reqs((size_t) n_queries);
+    std::vector<float>                   dev_lses((size_t) n_queries, 0.0f);
+    std::vector<int64_t>                 host_js ((size_t) n_queries, -1);
+
+    for (int32_t q = 0; q < n_queries; ++q) {
+        const int64_t j = output_resolve_row(batch_idxs[q]);
+        if (j < 0 || (size_t) j >= rl_lse.size()) {
+            return false;
+        }
+        const int32_t dev_j   = ((size_t) j < rl_row_to_dev.size()) ? rl_row_to_dev[(size_t) j] : (int32_t) j;
+        const int32_t local_r = dev_j - rl_last_outputs_base;
+        if (local_r < 0 || local_r >= rl_last_n_outputs) {
+            return false;
+        }
+        dev_reqs[(size_t) q]         = reqs[q];
+        dev_reqs[(size_t) q].dev_row = local_r;
+        dev_lses[(size_t) q]         = rl_lse[(size_t) j];
+        host_js [(size_t) q]         = j;
+    }
+
+    using rl_sample_fn_t    = bool (*)(ggml_backend_t, const ggml_tensor *, const float *, const llama_rl_gpu_sample_req *, int, llama_rl_gpu_sample_out *);
+    using rl_copy_snap_fn_t = bool (*)(ggml_backend_t, const ggml_tensor *, int, float *, int);
+    auto * reg     = ggml_backend_dev_backend_reg(ggml_backend_get_device(rl_last_logits_backend));
+    auto fn_s      = reg ? (rl_sample_fn_t)    ggml_backend_reg_get_proc_address(reg, "ggml_cuda_rl_sample_rows")   : nullptr;
+    auto fn_cp_row = reg ? (rl_copy_snap_fn_t) ggml_backend_reg_get_proc_address(reg, "ggml_cuda_rl_copy_snap_row") : nullptr;
+
+    auto materialize_all_from_snap = [&]() -> bool {
+        if (rl_logits_on_host) return true;
+        if (!fn_cp_row || !logits.data) return false;
+        const int64_t n_out_tot = (int64_t) rl_lse.size();
+        for (int64_t r = 0; r < n_out_tot; ++r) {
+            const int32_t dev_j   = ((size_t) r < rl_row_to_dev.size()) ? rl_row_to_dev[(size_t) r] : (int32_t) r;
+            const int32_t local_r = dev_j - rl_last_outputs_base;
+            if (local_r < 0 || local_r >= rl_last_n_outputs || (r + 1) * (int64_t) n_vocab > (int64_t) logits.size) {
+                return false;
+            }
+            if (!fn_cp_row(rl_last_logits_backend, rl_last_t_logits, local_r, logits.data + r * n_vocab, n_vocab)) {
+                return false;
+            }
+        }
+        rl_logits_on_host = true;
+        return true;
+    };
+
+    if (!fn_s || !fn_s(rl_last_logits_backend, rl_last_t_logits, dev_lses.data(), dev_reqs.data(), n_queries, outs)) {
+        (void) materialize_all_from_snap();
+        return false;
+    }
+
+    // Materialize single fallback rows on host strictly from dedicated d_logits_snap (NEVER from raw
+    // rl_last_t_logits, which child speculative or subsequent ubatches may overwrite in sched's compute buffer!)
+    if (!rl_logits_on_host) {
+        for (int32_t q = 0; q < n_queries; ++q) {
+            if (outs[q].overflow != 0) {
+                const int64_t j       = host_js[(size_t) q];
+                const int32_t local_r = dev_reqs[(size_t) q].dev_row;
+                if (!logits.data || !fn_cp_row || j < 0 || (j + 1) * (int64_t) n_vocab > (int64_t) logits.size ||
+                        !fn_cp_row(rl_last_logits_backend, rl_last_t_logits, local_r, logits.data + j * n_vocab, n_vocab)) {
+                    (void) materialize_all_from_snap();
+                    return false;
+                }
+            }
+        }
+    }
+    return true;
 }
 
 float * llama_context::get_embeddings() {
@@ -2866,6 +2957,12 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             std::fill_n(rl_lse_buf.data, (size_t) rl_lse_len, 0.0f);
         }
         rl_row_to_dev.resize((size_t) rl_lse_len);
+    }
+
+    rl_logits_on_host = true;
+    if (rl_capture_lse || rl_skip_host_logits) {
+        rl_lse.assign((size_t) std::max<int64_t>(0, n_outputs_all), 0.0f);
+        rl_row_to_dev.resize((size_t) std::max<int64_t>(0, n_outputs_all));
         for (size_t k = 0; k < rl_row_to_dev.size(); ++k) rl_row_to_dev[k] = (int32_t) k;
         rl_last_t_logits       = nullptr;
         rl_last_logits_backend = nullptr;
@@ -2916,6 +3013,12 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
     do {
         const auto & ubatch = mctx->get_ubatch();
+
+        // Any subsequent ubatch reuses sched's compute buffer, invalidating raw t_logits pointers from earlier ubatches.
+        rl_last_t_logits       = nullptr;
+        rl_last_logits_backend = nullptr;
+        rl_last_outputs_base   = 0;
+        rl_last_n_outputs      = 0;
 
         // count the outputs in this ubatch
         {
@@ -2990,15 +3093,22 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         }
 
         // RL full-vocab LSE capture on GPU (runs before top-k truncation even when backend sampling is active)
-        if (rl_capture_lse && t_logits && n_outputs > 0) {
+        bool ok_gpu_lse_this_ubatch  = false;
+        bool has_gpu_snap_this_ubatch = false;
+        if ((rl_capture_lse || rl_skip_host_logits) && t_logits && n_outputs > 0) {
             ggml_backend_t backend_res = ggml_backend_sched_get_tensor_backend(sched.get(), t_logits);
             GGML_ASSERT(backend_res != nullptr);
-            using rl_lse_fn_t = bool (*)(ggml_backend_t, const ggml_tensor *, int, float *, const int32_t *, float *);
-            auto * reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend_res));
-            auto fn_lse = reg ? (rl_lse_fn_t) ggml_backend_reg_get_proc_address(reg, "ggml_cuda_rl_full_vocab_lse") : nullptr;
+            using rl_lse_fn_t  = bool (*)(ggml_backend_t, const ggml_tensor *, int, float *, const int32_t *, float *);
+            using rl_snap_fn_t = bool (*)(ggml_backend_t, const ggml_tensor *, int);
+            auto * reg   = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend_res));
+            auto fn_lse  = reg ? (rl_lse_fn_t)  ggml_backend_reg_get_proc_address(reg, "ggml_cuda_rl_full_vocab_lse")  : nullptr;
+            auto fn_snap = reg ? (rl_snap_fn_t) ggml_backend_reg_get_proc_address(reg, "ggml_cuda_rl_has_logits_snap") : nullptr;
             bool ok_lse = false;
             if (fn_lse && rl_lse_buf.data) {
                 ok_lse = fn_lse(backend_res, t_logits, (int) n_outputs, rl_lse_buf.data + n_outputs_prev, nullptr, nullptr);
+            }
+            if (ok_lse && fn_snap) {
+                has_gpu_snap_this_ubatch = fn_snap(backend_res, t_logits, (int) n_outputs);
             }
             if (!ok_lse) {
                 // CPU fallback
@@ -3014,14 +3124,21 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                     }
                 }
             }
+            ok_gpu_lse_this_ubatch = ok_lse;
             rl_last_t_logits       = t_logits;
             rl_last_logits_backend = backend_res;
             rl_last_outputs_base   = (int32_t) n_outputs_prev;
             rl_last_n_outputs      = (int32_t) n_outputs;
         }
 
-        // extract logits
-        if (logits.data && t_logits && n_outputs > 0 && (needs_raw_logits(ubatch, sampling.samplers) || (rl_capture_lse && n_outputs_all > n_outputs))) {
+        // extract logits (skip 51+ MB PCIe D2H ONLY when this decode() has a single ubatch AND d_logits_snap holds all outputs!)
+        const bool is_single_ubatch = (n_tokens_all == (uint32_t) ubatch.n_tokens);
+        const bool skip_d2h_logits  = rl_skip_host_logits && is_single_ubatch && ok_gpu_lse_this_ubatch && has_gpu_snap_this_ubatch &&
+                                      (n_outputs_all == n_outputs) && sampling.samplers.empty();
+        if (skip_d2h_logits) {
+            rl_logits_on_host = false;
+        } else if (logits.data && t_logits && n_outputs > 0 && (needs_raw_logits(ubatch, sampling.samplers) || rl_capture_lse || rl_skip_host_logits)) {
+            rl_logits_on_host = true;
             ggml_backend_t backend_res = ggml_backend_sched_get_tensor_backend(sched.get(), t_logits);
             GGML_ASSERT(backend_res != nullptr);
             GGML_ASSERT(logits.data != nullptr);
@@ -3440,7 +3557,7 @@ void llama_context::output_reorder() {
         const uint64_t i0 = output_swaps[s].i0;
         const uint64_t i1 = output_swaps[s].i1;
 
-        if (logits.size > 0) {
+        if (logits.size > 0 && rl_logits_on_host) {
             for (uint64_t k = 0; k < n_vocab; k++) {
                 std::swap(logits.data[i0*n_vocab + k], logits.data[i1*n_vocab + k]);
             }
@@ -5466,6 +5583,25 @@ bool llama_eval_rl_target_logprobs(
     return ctx->eval_rl_target_logprobs(batch_idxs, tgt_toks, n_queries, lp_out);
 }
 
+void llama_set_rl_skip_host_logits(struct llama_context * ctx, bool enable) {
+    if (ctx) ctx->set_rl_skip_host_logits(enable);
+}
+
+bool llama_get_rl_skip_host_logits(const struct llama_context * ctx) {
+    return ctx ? ctx->get_rl_skip_host_logits() : false;
+}
+
+bool llama_eval_rl_gpu_sample(
+        struct llama_context * ctx,
+        const int32_t * batch_idxs,
+        const llama_rl_gpu_sample_req * reqs,
+        int32_t n_queries,
+        llama_rl_gpu_sample_out * outs) {
+    if (!ctx) return false;
+    ctx->synchronize();
+    return ctx->eval_rl_gpu_sample(batch_idxs, reqs, n_queries, outs);
+}
+
 // ===========================================================================
 // M3: Native C++/CUDA 52-Layer Baton-Chunked RL Backward Bridge
 // ===========================================================================
@@ -5510,6 +5646,10 @@ struct vb_model_desc {
     uint64_t lora_version;
     const vb_layer_desc * layers;
     int global_kv_q4_1;
+    // Must match volta_baton_model_desc in ggml/src/ggml-cuda/volta-rl-baton.cuh
+    const void * const * fwd_k_cache_q4_1;
+    const void * const * fwd_v_cache_q4_1;
+    int fwd_kv_max_tokens;
 };
 } // namespace
 
@@ -6134,6 +6274,11 @@ bool llama_context::rl_baton_step(
         return false;
     }
     mdesc.global_kv_q4_1 = (params_mem.type_k == GGML_TYPE_Q4_1 && params_mem.type_v == GGML_TYPE_Q4_1) ? 1 : 0;
+    if (mdesc.global_kv_q4_1 && rl_fwd_k_cache_q4_1 && rl_fwd_v_cache_q4_1 && rl_fwd_kv_max_tokens > 0) {
+        mdesc.fwd_k_cache_q4_1  = rl_fwd_k_cache_q4_1;
+        mdesc.fwd_v_cache_q4_1  = rl_fwd_v_cache_q4_1;
+        mdesc.fwd_kv_max_tokens = rl_fwd_kv_max_tokens;
+    }
 
     const bool ok = fn_step(backend, &mdesc, episodes, n_episodes, cfg, out);
     if (ok && cfg && cfg->do_step && !out->found_inf && active_lora) {
@@ -6385,6 +6530,15 @@ bool llama_rl_baton_step_with_mtp(
     return ctx_tgt->rl_baton_step(episodes, n_episodes, cfg, out, ctx_dft, mtp_cfg, mtp_out);
 }
 
+void llama_rl_baton_set_fwd_kv_cache(
+        struct llama_context * ctx,
+        const void * const * fwd_k_cache_q4_1,
+        const void * const * fwd_v_cache_q4_1,
+        int32_t fwd_kv_max_tokens) {
+    if (!ctx) return;
+    ctx->set_rl_fwd_kv_cache(fwd_k_cache_q4_1, fwd_v_cache_q4_1, fwd_kv_max_tokens);
+}
+
 bool llama_rl_baton_fd_check(
         struct llama_context * ctx,
         const struct llama_rl_baton_episode * ep,
@@ -6426,6 +6580,15 @@ void llama_context::suspend_for_rl_baton() {
     rl_last_n_outputs      = 0;
     sched.reset();
     memory.reset();
+    for (auto & b : backends) {
+        ggml_backend_dev_t dev = ggml_backend_get_device(b.get());
+        if (dev && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU) {
+            auto * reg = ggml_backend_dev_backend_reg(dev);
+            using rl_rel_fn_t = void (*)(ggml_backend_t);
+            auto fn_rel = reg ? (rl_rel_fn_t) ggml_backend_reg_get_proc_address(reg, "ggml_cuda_rl_release_lse_scratch") : nullptr;
+            if (fn_rel) fn_rel(b.get());
+        }
+    }
 }
 
 void llama_context::resume_after_rl_baton() {
@@ -6442,6 +6605,18 @@ void llama_context::resume_after_rl_baton() {
     }
     if (!memory) {
         params_mem.mem_other = llama_get_memory(cparams.ctx_other);
+    }
+
+    for (auto & b : backends) {
+        ggml_backend_dev_t dev = ggml_backend_get_device(b.get());
+        if (dev && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU) {
+            auto * reg = ggml_backend_dev_backend_reg(dev);
+            using rl_rel_fn_t = void (*)(ggml_backend_t);
+            auto fn_rel = reg ? (rl_rel_fn_t) ggml_backend_reg_get_proc_address(reg, "ggml_cuda_volta_rl_baton_release_vram") : nullptr;
+            if (fn_rel) fn_rel(b.get());
+        }
+    }
+    if (!memory) {
         memory.reset(model.create_memory(params_mem, cparams));
     }
     if (!sched) {

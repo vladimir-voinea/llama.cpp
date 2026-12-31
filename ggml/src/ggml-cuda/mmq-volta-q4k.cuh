@@ -51,6 +51,11 @@ void ggml_cuda_volta_q4k_reset_b16_cache(int device);
 
 void ggml_cuda_volta_q4k_invalidate_b16_ptr(int device, const void * dst_data);
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+const half * ggml_cuda_volta_q4k_lookup_small_b16(int device, const void * src1_tensor, const void * src1_data, int N, int K);
+const half * ggml_cuda_volta_q4k_lookup_b16(int device, cudaStream_t stream, const void * src1_tensor, const void * src1_data, int N, int K);
+#endif
+
 bool ggml_cuda_volta_bf16_is_f16(const void * ptr);
 
 bool ggml_cuda_volta_bf16_ensure_f16(const ggml_tensor * src0, int cc, cudaStream_t stream);

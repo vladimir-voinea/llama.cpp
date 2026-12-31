@@ -75,6 +75,12 @@ struct volta_baton_model_desc {
     uint64_t lora_version;
     const volta_baton_layer_desc * layers; // array of length n_layer
     int global_kv_q4_1;                    // 1 -> Meta-native Split Q4_1 Global + F16 SWA KV (STE backward!)
+    // Optional forward-pass Q4_1 KV cache device pointers (global layers only).
+    // Caller must guarantee exact identity cell mapping [0, fwd_kv_max_tokens) and matching
+    // ids/mm_spans/lora_version/rotation (n_rot_k=128, n_rot_v=64, !v_trans, Q4_1 row stride).
+    const void * const * fwd_k_cache_q4_1; // [n_layer] device pointers (nullable)
+    const void * const * fwd_v_cache_q4_1; // [n_layer] device pointers (nullable)
+    int fwd_kv_max_tokens;                 // valid contiguous token count in fwd cache
 };
 
 struct volta_baton_mm_span {
@@ -170,3 +176,5 @@ bool ggml_cuda_volta_rl_baton_copy_grad(
     float        * dst_host_f32,
     int64_t        numel,
     double       * out_loss_scale);
+
+void ggml_cuda_volta_rl_baton_release_vram(ggml_backend_t backend);

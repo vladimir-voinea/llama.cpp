@@ -6570,7 +6570,7 @@ private:
             }
 
             if (spec && !generating.empty()) {
-                const bool adaptive_spec = params_base.speculative.adaptive_mtp_enabled();
+                const bool adaptive_spec = params_base.speculative.adaptive_spec_enabled();
                 const int32_t base_mtp   = std::max<int32_t>(0, params_base.speculative.draft.n_max);
                 static const int32_t env_mtp_c1 = common_params_speculative::env_int_clamped("LLAMA_SPEC_MTP_C1", std::min<int32_t>(base_mtp, 2), 0, 8);
                 static const int32_t env_mtp_c2 = common_params_speculative::env_int_clamped("LLAMA_SPEC_MTP_C2", std::min<int32_t>(base_mtp, 2), 0, 8);

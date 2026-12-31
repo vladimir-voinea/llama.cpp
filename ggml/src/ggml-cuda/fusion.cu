@@ -3282,10 +3282,11 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                     && ggml_is_contiguous(res_t) && ggml_is_contiguous(ad)
                     && !ggml_cuda_tensors_overlap(ad, mm->src[0])
                     && !ggml_cuda_tensors_overlap(ad, mm->src[1])) {
+                const int cc_lora = ggml_cuda_info().devices[cuda_ctx->device].cc;
                 if (mm_op == GGML_OP_MUL_MAT
                         && mm->src[0]->ne[2] == 1 && mm->src[0]->ne[3] == 1
                         && mm->src[1]->ne[2] == 1 && mm->src[1]->ne[3] == 1
-                        && mm->src[1]->ne[1] <= 64) {
+                        && (mm->src[1]->ne[1] <= 64 || (cc_lora >= GGML_CUDA_CC_AMPERE && mm->src[1]->ne[1] <= 2048))) {
                     nemochonk_fast_dense_lora_b_scale_add(
                         reinterpret_cast<const half *>(mm->src[0]->data),
                         reinterpret_cast<const float *>(mm->src[1]->data),

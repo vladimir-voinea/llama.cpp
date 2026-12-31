@@ -3,7 +3,9 @@
 #include <algorithm>
 #include <atomic>
 #include <cstring>
+#include <mma.h>
 #include <mutex>
+#include <type_traits>
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
 #define VOLTA_FA_SM70 1
@@ -11,41 +13,13 @@
 #define VOLTA_FA_SM70 0
 #endif
 
-#if VOLTA_FA_SM70
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#define VOLTA_FA_SM80 1
+#else
+#define VOLTA_FA_SM80 0
+#endif
 
-__device__ __forceinline__ int fa_r_in_warp(int lane) {
-    return (((lane & 15) >> 2) * 8) + ((lane >> 4) * 4) + (lane & 3);
-}
-
-__device__ __forceinline__ void fa_mma_m8n8k4_k8(float d[8], const half2 a[4], const half2 b[4]) {
-    const int * ai = reinterpret_cast<const int *>(a);
-    const int * bi = reinterpret_cast<const int *>(b);
-    asm volatile(
-        "mma.sync.aligned.m8n8k4.row.col.f32.f16.f16.f32 "
-        "{%0,%1,%2,%3,%4,%5,%6,%7}, {%8,%9}, {%10,%11}, {%0,%1,%2,%3,%4,%5,%6,%7};\n"
-        "mma.sync.aligned.m8n8k4.row.col.f32.f16.f16.f32 "
-        "{%0,%1,%2,%3,%4,%5,%6,%7}, {%12,%13}, {%14,%15}, {%0,%1,%2,%3,%4,%5,%6,%7};\n"
-        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]),
-          "+f"(d[4]), "+f"(d[5]), "+f"(d[6]), "+f"(d[7])
-        : "r"(ai[0]), "r"(ai[1]), "r"(bi[0]), "r"(bi[1]),
-          "r"(ai[2]), "r"(ai[3]), "r"(bi[2]), "r"(bi[3]));
-}
-
-// Volta sm_70 native row.row HMMA.884 (A[32, 8] row-major @ B[8, 8] row-major -> C[32, 8])
-// Zero transpose needed for P@V, dS@K, P^T@dO, dS^T@Q!
-__device__ __forceinline__ void fa_mma_m8n8k4_rr_k8(float d[8], const half2 a[4], const half2 b[4]) {
-    const int * ai = reinterpret_cast<const int *>(a);
-    const int * bi = reinterpret_cast<const int *>(b);
-    asm volatile(
-        "mma.sync.aligned.m8n8k4.row.row.f32.f16.f16.f32 "
-        "{%0,%1,%2,%3,%4,%5,%6,%7}, {%8,%9}, {%10,%11}, {%0,%1,%2,%3,%4,%5,%6,%7};\n"
-        "mma.sync.aligned.m8n8k4.row.row.f32.f16.f16.f32 "
-        "{%0,%1,%2,%3,%4,%5,%6,%7}, {%12,%13}, {%14,%15}, {%0,%1,%2,%3,%4,%5,%6,%7};\n"
-        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]),
-          "+f"(d[4]), "+f"(d[5]), "+f"(d[6]), "+f"(d[7])
-        : "r"(ai[0]), "r"(ai[1]), "r"(bi[0]), "r"(bi[1]),
-          "r"(ai[2]), "r"(ai[3]), "r"(bi[2]), "r"(bi[3]));
-}
+#if VOLTA_FA_SM70 || VOLTA_FA_SM80
 
 // Generic cooperative loader for [N_R, 128] -> smem[N_R][68] half2 across N_THR threads
 template <typename SrcT, int N_R, int N_THR>
@@ -119,6 +93,44 @@ __device__ __forceinline__ void fa_load_32x128_q4_1_to_h2(
     }
 }
 
+#endif // VOLTA_FA_SM70 || VOLTA_FA_SM80
+
+#if VOLTA_FA_SM70
+
+__device__ __forceinline__ int fa_r_in_warp(int lane) {
+    return (((lane & 15) >> 2) * 8) + ((lane >> 4) * 4) + (lane & 3);
+}
+
+__device__ __forceinline__ void fa_mma_m8n8k4_k8(float d[8], const half2 a[4], const half2 b[4]) {
+    const int * ai = reinterpret_cast<const int *>(a);
+    const int * bi = reinterpret_cast<const int *>(b);
+    asm volatile(
+        "mma.sync.aligned.m8n8k4.row.col.f32.f16.f16.f32 "
+        "{%0,%1,%2,%3,%4,%5,%6,%7}, {%8,%9}, {%10,%11}, {%0,%1,%2,%3,%4,%5,%6,%7};\n"
+        "mma.sync.aligned.m8n8k4.row.col.f32.f16.f16.f32 "
+        "{%0,%1,%2,%3,%4,%5,%6,%7}, {%12,%13}, {%14,%15}, {%0,%1,%2,%3,%4,%5,%6,%7};\n"
+        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]),
+          "+f"(d[4]), "+f"(d[5]), "+f"(d[6]), "+f"(d[7])
+        : "r"(ai[0]), "r"(ai[1]), "r"(bi[0]), "r"(bi[1]),
+          "r"(ai[2]), "r"(ai[3]), "r"(bi[2]), "r"(bi[3]));
+}
+
+// Volta sm_70 native row.row HMMA.884 (A[32, 8] row-major @ B[8, 8] row-major -> C[32, 8])
+// Zero transpose needed for P@V, dS@K, P^T@dO, dS^T@Q!
+__device__ __forceinline__ void fa_mma_m8n8k4_rr_k8(float d[8], const half2 a[4], const half2 b[4]) {
+    const int * ai = reinterpret_cast<const int *>(a);
+    const int * bi = reinterpret_cast<const int *>(b);
+    asm volatile(
+        "mma.sync.aligned.m8n8k4.row.row.f32.f16.f16.f32 "
+        "{%0,%1,%2,%3,%4,%5,%6,%7}, {%8,%9}, {%10,%11}, {%0,%1,%2,%3,%4,%5,%6,%7};\n"
+        "mma.sync.aligned.m8n8k4.row.row.f32.f16.f16.f32 "
+        "{%0,%1,%2,%3,%4,%5,%6,%7}, {%12,%13}, {%14,%15}, {%0,%1,%2,%3,%4,%5,%6,%7};\n"
+        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]),
+          "+f"(d[4]), "+f"(d[5]), "+f"(d[6]), "+f"(d[7])
+        : "r"(ai[0]), "r"(ai[1]), "r"(bi[0]), "r"(bi[1]),
+          "r"(ai[2]), "r"(ai[3]), "r"(bi[2]), "r"(bi[3]));
+}
+
 // Transpose src[32][68] -> dst[128][20] across N_THR threads (128 or 256!)
 template <int N_THR>
 __device__ __forceinline__ void fa_transpose_32x128_to_128x32(
@@ -161,7 +173,7 @@ __device__ __forceinline__ void fa_transpose_32x128_to_128x32(
 // 1. Forward Flash Attention (F16 or Q4_1 KV) with exact LSE save
 //    BQ=32, BK=32, Hd=128, 4 warps = 128 threads, occ=2, 0 spills
 // ---------------------------------------------------------------------------
-template <bool IS_Q4_1>
+template <bool IS_Q4_1, bool FP16_VKQ = false>
 __global__ void __launch_bounds__(128, 2)
 volta_fattn_fwd_lse_kernel(
     const half * __restrict__ Q,
@@ -275,13 +287,15 @@ volta_fattn_fwd_lse_kernel(
         fa_transpose_32x128_to_128x32<128>(sK, sVt, tid);
         __syncthreads();
 
-        const float a_even = sAlpha[i_base];
-        const float a_odd  = sAlpha[i_base + 2];
+        const float a_even = FP16_VKQ ? __half2float(__float2half_rn(sAlpha[i_base]))     : sAlpha[i_base];
+        const float a_odd  = FP16_VKQ ? __half2float(__float2half_rn(sAlpha[i_base + 2])) : sAlpha[i_base + 2];
         #pragma unroll
         for (int j = 0; j < 4; ++j)
             #pragma unroll
-            for (int l = 0; l < 8; ++l)
-                o_acc[j][l] *= (l & 2) ? a_odd : a_even;
+            for (int l = 0; l < 8; ++l) {
+                const float v = o_acc[j][l] * ((l & 2) ? a_odd : a_even);
+                o_acc[j][l] = FP16_VKQ ? __half2float(__float2half_rn(v)) : v;
+            }
 
         #pragma unroll
         for (int ks = 0; ks < 4; ++ks) {
@@ -292,6 +306,12 @@ volta_fattn_fwd_lse_kernel(
                 half2 b[4];
                 *reinterpret_cast<uint4 *>(b) = *reinterpret_cast<const uint4 *>(&sVt[warp * 32 + j * 8 + b_row_lane][ks * 4]);
                 fa_mma_m8n8k4_k8(o_acc[j], a, b);
+                if constexpr (FP16_VKQ) {
+                    #pragma unroll
+                    for (int l = 0; l < 8; ++l) {
+                        o_acc[j][l] = __half2float(__float2half_rn(o_acc[j][l]));
+                    }
+                }
             }
         }
         __syncthreads();
@@ -315,8 +335,180 @@ volta_fattn_fwd_lse_kernel(
             }
         }
     }
+#elif VOLTA_FA_SM80
+    // Ampere / Hopper / Blackwell (sm_80..sm_121) Tensor-Core WMMA <16,16,16> FlashAttention forward!
+    // BQ=32, BK=32, Hd=128, 4 warps = 128 threads, 41.8 KB SMEM (occ=2!), O(log N) lazy O-rescale!
+    using namespace nvcuda;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int q_block = blockIdx.x * 32;
+    const int h = blockIdx.y;
+    if (h >= H || q_block >= T) return;
+
+    const int h_kv = h / (H / H_kv);
+    const int q_min_pos = s_pos + q_block;
+    const int q_max_pos = s_pos + min(T - 1, q_block + 31);
+    const int kv_start  = (window > 0) ? max(0, q_min_pos - window + 1) : 0;
+    const int kv_end    = min(L_kv, q_max_pos + 1);
+
+    // WMMA load/store_matrix_sync require 256-bit (32 B) aligned tile pointers!
+    __shared__ __align__(32) half2 sQ[32][68];
+    __shared__ __align__(32) half2 sKV[32][68];
+    __shared__ __align__(32) float sO[32][132];
+    __shared__ __align__(32) float sS[32][36];
+    __shared__ __align__(32) half  sP[32][40];
+    __shared__ float sM[32];
+    __shared__ float sL[32];
+    __shared__ float sAlpha[32];
+    __shared__ int   sNeedRescale;
+
+    fa_load_Rx128_to_h2<half, 32, 128>(sQ, Q, q_block, T, h, H, tid);
+    if (tid < 32) {
+        sM[tid] = -1.0e30f;
+        sL[tid] = 0.0f;
+        sAlpha[tid] = 1.0f;
+    }
+    __syncthreads();
+
+    const half * Q_h  = reinterpret_cast<const half *>(&sQ[0][0]);
+    const half * KV_h = reinterpret_cast<const half *>(&sKV[0][0]);
+    const int w_q = warp >> 1; // 0..1 (rows 0..15 or 16..31)
+    const int w_k = warp & 1;  // 0..1 (cols 0..15 or 16..31 for S; d 0..63 or 64..127 for O)
+
+    wmma::fragment<wmma::accumulator, 16, 16, 16, float> o_frag[4];
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) wmma::fill_fragment(o_frag[j], 0.0f);
+
+    const int r_row = tid >> 2;        // 0..31
+    const int c_sub = (tid & 3) * 8;   // 0, 8, 16, 24
+
+    for (int kv_base = kv_start; kv_base < kv_end; kv_base += 32) {
+        if constexpr (IS_Q4_1) {
+            fa_load_32x128_q4_1_to_h2<128>(sKV, reinterpret_cast<const volta_block_q4_1 *>(K_cache), kv_base, kv_end, h_kv, H_kv, tid);
+        } else {
+            fa_load_Rx128_to_h2<half, 32, 128>(sKV, reinterpret_cast<const half *>(K_cache), kv_base, kv_end, h_kv, H_kv, tid);
+        }
+        if (tid == 0) sNeedRescale = 0;
+        __syncthreads();
+
+        // 1. S[16,16] = Q[w_q*16..+15, 0..127] @ K[w_k*16..+15, 0..127]^T
+        wmma::fragment<wmma::accumulator, 16, 16, 16, float> s_frag;
+        wmma::fill_fragment(s_frag, 0.0f);
+        #pragma unroll
+        for (int d0 = 0; d0 < 128; d0 += 16) {
+            wmma::fragment<wmma::matrix_a, 16, 16, 16, half, wmma::row_major> a_f;
+            wmma::fragment<wmma::matrix_b, 16, 16, 16, half, wmma::col_major> b_f;
+            wmma::load_matrix_sync(a_f, Q_h  + (w_q * 16) * 136 + d0, 136);
+            wmma::load_matrix_sync(b_f, KV_h + (w_k * 16) * 136 + d0, 136);
+            wmma::mma_sync(s_frag, a_f, b_f, s_frag);
+        }
+        wmma::store_matrix_sync(&sS[w_q * 16][w_k * 16], s_frag, 36, wmma::mem_row_major);
+        __syncthreads();
+
+        // 2. Exact FP32 online softmax (4 lanes per Q-row, 8 K-cols per lane) + load V into sKV!
+        const int qr = q_block + r_row;
+        const int qpos = s_pos + qr;
+        float sc[8];
+        float local_m = -1.0e30f;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int kpos = kv_base + c_sub + j;
+            const bool valid = (qr < T) && (kpos < kv_end) && (kpos <= qpos) && (window == 0 || (qpos - kpos) < window);
+            const float v = valid ? (sS[r_row][c_sub + j] * scale) : -1.0e30f;
+            sc[j] = v;
+            if (v > local_m) local_m = v;
+        }
+        local_m = fmaxf(local_m, __shfl_xor_sync(0xFFFFFFFFu, local_m, 1));
+        local_m = fmaxf(local_m, __shfl_xor_sync(0xFFFFFFFFu, local_m, 2));
+
+        const float m_prev = sM[r_row];
+        const float m_new  = fmaxf(m_prev, local_m);
+        const bool has_any = (m_new > -1.0e20f);
+        const float alpha  = (m_prev > -1.0e20f) ? expf(m_prev - m_new) : 0.0f;
+
+        float local_l = 0.0f;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const float p = (has_any && sc[j] > -1.0e20f) ? expf(sc[j] - m_new) : 0.0f;
+            sP[r_row][c_sub + j] = __float2half_rn(p);
+            local_l += p;
+        }
+        local_l += __shfl_xor_sync(0xFFFFFFFFu, local_l, 1);
+        local_l += __shfl_xor_sync(0xFFFFFFFFu, local_l, 2);
+        __syncwarp(); // all 4 quad lanes have read sM[r_row] before lane 0 overwrites it
+
+        if ((tid & 3) == 0) {
+            sM[r_row] = m_new;
+            sL[r_row] = sL[r_row] * alpha + local_l;
+            sAlpha[r_row] = alpha;
+            if (m_prev > -1.0e20f && m_new > m_prev) sNeedRescale = 1;
+        }
+
+        // Load V tile into sKV (sS is no longer needed; sKV is free after S matmul!)
+        if constexpr (IS_Q4_1) {
+            fa_load_32x128_q4_1_to_h2<128>(sKV, reinterpret_cast<const volta_block_q4_1 *>(V_cache), kv_base, kv_end, h_kv, H_kv, tid);
+        } else {
+            fa_load_Rx128_to_h2<half, 32, 128>(sKV, reinterpret_cast<const half *>(V_cache), kv_base, kv_end, h_kv, H_kv, tid);
+        }
+        __syncthreads();
+
+        // 3. Lazy O-rescale (triggered only O(log N) times across 65K context!)
+        if (sNeedRescale) {
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                wmma::store_matrix_sync(&sO[w_q * 16][w_k * 64 + j * 16], o_frag[j], 132, wmma::mem_row_major);
+            }
+            __syncthreads();
+            for (int idx = tid; idx < 32 * 128; idx += 128) {
+                const int r = idx >> 7;
+                const int d = idx & 127;
+                sO[r][d] *= sAlpha[r];
+            }
+            __syncthreads();
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                wmma::load_matrix_sync(o_frag[j], &sO[w_q * 16][w_k * 64 + j * 16], 132, wmma::mem_row_major);
+            }
+        }
+
+        // 4. O[w_q*16..+15, w_k*64..+63] += P[w_q*16..+15, 0..31] @ V[0..31, w_k*64..+63]
+        #pragma unroll
+        for (int k0 = 0; k0 < 32; k0 += 16) {
+            wmma::fragment<wmma::matrix_a, 16, 16, 16, half, wmma::row_major> p_f;
+            wmma::load_matrix_sync(p_f, &sP[w_q * 16][k0], 40);
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                wmma::fragment<wmma::matrix_b, 16, 16, 16, half, wmma::row_major> v_f;
+                wmma::load_matrix_sync(v_f, KV_h + k0 * 136 + (w_k * 64 + j * 16), 136);
+                wmma::mma_sync(o_frag[j], p_f, v_f, o_frag[j]);
+            }
+        }
+        __syncthreads();
+    }
+
+    // Store O and LSE
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        wmma::store_matrix_sync(&sO[w_q * 16][w_k * 64 + j * 16], o_frag[j], 132, wmma::mem_row_major);
+    }
+    __syncthreads();
+    if (tid < 32) {
+        const int qr = q_block + tid;
+        if (qr < T) {
+            LSE[(int64_t)h * T + qr] = (sL[tid] > 0.0f) ? (sM[tid] + logf(sL[tid])) : -INFINITY;
+        }
+    }
+    for (int idx = tid; idx < 32 * 128; idx += 128) {
+        const int r = idx >> 7;
+        const int d = idx & 127;
+        const int qr = q_block + r;
+        if (qr < T) {
+            const float inv_l = (sL[r] > 0.0f) ? (1.0f / sL[r]) : 0.0f;
+            O[((int64_t)qr * H + h) * 128 + d] = sO[r][d] * inv_l;
+        }
+    }
 #else
-    // Portable exact FP32/FP16 FlashAttention forward (works on sm_75, sm_80, sm_90, sm_120, sm_121!)
+    // Portable exact FP32/FP16 FlashAttention forward (works on sm_75!)
     // 128 threads = 4 warps per block; each warp handles 8 query rows; lane 0..31 holds 4 Hd=128 elems.
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
@@ -614,8 +806,138 @@ volta_fattn_bwd_dq_v3_kernel(
             }
         }
     }
+#elif VOLTA_FA_SM80
+    // Ampere / Hopper / Blackwell (sm_80..sm_121) Tensor-Core WMMA <16,16,16> FlashAttention bwd dQ!
+    // BQ=32, BK=32, Hd=128, 4 warps = 128 threads, 46.8 KB SMEM (occ=2!), supports F16 & on-the-fly Q4_1!
+    using namespace nvcuda;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int q_block = blockIdx.x * 32;
+    const int h = blockIdx.y;
+    if (h >= H || q_block >= T) return;
+
+    const int h_kv = h / (H / H_kv);
+    const int q_min_pos = s_pos + q_block;
+    const int q_max_pos = s_pos + min(T - 1, q_block + 31);
+    const int kv_start  = (window > 0) ? max(0, q_min_pos - window + 1) : 0;
+    const int kv_end    = min(L_kv, q_max_pos + 1);
+
+    union dq_smem_u {
+        struct {
+            half2 sQ[32][68];
+            half2 sDO[32][68];
+            half2 sK[32][68];
+            half2 sV[32][68];
+            float sS[32][36];
+            float sDP[32][36];
+            half  sDS[32][40];
+        } t;
+        float sOut[32][132];
+    };
+    __shared__ __align__(32) dq_smem_u sm;
+    __shared__ float sLSE[32];
+    __shared__ float sD[32];
+
+    fa_load_Rx128_to_h2<half,  32, 128>(sm.t.sQ,  Q,  q_block, T, h, H, tid);
+    fa_load_Rx128_to_h2<float, 32, 128>(sm.t.sDO, dO, q_block, T, h, H, tid);
+    if (tid < 32) {
+        const int qr = q_block + tid;
+        sLSE[tid] = (qr < T) ? LSE[(int64_t)h * T + qr] : 0.0f;
+        sD[tid]   = (qr < T) ? D[(int64_t)h * T + qr]   : 0.0f;
+    }
+    __syncthreads();
+
+    const half * Q_h  = reinterpret_cast<const half *>(&sm.t.sQ[0][0]);
+    const half * DO_h = reinterpret_cast<const half *>(&sm.t.sDO[0][0]);
+    const half * K_h  = reinterpret_cast<const half *>(&sm.t.sK[0][0]);
+    const half * V_h  = reinterpret_cast<const half *>(&sm.t.sV[0][0]);
+    const int w_q = warp >> 1;
+    const int w_k = warp & 1;
+
+    wmma::fragment<wmma::accumulator, 16, 16, 16, float> dq_frag[4];
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) wmma::fill_fragment(dq_frag[j], 0.0f);
+
+    const int r_row = tid >> 2;
+    const int c_sub = (tid & 3) * 8;
+
+    for (int kv_base = kv_start; kv_base < kv_end; kv_base += 32) {
+        if constexpr (IS_Q4_1) {
+            fa_load_32x128_q4_1_to_h2<128>(sm.t.sK, reinterpret_cast<const volta_block_q4_1 *>(K_cache), kv_base, kv_end, h_kv, H_kv, tid);
+            fa_load_32x128_q4_1_to_h2<128>(sm.t.sV, reinterpret_cast<const volta_block_q4_1 *>(V_cache), kv_base, kv_end, h_kv, H_kv, tid);
+        } else {
+            fa_load_Rx128_to_h2<half, 32, 128>(sm.t.sK, reinterpret_cast<const half *>(K_cache), kv_base, kv_end, h_kv, H_kv, tid);
+            fa_load_Rx128_to_h2<half, 32, 128>(sm.t.sV, reinterpret_cast<const half *>(V_cache), kv_base, kv_end, h_kv, H_kv, tid);
+        }
+        __syncthreads();
+
+        // S = Q @ K^T and dP = dO @ V^T
+        wmma::fragment<wmma::accumulator, 16, 16, 16, float> s_f, dp_f;
+        wmma::fill_fragment(s_f, 0.0f);
+        wmma::fill_fragment(dp_f, 0.0f);
+        #pragma unroll
+        for (int d0 = 0; d0 < 128; d0 += 16) {
+            wmma::fragment<wmma::matrix_a, 16, 16, 16, half, wmma::row_major> qa_f, doa_f;
+            wmma::fragment<wmma::matrix_b, 16, 16, 16, half, wmma::col_major> kb_f, vb_f;
+            wmma::load_matrix_sync(qa_f,  Q_h  + (w_q * 16) * 136 + d0, 136);
+            wmma::load_matrix_sync(kb_f,  K_h  + (w_k * 16) * 136 + d0, 136);
+            wmma::mma_sync(s_f, qa_f, kb_f, s_f);
+            wmma::load_matrix_sync(doa_f, DO_h + (w_q * 16) * 136 + d0, 136);
+            wmma::load_matrix_sync(vb_f,  V_h  + (w_k * 16) * 136 + d0, 136);
+            wmma::mma_sync(dp_f, doa_f, vb_f, dp_f);
+        }
+        wmma::store_matrix_sync(&sm.t.sS[w_q * 16][w_k * 16],  s_f,  36, wmma::mem_row_major);
+        wmma::store_matrix_sync(&sm.t.sDP[w_q * 16][w_k * 16], dp_f, 36, wmma::mem_row_major);
+        __syncthreads();
+
+        // Compute dS[32, 32] in FP32 -> half
+        const int qr = q_block + r_row;
+        const int qpos = s_pos + qr;
+        const float lse_v = sLSE[r_row];
+        const float d_v   = sD[r_row];
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int kpos = kv_base + c_sub + j;
+            const bool valid = (qr < T) && (kpos < kv_end) && (kpos <= qpos) && (window == 0 || (qpos - kpos) < window);
+            float ds = 0.0f;
+            if (valid) {
+                const float p = expf(sm.t.sS[r_row][c_sub + j] * scale - lse_v);
+                ds = p * (sm.t.sDP[r_row][c_sub + j] - d_v) * scale;
+            }
+            sm.t.sDS[r_row][c_sub + j] = __float2half_rn(ds);
+        }
+        __syncthreads();
+
+        // dQ += dS @ K
+        #pragma unroll
+        for (int k0 = 0; k0 < 32; k0 += 16) {
+            wmma::fragment<wmma::matrix_a, 16, 16, 16, half, wmma::row_major> ds_f;
+            wmma::load_matrix_sync(ds_f, &sm.t.sDS[w_q * 16][k0], 40);
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                wmma::fragment<wmma::matrix_b, 16, 16, 16, half, wmma::row_major> k_f;
+                wmma::load_matrix_sync(k_f, K_h + k0 * 136 + (w_k * 64 + j * 16), 136);
+                wmma::mma_sync(dq_frag[j], ds_f, k_f, dq_frag[j]);
+            }
+        }
+        __syncthreads();
+    }
+
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        wmma::store_matrix_sync(&sm.sOut[w_q * 16][w_k * 64 + j * 16], dq_frag[j], 132, wmma::mem_row_major);
+    }
+    __syncthreads();
+    for (int idx = tid; idx < 32 * 128; idx += 128) {
+        const int r = idx >> 7;
+        const int d = idx & 127;
+        const int qr = q_block + r;
+        if (qr < T) {
+            dQ[((int64_t)qr * H + h) * 128 + d] = sm.sOut[r][d];
+        }
+    }
 #else
-    // Portable exact FP32 FlashAttention backward dQ (sm_75..sm_121, supports F16 & on-the-fly Q4_1!)
+    // Portable exact FP32 FlashAttention backward dQ (sm_75!)
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
     const int lane = tid & 31;
@@ -907,8 +1229,172 @@ volta_fattn_bwd_dkv_leg_kernel(
             }
         }
     }
+#elif VOLTA_FA_SM80
+    // Ampere / Hopper / Blackwell (sm_80..sm_121) Tensor-Core WMMA <16,16,16> FlashAttention bwd dK/dV!
+    // BK=32, BQ=32, Hd=128, 4 warps = 128 threads, 44.3 KB SMEM (occ=2!)
+    using namespace nvcuda;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int k_block = blockIdx.x * 32;
+    const int h_kv = blockIdx.y;
+    const int split_id = blockIdx.z;
+    if (h_kv >= H_kv || k_block >= T) return;
+
+    const int gqa = H / H_kv;
+    const int h_per_split = (gqa + gqa_splits - 1) / gqa_splits;
+    const int h0 = h_kv * gqa + split_id * h_per_split;
+    const int h1 = min(h_kv * gqa + gqa, h0 + h_per_split);
+
+    union dkv_smem_u {
+        struct {
+            half2 sK[32][68];
+            half2 sV[32][68];
+            half2 sQ[32][68];
+            half2 sDO[32][68];
+            union {
+                struct { float sST[32][36]; float sDPT[32][36]; } f;
+                struct { half  sPT[32][40]; half  sDST[32][40]; } h;
+            } u;
+        } t;
+        float sOut[32][132];
+    };
+    __shared__ __align__(32) dkv_smem_u sm;
+    __shared__ float sLSE[32];
+    __shared__ float sD[32];
+
+    fa_load_Rx128_to_h2<half, 32, 128>(sm.t.sK, K_leg, k_block, T, h_kv, H_kv, tid);
+    fa_load_Rx128_to_h2<half, 32, 128>(sm.t.sV, V_leg, k_block, T, h_kv, H_kv, tid);
+    __syncthreads();
+
+    const half * K_h  = reinterpret_cast<const half *>(&sm.t.sK[0][0]);
+    const half * V_h  = reinterpret_cast<const half *>(&sm.t.sV[0][0]);
+    const half * Q_h  = reinterpret_cast<const half *>(&sm.t.sQ[0][0]);
+    const half * DO_h = reinterpret_cast<const half *>(&sm.t.sDO[0][0]);
+    const int w_k = warp >> 1;
+    const int w_q = warp & 1;
+
+    wmma::fragment<wmma::accumulator, 16, 16, 16, float> dk_frag[4], dv_frag[4];
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        wmma::fill_fragment(dk_frag[j], 0.0f);
+        wmma::fill_fragment(dv_frag[j], 0.0f);
+    }
+
+    const int q_start = k_block;
+    const int q_end   = (window > 0) ? min(T, k_block + 31 + window) : T;
+    const int r_row   = tid >> 2;
+    const int c_sub   = (tid & 3) * 8;
+
+    for (int h = h0; h < h1; ++h) {
+        for (int qb = q_start; qb < q_end; qb += 32) {
+            fa_load_Rx128_to_h2<half,  32, 128>(sm.t.sQ,  Q,  qb, q_end, h, H, tid);
+            fa_load_Rx128_to_h2<float, 32, 128>(sm.t.sDO, dO, qb, q_end, h, H, tid);
+            if (tid < 32) {
+                const int qr = qb + tid;
+                sLSE[tid] = (qr < q_end) ? LSE[(int64_t)h * T + qr] : 0.0f;
+                sD[tid]   = (qr < q_end) ? D[(int64_t)h * T + qr]   : 0.0f;
+            }
+            __syncthreads();
+
+            // S^T = K @ Q^T and dP^T = V @ dO^T
+            wmma::fragment<wmma::accumulator, 16, 16, 16, float> st_f, dpt_f;
+            wmma::fill_fragment(st_f, 0.0f);
+            wmma::fill_fragment(dpt_f, 0.0f);
+            #pragma unroll
+            for (int d0 = 0; d0 < 128; d0 += 16) {
+                wmma::fragment<wmma::matrix_a, 16, 16, 16, half, wmma::row_major> ka_f, va_f;
+                wmma::fragment<wmma::matrix_b, 16, 16, 16, half, wmma::col_major> qb_f, dob_f;
+                wmma::load_matrix_sync(ka_f,  K_h  + (w_k * 16) * 136 + d0, 136);
+                wmma::load_matrix_sync(qb_f,  Q_h  + (w_q * 16) * 136 + d0, 136);
+                wmma::mma_sync(st_f, ka_f, qb_f, st_f);
+                wmma::load_matrix_sync(va_f,  V_h  + (w_k * 16) * 136 + d0, 136);
+                wmma::load_matrix_sync(dob_f, DO_h + (w_q * 16) * 136 + d0, 136);
+                wmma::mma_sync(dpt_f, va_f, dob_f, dpt_f);
+            }
+            wmma::store_matrix_sync(&sm.t.u.f.sST[w_k * 16][w_q * 16],  st_f,  36, wmma::mem_row_major);
+            wmma::store_matrix_sync(&sm.t.u.f.sDPT[w_k * 16][w_q * 16], dpt_f, 36, wmma::mem_row_major);
+            __syncthreads();
+
+            // Read sST & sDPT into registers, sync, then write sPT & sDST into aliased u.h
+            const int kr = k_block + r_row;
+            const int kpos = s_pos + kr;
+            half p_reg[8], ds_reg[8];
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const int qr = qb + c_sub + j;
+                const int qpos = s_pos + qr;
+                const bool valid = (kr < T) && (qr < q_end) && (kpos <= qpos) && (window == 0 || (qpos - kpos) < window);
+                float pv = 0.0f, dsv = 0.0f;
+                if (valid) {
+                    pv  = expf(sm.t.u.f.sST[r_row][c_sub + j] * scale - sLSE[c_sub + j]);
+                    dsv = pv * (sm.t.u.f.sDPT[r_row][c_sub + j] - sD[c_sub + j]) * scale;
+                }
+                p_reg[j]  = __float2half_rn(pv);
+                ds_reg[j] = __float2half_rn(dsv);
+            }
+            __syncthreads();
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                sm.t.u.h.sPT[r_row][c_sub + j]  = p_reg[j];
+                sm.t.u.h.sDST[r_row][c_sub + j] = ds_reg[j];
+            }
+            __syncthreads();
+
+            // dV += P^T @ dO and dK += dS^T @ Q
+            #pragma unroll
+            for (int q0 = 0; q0 < 32; q0 += 16) {
+                wmma::fragment<wmma::matrix_a, 16, 16, 16, half, wmma::row_major> pt_f, dst_f;
+                wmma::load_matrix_sync(pt_f,  &sm.t.u.h.sPT[w_k * 16][q0],  40);
+                wmma::load_matrix_sync(dst_f, &sm.t.u.h.sDST[w_k * 16][q0], 40);
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    wmma::fragment<wmma::matrix_b, 16, 16, 16, half, wmma::row_major> do_f, q_f;
+                    wmma::load_matrix_sync(do_f, DO_h + q0 * 136 + (w_q * 64 + j * 16), 136);
+                    wmma::mma_sync(dv_frag[j], pt_f, do_f, dv_frag[j]);
+                    wmma::load_matrix_sync(q_f,  Q_h  + q0 * 136 + (w_q * 64 + j * 16), 136);
+                    wmma::mma_sync(dk_frag[j], dst_f, q_f, dk_frag[j]);
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    // Store dK_leg via aliased sm.sOut
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        wmma::store_matrix_sync(&sm.sOut[w_k * 16][w_q * 64 + j * 16], dk_frag[j], 132, wmma::mem_row_major);
+    }
+    __syncthreads();
+    for (int idx = tid; idx < 32 * 128; idx += 128) {
+        const int r = idx >> 7;
+        const int d = idx & 127;
+        const int kr = k_block + r;
+        if (kr < T) {
+            const int64_t off = ((int64_t)kr * H_kv + h_kv) * 128 + d;
+            if (gqa_splits == 1) dK_leg[off] = sm.sOut[r][d];
+            else atomicAdd(&dK_leg[off], sm.sOut[r][d]);
+        }
+    }
+    __syncthreads();
+
+    // Store dV_leg via aliased sm.sOut
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        wmma::store_matrix_sync(&sm.sOut[w_k * 16][w_q * 64 + j * 16], dv_frag[j], 132, wmma::mem_row_major);
+    }
+    __syncthreads();
+    for (int idx = tid; idx < 32 * 128; idx += 128) {
+        const int r = idx >> 7;
+        const int d = idx & 127;
+        const int kr = k_block + r;
+        if (kr < T) {
+            const int64_t off = ((int64_t)kr * H_kv + h_kv) * 128 + d;
+            if (gqa_splits == 1) dV_leg[off] = sm.sOut[r][d];
+            else atomicAdd(&dV_leg[off], sm.sOut[r][d]);
+        }
+    }
 #else
-    // Portable exact FP32 FlashAttention backward dK_leg, dV_leg (sm_75..sm_121!)
+    // Portable exact FP32 FlashAttention backward dK_leg, dV_leg (sm_75!)
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
     const int lane = tid & 31;
@@ -1106,36 +1592,58 @@ static void set_fattn_smem_carveout() {
     auto set_c = [](auto fn) {
         cudaFuncSetAttribute(fn, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
     };
-    set_c(volta_fattn_fwd_lse_kernel<false>);
-    set_c(volta_fattn_fwd_lse_kernel<true>);
+    set_c(volta_fattn_fwd_lse_kernel<false, false>);
+    set_c(volta_fattn_fwd_lse_kernel<false, true>);
+    set_c(volta_fattn_fwd_lse_kernel<true, false>);
+    set_c(volta_fattn_fwd_lse_kernel<true, true>);
     set_c(volta_fattn_bwd_dq_v3_kernel<false>);
     set_c(volta_fattn_bwd_dq_v3_kernel<true>);
     set_c(volta_fattn_bwd_dkv_leg_kernel);
     done.store(true, std::memory_order_release);
 }
 
+static inline bool volta_fa_fp16_vkq_enabled(bool req) {
+    if (!req) return false;
+    static int en = -1;
+    if (en < 0) {
+        const char * e = std::getenv("VOLTA_FA_FP16_VKQ");
+        en = (e && e[0] == '0') ? 0 : 1;
+    }
+    return en != 0;
+}
+
 void volta_fattn_f16_fwd_lse(
     const half * Q, const half * K_cache, const half * V_cache,
     float * O, float * LSE, int T, int L_kv, int s_pos,
-    int H, int H_kv, int window, float scale, cudaStream_t stream)
+    int H, int H_kv, int window, float scale, cudaStream_t stream, bool fp16_vkq)
 {
     if (T <= 0 || H <= 0) return;
     set_fattn_smem_carveout();
     dim3 grid((T + 31) / 32, H, 1);
-    volta_fattn_fwd_lse_kernel<false><<<grid, 128, 0, stream>>>(
-        Q, K_cache, V_cache, O, LSE, T, L_kv, s_pos, H, H_kv, window, scale);
+    if (volta_fa_fp16_vkq_enabled(fp16_vkq)) {
+        volta_fattn_fwd_lse_kernel<false, true><<<grid, 128, 0, stream>>>(
+            Q, K_cache, V_cache, O, LSE, T, L_kv, s_pos, H, H_kv, window, scale);
+    } else {
+        volta_fattn_fwd_lse_kernel<false, false><<<grid, 128, 0, stream>>>(
+            Q, K_cache, V_cache, O, LSE, T, L_kv, s_pos, H, H_kv, window, scale);
+    }
 }
 
 void volta_fattn_q4_1_fwd_lse(
     const half * Q, const volta_block_q4_1 * K_cache, const volta_block_q4_1 * V_cache,
     float * O, float * LSE, int T, int L_kv, int s_pos,
-    int H, int H_kv, int window, float scale, cudaStream_t stream)
+    int H, int H_kv, int window, float scale, cudaStream_t stream, bool fp16_vkq)
 {
     if (T <= 0 || H <= 0) return;
     set_fattn_smem_carveout();
     dim3 grid((T + 31) / 32, H, 1);
-    volta_fattn_fwd_lse_kernel<true><<<grid, 128, 0, stream>>>(
-        Q, K_cache, V_cache, O, LSE, T, L_kv, s_pos, H, H_kv, window, scale);
+    if (volta_fa_fp16_vkq_enabled(fp16_vkq)) {
+        volta_fattn_fwd_lse_kernel<true, true><<<grid, 128, 0, stream>>>(
+            Q, K_cache, V_cache, O, LSE, T, L_kv, s_pos, H, H_kv, window, scale);
+    } else {
+        volta_fattn_fwd_lse_kernel<true, false><<<grid, 128, 0, stream>>>(
+            Q, K_cache, V_cache, O, LSE, T, L_kv, s_pos, H, H_kv, window, scale);
+    }
 }
 
 void volta_fattn_bwd_prep_d(

@@ -4379,3 +4379,52 @@ void llama_perf_sampler_reset(struct llama_sampler * chain) {
     ctx->t_sample_us = 0;
     ctx->n_sample    = 0;
 }
+
+static llama_sampler_dist * llama_sampler_find_dist_ctx(struct llama_sampler * smpl) {
+    if (!smpl) {
+        return nullptr;
+    }
+    if (smpl->iface == &llama_sampler_dist_i) {
+        return (llama_sampler_dist *) smpl->ctx;
+    }
+    if (smpl->iface == &llama_sampler_chain_i) {
+        auto * chain = (llama_sampler_chain *) smpl->ctx;
+        for (auto it = chain->samplers.rbegin(); it != chain->samplers.rend(); ++it) {
+            if (it->ptr && it->ptr->iface == &llama_sampler_dist_i) {
+                return (llama_sampler_dist *) it->ptr->ctx;
+            }
+        }
+    }
+    return nullptr;
+}
+
+bool llama_sampler_dist_peek_uniforms(const struct llama_sampler * chain_or_dist, int32_t n, double * out_u) {
+    const auto * sctx = llama_sampler_find_dist_ctx(const_cast<struct llama_sampler *>(chain_or_dist));
+    if (!sctx) {
+        return false;
+    }
+    if (n <= 0) {
+        return true;
+    }
+    if (!out_u) {
+        return false;
+    }
+    std::mt19937 rng_copy = sctx->rng;
+    std::uniform_real_distribution<double> dist(0.0f, 1.0f);
+    for (int32_t i = 0; i < n; ++i) {
+        out_u[i] = dist(rng_copy);
+    }
+    return true;
+}
+
+bool llama_sampler_dist_advance(struct llama_sampler * chain_or_dist, int32_t n) {
+    auto * sctx = llama_sampler_find_dist_ctx(chain_or_dist);
+    if (!sctx) {
+        return false;
+    }
+    std::uniform_real_distribution<double> dist(0.0f, 1.0f);
+    for (int32_t i = 0; i < n; ++i) {
+        (void) dist(sctx->rng);
+    }
+    return true;
+}

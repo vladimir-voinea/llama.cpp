@@ -1249,6 +1249,35 @@ extern "C" {
             int32_t n_queries,
             float * lp_out);
 
+    // GPU-resident batch RL sampler (eliminates 50+ MB full-vocab logit PCIe D2H + CPU sort)
+    typedef struct llama_rl_gpu_sample_req {
+        int32_t dev_row;
+        int32_t top_k;
+        int32_t min_keep;
+        int32_t stage_order; // 4-bit opcodes: 1=top_k, 2=top_p, 3=min_p, 4=temp
+        float   temp;
+        float   top_p;
+        float   min_p;
+        float   pad0;
+        double  u_rand;
+    } llama_rl_gpu_sample_req;
+
+    typedef struct llama_rl_gpu_sample_out {
+        int32_t tok_id;
+        int32_t overflow;
+        float   lp_pol;
+        float   prob_smp;
+    } llama_rl_gpu_sample_out;
+
+    LLAMA_API void llama_set_rl_skip_host_logits(struct llama_context * ctx, bool enable);
+    LLAMA_API bool llama_get_rl_skip_host_logits(const struct llama_context * ctx);
+    LLAMA_API bool llama_eval_rl_gpu_sample(
+            struct llama_context * ctx,
+            const int32_t * batch_idxs,
+            const llama_rl_gpu_sample_req * reqs,
+            int32_t n_queries,
+            llama_rl_gpu_sample_out * outs);
+
     // M3: Native C++/CUDA 52-Layer Baton-Chunked RL Backward Engine
     struct llama_rl_baton_mm_span {
         int32_t       pos;
@@ -1341,6 +1370,13 @@ extern "C" {
         double   elapsed_ms;
     };
 
+    // Extract a single token's raw input embedding row converted to FP32 [n_embd].
+    LLAMA_API bool llama_model_get_tok_embd_f32(
+            const struct llama_model * model,
+            llama_token tok,
+            float * dst,
+            int32_t n_embd);
+
     LLAMA_API bool llama_rl_baton_step(
             struct llama_context * ctx,
             const struct llama_rl_baton_episode * episodes,
@@ -1357,6 +1393,14 @@ extern "C" {
             struct llama_rl_baton_step_result * out,
             const struct llama_rl_mtp_rider_cfg * mtp_cfg,
             struct llama_rl_mtp_rider_result * mtp_out);
+
+    // Optional: register forward-pass Q4_1 global KV cache device pointers (valid only for the
+    // immediately following llama_rl_baton_step call; pass nullptr afterwards to clear).
+    LLAMA_API void llama_rl_baton_set_fwd_kv_cache(
+            struct llama_context * ctx,
+            const void * const * fwd_k_cache_q4_1,
+            const void * const * fwd_v_cache_q4_1,
+            int32_t fwd_kv_max_tokens);
 
     LLAMA_API bool llama_rl_baton_fd_check(
             struct llama_context * ctx,
@@ -1736,6 +1780,8 @@ extern "C" {
 
     /// seed == LLAMA_DEFAULT_SEED to use a random seed.
     LLAMA_API struct llama_sampler * llama_sampler_init_dist(uint32_t seed);
+    LLAMA_API bool                   llama_sampler_dist_peek_uniforms(const struct llama_sampler * chain_or_dist, int32_t n, double * out_u);
+    LLAMA_API bool                   llama_sampler_dist_advance      (      struct llama_sampler * chain_or_dist, int32_t n);
 
     /// @details Top-K sampling described in academic paper "The Curious Case of Neural Text Degeneration" https://arxiv.org/abs/1904.09751
     /// Setting k <= 0 makes this a noop

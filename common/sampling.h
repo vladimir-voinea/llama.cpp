@@ -103,6 +103,11 @@ uint32_t common_sampler_get_seed(const struct common_sampler * gsmpl);
 // force the reasoning budget sampler (if any) to begin forcing its end sequence now.
 bool common_sampler_reasoning_budget_force(struct common_sampler * gsmpl);
 
+// GPU fast-path inspection & RNG transaction helpers for common_sampler
+bool common_sampler_get_gpu_fast_params(const struct common_sampler * gsmpl, llama_rl_gpu_sample_req * req_out, bool * out_has_dist);
+bool common_sampler_gpu_peek_uniforms  (const struct common_sampler * gsmpl, int32_t n, double * out_u);
+bool common_sampler_gpu_commit_draws   (      struct common_sampler * gsmpl, int32_t n);
+
 // helpers
 
 // access the internal list of current candidate tokens

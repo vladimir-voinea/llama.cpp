@@ -88,9 +88,17 @@ struct llama_context {
 
     void  set_rl_capture_lse(bool enable) { rl_capture_lse = enable; }
     bool  get_rl_capture_lse() const      { return rl_capture_lse; }
+    void  set_rl_fwd_kv_cache(const void * const * k_ptrs, const void * const * v_ptrs, int32_t max_tokens) {
+        rl_fwd_k_cache_q4_1  = k_ptrs;
+        rl_fwd_v_cache_q4_1  = v_ptrs;
+        rl_fwd_kv_max_tokens = max_tokens;
+    }
+    void  set_rl_skip_host_logits(bool enable) { rl_skip_host_logits = enable; }
+    bool  get_rl_skip_host_logits() const      { return rl_skip_host_logits; }
     float get_rl_lse_ith    (int32_t i);
     float get_rl_lp_pol_ith (int32_t i, llama_token tok);
     bool  eval_rl_target_logprobs(const int32_t * batch_idxs, const llama_token * tgt_toks, int32_t n_queries, float * lp_out);
+    bool  eval_rl_gpu_sample(const int32_t * batch_idxs, const llama_rl_gpu_sample_req * reqs, int32_t n_queries, llama_rl_gpu_sample_out * outs);
     bool  rl_baton_step(
             const llama_rl_baton_episode * episodes,
             int32_t n_episodes,
@@ -387,6 +395,9 @@ private:
 
     llama_memory_ptr memory;
     llama_memory_params params_mem = {}; // kept to recreate the memory if auto flash attention resolves to disabled
+    const void * const * rl_fwd_k_cache_q4_1  = nullptr;
+    const void * const * rl_fwd_v_cache_q4_1  = nullptr;
+    int32_t              rl_fwd_kv_max_tokens = 0;
     llama_moe_cache_ptr moe_cache;
 
     // decode output (2-dimensional array: [n_outputs][n_vocab])
@@ -429,6 +440,9 @@ private:
     bool                 rl_capture_lse         = false;
     buffer_view<float>   rl_lse_buf             = {nullptr, 0};
     int32_t              rl_lse_len             = 0;
+    bool                 rl_skip_host_logits    = false;
+    bool                 rl_logits_on_host      = true;
+    std::vector<float>   rl_lse;
     std::vector<int32_t> rl_row_to_dev;
     ggml_tensor *        rl_last_t_logits       = nullptr;
     ggml_backend_t       rl_last_logits_backend = nullptr;

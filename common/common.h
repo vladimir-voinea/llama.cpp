@@ -433,34 +433,121 @@ struct common_params_speculative {
         return def_val;
     }
 
-    bool adaptive_mtp_enabled() const {
-        const bool has_mtp = std::find(types.begin(), types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != types.end();
-        return has_mtp && draft.n_max > 0 && env_int_clamped("LLAMA_SPEC_ADAPTIVE", 1, 0, 1) != 0;
+    bool has_mtp() const {
+        return std::find(types.begin(), types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != types.end();
     }
 
-    int32_t adaptive_max_mtp() const {
+    bool has_dflash() const {
+        return std::find(types.begin(), types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH)  != types.end() ||
+               std::find(types.begin(), types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2) != types.end();
+    }
+
+    bool adaptive_spec_enabled() const {
+        return (has_mtp() || has_dflash()) && draft.n_max > 0 && env_int_clamped("LLAMA_SPEC_ADAPTIVE", 1, 0, 1) != 0;
+    }
+
+    bool adaptive_mtp_enabled() const {
+        return has_mtp() && adaptive_spec_enabled();
+    }
+
+    int32_t adaptive_neural_for_c(int32_t c) const {
         const int32_t base = std::max(0, draft.n_max);
-        if (!adaptive_mtp_enabled()) {
+        if (!adaptive_spec_enabled()) {
             return base;
+        }
+        if (has_dflash()) {
+            const int32_t c1  = env_int_clamped("LLAMA_SPEC_DFLASH_C1",  std::min<int32_t>(base, 7), 0, 15);
+            const int32_t c2  = env_int_clamped("LLAMA_SPEC_DFLASH_C2",  std::min<int32_t>(base, 7), 0, 15);
+            const int32_t c3  = env_int_clamped("LLAMA_SPEC_DFLASH_C3",  std::min<int32_t>(base, 7), 0, 15);
+            const int32_t c4  = env_int_clamped("LLAMA_SPEC_DFLASH_C4",  std::min<int32_t>(base, 7), 0, 15);
+            const int32_t c8  = env_int_clamped("LLAMA_SPEC_DFLASH_C8",  std::min<int32_t>(base, 3), 0, 15);
+            const int32_t c16 = env_int_clamped("LLAMA_SPEC_DFLASH_C16", base,                       0, 15);
+            const int32_t c24 = env_int_clamped("LLAMA_SPEC_DFLASH_C24", base,                       0, 15);
+            if (c <= 1)  return c1;
+            if (c == 2)  return c2;
+            if (c == 3)  return c3;
+            if (c <= 4)  return c4;
+            if (c <= 8)  return c8;
+            if (c <= 16) return c16;
+            return c24;
         }
         const int32_t c1 = env_int_clamped("LLAMA_SPEC_MTP_C1", std::min<int32_t>(base, 2), 0, 8);
         const int32_t c2 = env_int_clamped("LLAMA_SPEC_MTP_C2", std::min<int32_t>(base, 2), 0, 8);
         const int32_t c4 = env_int_clamped("LLAMA_SPEC_MTP_C4", std::min<int32_t>(base, 2), 0, 8);
         const int32_t c8 = env_int_clamped("LLAMA_SPEC_MTP_C8", std::min<int32_t>(base, 2), 0, 8);
-        return std::max({ base, c1, c2, c4, c8 });
+        if (c <= 1) return c1;
+        if (c == 2) return c2;
+        if (c <= 4) return c4;
+        return c8;
+    }
+
+    int32_t adaptive_suffix_for_c(int32_t c) const {
+        if (!adaptive_spec_enabled()) {
+            return 0;
+        }
+        const int32_t def_s1 = has_dflash() ? 15 : 12;
+        const int32_t def_s2 = has_dflash() ? adaptive_neural_for_c(2) : 0;
+        const int32_t def_s3 = has_dflash() ? adaptive_neural_for_c(3) : 0;
+        const int32_t def_s4 = has_dflash() ? adaptive_neural_for_c(4) : 0;
+        const int32_t def_s8 = has_dflash() ? adaptive_neural_for_c(8) : 0;
+        const int32_t s1  = env_int_clamped("LLAMA_SPEC_SUFFIX_C1",  def_s1, 0, 16);
+        const int32_t s2  = env_int_clamped("LLAMA_SPEC_SUFFIX_C2",  def_s2, 0, 16);
+        const int32_t s3  = env_int_clamped("LLAMA_SPEC_SUFFIX_C3",  def_s3, 0, 16);
+        const int32_t s4  = env_int_clamped("LLAMA_SPEC_SUFFIX_C4",  def_s4, 0, 16);
+        const int32_t s8  = env_int_clamped("LLAMA_SPEC_SUFFIX_C8",  def_s8, 0, 16);
+        const int32_t s16 = env_int_clamped("LLAMA_SPEC_SUFFIX_C16", 0,      0, 16);
+        const int32_t s24 = env_int_clamped("LLAMA_SPEC_SUFFIX_C24", 0,      0, 16);
+        if (c <= 1)  return s1;
+        if (c == 2)  return s2;
+        if (c == 3)  return s3;
+        if (c <= 4)  return s4;
+        if (c <= 8)  return s8;
+        if (c <= 16) return s16;
+        return s24;
+    }
+
+    int32_t adaptive_max_neural() const {
+        const int32_t base = std::max(0, draft.n_max);
+        if (!adaptive_spec_enabled()) {
+            return base;
+        }
+        return std::max({
+            base,
+            adaptive_neural_for_c(1),
+            adaptive_neural_for_c(2),
+            adaptive_neural_for_c(4),
+            adaptive_neural_for_c(8),
+            adaptive_neural_for_c(16),
+            adaptive_neural_for_c(24),
+        });
+    }
+
+    int32_t adaptive_max_mtp() const {
+        return adaptive_max_neural();
     }
 
     int32_t adaptive_max_draft() const {
-        int32_t m = adaptive_max_mtp();
-        if (adaptive_mtp_enabled()) {
-            const int32_t s1 = env_int_clamped("LLAMA_SPEC_SUFFIX_C1", 12, 0, 16);
-            const int32_t s2 = env_int_clamped("LLAMA_SPEC_SUFFIX_C2", 0,  0, 16);
-            const int32_t s3 = env_int_clamped("LLAMA_SPEC_SUFFIX_C3", 0,  0, 16);
-            const int32_t s4 = env_int_clamped("LLAMA_SPEC_SUFFIX_C4", 0,  0, 16);
-            const int32_t s8 = env_int_clamped("LLAMA_SPEC_SUFFIX_C8", 0,  0, 16);
-            m = std::max({ m, s1, s2, s3, s4, s8 });
+        int32_t m = adaptive_max_neural();
+        if (adaptive_spec_enabled()) {
+            m = std::max({ m, adaptive_suffix_for_c(1), adaptive_suffix_for_c(2), adaptive_suffix_for_c(4) });
         }
         return m;
+    }
+
+    int32_t adaptive_max_total_outputs(int32_t n_parallel) const {
+        const int32_t np = std::max<int32_t>(1, n_parallel);
+        const int32_t base = std::max(0, draft.n_max);
+        int32_t best = np * (1 + base);
+        if (!adaptive_spec_enabled()) {
+            return best;
+        }
+        for (int32_t c = 1; c <= np; ++c) {
+            const int32_t k_c = (c == 1)
+                ? std::max(adaptive_neural_for_c(1), adaptive_suffix_for_c(1))
+                : adaptive_neural_for_c(c);
+            best = std::max<int32_t>(best, c * (1 + k_c));
+        }
+        return best;
     }
 
     uint32_t need_n_rs_seq() const {

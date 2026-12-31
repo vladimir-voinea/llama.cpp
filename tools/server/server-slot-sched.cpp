@@ -1157,7 +1157,7 @@ server_slot_donor server_slot_sched::select_donor(const std::vector<server_slot_
         // what the slot has now, and what it has once its prompt is processed
         int32_t n_done = slot.prompt->get_shareable_prefix(task.tokens, donor_exact);
         if (n_done > 0 && n_done >= (int32_t) task.tokens.size()) {
-            n_done = donor_exact ? (int32_t) task.tokens.size() - 1 : (int32_t) task.tokens.size() - 1;
+            n_done = (int32_t) task.tokens.size() - 1;
             if (n_done > 0 && task.tokens[n_done] == LLAMA_TOKEN_NULL) {
                 n_done = 0;
             }
