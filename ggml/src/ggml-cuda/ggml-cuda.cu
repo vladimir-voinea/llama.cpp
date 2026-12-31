@@ -3634,9 +3634,25 @@ static void ggml_backend_cuda_device_get_props(ggml_backend_dev_t dev, ggml_back
 }
 
 static ggml_backend_t ggml_backend_cuda_device_init_backend(ggml_backend_dev_t dev, const char * params) {
-    GGML_UNUSED(params);
     ggml_backend_cuda_device_context * ctx = (ggml_backend_cuda_device_context *)dev->context;
-    return ggml_backend_cuda_init(ctx->device);
+    ggml_backend_t backend = ggml_backend_cuda_init(ctx->device);
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (backend && backend->context) {
+        auto * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+        int least_prio = 0, greatest_prio = 0;
+        if (cudaDeviceGetStreamPriorityRange(&least_prio, &greatest_prio) == cudaSuccess && least_prio != greatest_prio) {
+            const bool want_low = (params != nullptr && std::strstr(params, "low_priority") != nullptr);
+            const int prio = want_low ? least_prio : greatest_prio;
+            ggml_cuda_set_device(cuda_ctx->device);
+            if (cuda_ctx->streams[cuda_ctx->device][0] == nullptr) {
+                CUDA_CHECK(cudaStreamCreateWithPriority(&cuda_ctx->streams[cuda_ctx->device][0], cudaStreamNonBlocking, prio));
+            }
+        }
+    }
+#else
+    GGML_UNUSED(params);
+#endif
+    return backend;
 }
 
 static ggml_backend_buffer_type_t ggml_backend_cuda_device_get_buffer_type(ggml_backend_dev_t dev) {

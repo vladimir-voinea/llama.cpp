@@ -83,7 +83,7 @@ mtmd_backends::mtmd_backends(ggml_backend_dev_t device, int n_threads, int max_n
         }
     }
     if (device != nullptr) {
-        backend = ggml_backend_dev_init(device, nullptr);
+        backend = ggml_backend_dev_init(device, "low_priority");
         if (!backend) {
             ggml_backend_free(backend_cpu);
             throw std::runtime_error(mtmd_format("%s: failed to initialize \"%s\" backend\n",

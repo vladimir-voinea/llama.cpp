@@ -401,7 +401,7 @@ llama_kv_cache::llama_kv_cache(
             }
         }
         if (all_mtp_layers) {
-            int32_t win = 262144;
+            int32_t win = 327680;
             int32_t snk = 32768;
             if (const char * e = std::getenv("LLAMA_MTP_DRAFT_KV_WINDOW"); e && e[0]) {
                 win = std::max<int32_t>(0, std::atoi(e));
