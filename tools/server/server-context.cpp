@@ -521,13 +521,19 @@ struct server_slot {
         ema_prefill_ms_per_tok = 0.0;
         ema_prefill_n_past     = 0;
         turn_cached_prefix     = 0;
+        mtmd_chunk_idx         = -1;
+        mtmd_chunk_row_off     = 0;
+        mtmd_chunk_pos_end     = 0;
 
         shares_cells = false;
     }
 
-    double  ema_prefill_ms_per_tok = 0.0;
-    int32_t ema_prefill_n_past     = 0;
-    int32_t turn_cached_prefix     = 0;
+    double    ema_prefill_ms_per_tok = 0.0;
+    int32_t   ema_prefill_n_past     = 0;
+    int32_t   turn_cached_prefix     = 0;
+    int32_t   mtmd_chunk_idx         = -1;
+    int32_t   mtmd_chunk_row_off     = 0;
+    llama_pos mtmd_chunk_pos_end     = 0;
 
     struct rl_mm_sig {
         int32_t pos = 0;
@@ -620,6 +626,9 @@ struct server_slot {
 
         // clear multimodal state
         mbatch = {};
+        mtmd_chunk_idx     = -1;
+        mtmd_chunk_row_off = 0;
+        mtmd_chunk_pos_end = 0;
 
         tts.reset();
 
@@ -6102,7 +6111,7 @@ private:
             const int32_t tot = s.task->n_tokens();
             int32_t base_cached = 0;
             if (s.state == SLOT_STATE_PROCESSING_PROMPT) {
-                out_n_past  = s.prompt.n_tokens();
+                out_n_past  = s.prompt.n_tokens() + std::max<int32_t>(0, s.mtmd_chunk_row_off);
                 base_cached = std::max<int32_t>(s.turn_cached_prefix, (int32_t) s.stats.n_prompt_cached);
                 out_rem     = std::max<int32_t>(1, tot - out_n_past);
             } else if (s.state == SLOT_STATE_STARTED) {
@@ -6596,7 +6605,8 @@ private:
                     bulk_srpf_streak = 1;
                 } else if (best_bulk_cand >= 0) {
                     const int32_t bulk_quantum = (has_gen_any || defer_generating) ? 16 : 48;
-                    if (n_bulk_cands >= 2 && bulk_srpf_slot >= 0 && bulk_srpf_streak >= bulk_quantum && rr_next_bulk_cand >= 0) {
+                    const bool mid_sliced_mm = (bulk_srpf_slot >= 0 && bulk_srpf_slot < n_slots_tot && slots[bulk_srpf_slot].mtmd_chunk_row_off > 0);
+                    if (n_bulk_cands >= 2 && bulk_srpf_slot >= 0 && !mid_sliced_mm && bulk_srpf_streak >= bulk_quantum && rr_next_bulk_cand >= 0) {
                         pre_rr_start       = rr_next_bulk_cand;
                         bulk_srpf_slot     = rr_next_bulk_cand;
                         bulk_srpf_streak   = 1;
@@ -6697,6 +6707,9 @@ private:
 
                     // TODO: maybe move branch to outside of this loop in the future
                     if (slot.state == SLOT_STATE_STARTED) {
+                        slot.mtmd_chunk_idx     = -1;
+                        slot.mtmd_chunk_row_off = 0;
+                        slot.mtmd_chunk_pos_end = 0;
                         if (rl_teacher_pfx.valid && slot.id == (int) rl_teacher_pfx.seq_id) {
                             rl_teacher_pfx.valid = false;
                             slot.mem.seq_rm(slot.id, -1, -1);
@@ -6835,7 +6848,7 @@ private:
                                         server_slot * best_donor_lazy = nullptr;
                                         int32_t best_n_donor_lazy = 0;
                                         for (auto & other : slots) {
-                                            if (other.id == slot.id || other.prompt.n_tokens() < 2048) {
+                                            if (other.id == slot.id || other.mtmd_chunk_row_off > 0 || other.prompt.n_tokens() < 2048) {
                                                 continue;
                                             }
                                             if (!are_lora_equal(other.prompt.lora, slot.lora)) {
@@ -7137,14 +7150,15 @@ private:
                     // Avoid over-splitting routine small tool outputs that nearly fit in one target-ms batch!
                     if ((defer_generating || !generating.empty()) && !mixed_budget_sized_to_slot && rl_prefill_budget > 0) {
                         mixed_budget_sized_to_slot = true;
+                        const int32_t eff_n_past_slot = slot.prompt.n_tokens() + std::max<int32_t>(0, slot.mtmd_chunk_row_off);
                         int32_t dyn_cap = compute_mixed_prefill_step_cap(
-                            slot, slot.prompt.n_tokens(), n_ubatch, max_mixed_chunk_cfg,
+                            slot, eff_n_past_slot, n_ubatch, max_mixed_chunk_cfg,
                             heavy_prefill_backlog, slot_is_inter);
-                        const int32_t rem_all = slot.task->n_tokens() - slot.prompt.n_tokens();
+                        const int32_t rem_all = std::max<int32_t>(0, slot.task->n_tokens() - eff_n_past_slot);
                         const int32_t rem_to_ckpt = std::max<int32_t>(0, rem_all - 24);
                         const int32_t single_pass_absorb_floor = slot_is_inter
-                            ? ((slot.prompt.n_tokens() <= 131072) ? 512 : 256)
-                            : ((slot.prompt.n_tokens() <= 131072) ? 256 : 160);
+                            ? ((eff_n_past_slot <= 131072) ? 512 : 256)
+                            : ((eff_n_past_slot <= 131072) ? 256 : 160);
                         const int32_t max_absorb  = std::min<int32_t>(
                             n_ubatch,
                             std::max<int32_t>(single_pass_absorb_floor, dyn_cap + std::max<int32_t>(24, dyn_cap / 2)));
@@ -7160,11 +7174,18 @@ private:
                             n_batch_prompt_limit = std::min<int32_t>(n_batch_prompt_limit, rl_prefill_budget);
                         }
                         tick_prefill_slot   = &slot;
-                        tick_prefill_n_past = slot.prompt.n_tokens();
+                        tick_prefill_n_past = eff_n_past_slot;
                     }
 
-                    // truncate any tokens that are beyond n_past for this slot
-                    const llama_pos p0 = slot.prompt.tokens.pos_next();
+                    // truncate any tokens that are beyond n_past for this slot (preserving in-progress sub-sliced mtmd rows, #1246!)
+                    llama_pos p0 = slot.prompt.tokens.pos_next();
+                    if (slot.mtmd_chunk_idx == slot.prompt.n_tokens() && slot.mtmd_chunk_row_off > 0) {
+                        p0 = std::max<llama_pos>(p0, slot.mtmd_chunk_pos_end);
+                    } else {
+                        slot.mtmd_chunk_idx     = -1;
+                        slot.mtmd_chunk_row_off = 0;
+                        slot.mtmd_chunk_pos_end = 0;
+                    }
 
                     SLT_TRC(slot, "cached n_tokens = %d, memory_seq_rm [%d, end)\n", slot.prompt.n_tokens(), p0);
 
@@ -7318,6 +7339,10 @@ private:
                         int32_t   cn    = 0;
                         llama_pos p_cur = slot.prompt.tokens.pos_next();
                         bool      had_last_logits = false;
+                        bool      partial_chunk = false;
+                        bool      completed_partial_chunk = false;
+                        int32_t   partial_chunk_idx = -1;
+                        int32_t   partial_next_row_off = 0;
 
                         while (cur < n_task_toks && (cn == 0 || cn < step_cap)) {
                             if (slot.n_tokens_split >= 0 && cur >= slot.n_tokens_split) {
@@ -7335,11 +7360,43 @@ private:
                             }
                             const int32_t   ch_n     = (int32_t) mtmd_input_chunk_get_n_tokens(ch.get());
                             const llama_pos ch_n_pos = mtmd_input_chunk_get_n_pos(ch.get());
-                            if (cn > 0 && (cn + ch_n) > step_cap) {
+                            const int32_t   r0       = (cur == cur_pos0 && slot.mtmd_chunk_idx == cur_pos0)
+                                ? std::clamp<int32_t>(slot.mtmd_chunk_row_off, 0, ch_n)
+                                : 0;
+                            const int32_t   rem_rows = ch_n - r0;
+                            if (rem_rows <= 0) {
+                                slot.mtmd_chunk_idx     = -1;
+                                slot.mtmd_chunk_row_off = 0;
+                                slot.mtmd_chunk_pos_end = 0;
+                                break;
+                            }
+                            // Sub-slice large single-chunk images (e.g. 3,025-tok 1080p PNGs) into step_cap (~180 ms)
+                            // slices on mixed decode+prefill ticks so active tabs never stall for 6-7.6s (#1246)!
+                            if (is_mixed_prefill_tick && rem_rows > (step_cap - cn)) {
+                                if (cn > 0) {
+                                    break;
+                                }
+                                const int32_t take_rows = std::max<int32_t>(16, std::min<int32_t>(rem_rows, step_cap));
+                                fused_media.emplace_back(slot.mbatch, ch.get(), p_cur, use_mrope);
+                                for (int32_t r = r0; r < r0 + take_rows; ++r) {
+                                    const bool is_last  = ((cur + r) == (n_task_toks - 1));
+                                    const bool want_out = slot.need_embd() || is_last;
+                                    if (is_last && !slot.need_embd()) {
+                                        had_last_logits = true;
+                                    }
+                                    fused_media.back().add(cbatch, r, (size_t) n_embd_inp, slot.id, want_out);
+                                }
+                                partial_chunk        = true;
+                                partial_chunk_idx    = cur_pos0;
+                                partial_next_row_off = r0 + take_rows;
+                                cn += take_rows;
+                                break;
+                            }
+                            if (cn > 0 && (cn + rem_rows) > step_cap) {
                                 break;
                             }
                             fused_media.emplace_back(slot.mbatch, ch.get(), p_cur, use_mrope);
-                            for (int32_t r = 0; r < ch_n; ++r) {
+                            for (int32_t r = r0; r < ch_n; ++r) {
                                 const bool is_last = ((cur + r) == (n_task_toks - 1));
                                 const bool want_out = slot.need_embd() || is_last;
                                 if (is_last && !slot.need_embd()) {
@@ -7349,8 +7406,12 @@ private:
                             }
                             ops.push_back({ true, (size_t) cur, LLAMA_TOKEN_NULL });
                             cur   += ch_n;
-                            cn    += ch_n;
+                            cn    += rem_rows;
                             p_cur += ch_n_pos;
+                            if (r0 > 0) {
+                                completed_partial_chunk = true;
+                                break;
+                            }
                             if (slot.n_tokens_split >= 0 && cur >= slot.n_tokens_split) {
                                 break;
                             }
@@ -7439,6 +7500,19 @@ private:
                             } else {
                                 slot.prompt.tokens.push_back(op.tok);
                             }
+                        }
+                        if (partial_chunk) {
+                            llama_pos max_p0_end = slot.mtmd_chunk_pos_end;
+                            for (const auto & tk : cbatch.tokens) {
+                                max_p0_end = std::max<llama_pos>(max_p0_end, tk.pos[0] + 1);
+                            }
+                            slot.mtmd_chunk_idx     = partial_chunk_idx;
+                            slot.mtmd_chunk_row_off = partial_next_row_off;
+                            slot.mtmd_chunk_pos_end = max_p0_end;
+                        } else if (completed_partial_chunk) {
+                            slot.mtmd_chunk_idx     = -1;
+                            slot.mtmd_chunk_row_off = 0;
+                            slot.mtmd_chunk_pos_end = 0;
                         }
 
                         metrics_queue_prompt(cn);
