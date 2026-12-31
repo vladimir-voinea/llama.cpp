@@ -1791,7 +1791,7 @@ static __global__ void k_nb_indexer_scores(
     const int lane   = threadIdx.x; // 0..31
     const int warp   = threadIdx.y; // 0..7
     const int tid    = warp * 32 + lane; // 0..255
-    if (t >= T) return;
+    if (t >= T || j_base > pos0 + t) return;
 
     __shared__ float sm_q[4 * 128];
     __shared__ float sm_w[4];
@@ -2935,7 +2935,7 @@ struct nemochonk_baton_state {
     nb_buf b_sh_u, b_sh_a, b_sh_out, b_sh_du, b_sh_da;
     nb_buf b_r_logits, b_r_ids, b_r_w, b_r_wraw, b_r_wsum, b_r_dw, b_fixed_r_ids;
     nb_buf b_moe_counts, b_moe_offsets, b_moe_cursor, b_moe_sorted_te, b_moe_inv_perm, b_moe_tiles, b_moe_n_tiles;
-    nb_buf b_mc_mqa_q, b_mc_mqa_O, b_mc_mqa_LSE, b_mc_mqa_att;
+    nb_buf b_mc_mqa_q, b_mc_mqa_O, b_mc_mqa_LSE, b_mc_mqa_att, b_mc_mqa_tk;
     nb_buf b_lat, b_uexp, b_aexp, b_oexp, b_latout, b_latnorm, b_rout;
     nb_buf b_dlat, b_duexp, b_daexp, b_doexp, b_dlatout, b_dlatnorm;
     // Zero-recompute MoE activation cache (PASS 1 -> PASS 2c, dynamic UMA budget!)
@@ -3000,7 +3000,7 @@ struct nemochonk_baton_state {
         b_sh_u.release(); b_sh_a.release(); b_sh_out.release(); b_sh_du.release(); b_sh_da.release();
         b_r_logits.release(); b_r_ids.release(); b_r_w.release(); b_r_wraw.release(); b_r_wsum.release(); b_r_dw.release(); b_fixed_r_ids.release();
         b_moe_counts.release(); b_moe_offsets.release(); b_moe_cursor.release(); b_moe_sorted_te.release(); b_moe_inv_perm.release(); b_moe_tiles.release(); b_moe_n_tiles.release();
-        b_mc_mqa_q.release(); b_mc_mqa_O.release(); b_mc_mqa_LSE.release(); b_mc_mqa_att.release();
+        b_mc_mqa_q.release(); b_mc_mqa_O.release(); b_mc_mqa_LSE.release(); b_mc_mqa_att.release(); b_mc_mqa_tk.release();
         b_lat.release(); b_uexp.release(); b_aexp.release(); b_oexp.release(); b_latout.release(); b_latnorm.release(); b_rout.release();
         b_dlat.release(); b_duexp.release(); b_daexp.release(); b_doexp.release(); b_dlatout.release(); b_dlatnorm.release();
         b_mc_uexp.release(); b_mc_oexp.release(); b_mc_sh_u.release(); b_mc_lat.release(); b_mc_latout.release();
@@ -3717,19 +3717,22 @@ static bool nb_run_episode(
     const size_t mc_mqa_q_1   = size_t(Tmax) * H_mqa * Hd;
     const size_t mc_mqa_lse_1 = size_t(Tmax) * H_mqa;
     const size_t mc_mqa_att_1 = size_t(Tmax) * D;
+    const size_t mc_mqa_tk_1  = size_t(Tmax) * size_t(K_sp);
+    const bool need_sparse_pre = (!bctx) && (N > K_sp);
     const size_t per_leg_mc_bytes = size_t(std::max(n_moe, 1)) * (
         (mc_uexp_1 + mc_oexp_1 + mc_shu_1 + mc_lat_1) * sizeof(__nv_bfloat16) +
         (mc_lat_1 + 2 * mc_rids_1 + size_t(Tmax) + 2 * mc_ltmp_1) * sizeof(float) +
         (2 * mc_rids_1 + mc_off_1 + 1) * sizeof(int32_t) +
         mc_tiles_1 * sizeof(nb_moe_tile_desc))
-        + size_t(std::max(n_mqa, 1)) * (2 * mc_mqa_q_1 + mc_mqa_lse_1 + mc_mqa_att_1) * sizeof(float);
+        + size_t(std::max(n_mqa, 1)) * (2 * mc_mqa_q_1 + mc_mqa_lse_1 + mc_mqa_att_1) * sizeof(float)
+        + (need_sparse_pre ? size_t(std::max(n_mqa, 1)) * mc_mqa_tk_1 * sizeof(int32_t) : 0ULL);
 
     const bool want_mc = (trunk_bwd && fast_tc && n_moe > 0 && router_id_mode == 0 && per_leg_mc_bytes > 0);
     const size_t cur_mc_cap = st.b_mc_uexp.cap + st.b_mc_oexp.cap + st.b_mc_sh_u.cap + st.b_mc_lat.cap +
         st.b_mc_latout.cap + st.b_mc_rids.cap + st.b_mc_rw.cap + st.b_mc_rwraw.cap + st.b_mc_rwsum.cap +
         st.b_mc_offsets.cap + st.b_mc_sorted_te.cap + st.b_mc_tiles.cap + st.b_mc_n_tiles.cap +
         st.b_mc_lora_tmp_up.cap + st.b_mc_lora_tmp_dn.cap +
-        st.b_mc_mqa_q.cap + st.b_mc_mqa_O.cap + st.b_mc_mqa_LSE.cap + st.b_mc_mqa_att.cap;
+        st.b_mc_mqa_q.cap + st.b_mc_mqa_O.cap + st.b_mc_mqa_LSE.cap + st.b_mc_mqa_att.cap + st.b_mc_mqa_tk.cap;
     const size_t already_cached_bytes = st.b_S_in_layers.cap + st.b_S_final_legs.cap + cur_mc_cap;
     const size_t H_one_sz_pre    = size_t(H_gdp) * 64 * 128;
     const size_t conv_one_sz_pre = size_t(3) * C_gdp;
@@ -3737,12 +3740,12 @@ static bool nb_run_episode(
     const int h_stride_pre = (!bctx && n_legs > 64) ? (h_stride_env_pre > 0 ? h_stride_env_pre : 8) : ((h_stride_env_pre > 1 && !bctx) ? h_stride_env_pre : 1);
     const int n_h_slots_pre = (h_stride_pre > 1) ? (h_stride_pre + 1) : (n_legs + 1);
     const int n_h_ckpts_pre = (h_stride_pre > 1) ? ((n_legs + h_stride_pre - 1) / h_stride_pre + 1) : 0;
-    const bool need_sparse_pre = (!bctx) && (N > K_sp);
     const int idx_score_chunk_pre = std::min(Tmax, std::getenv("NB_IDX_SCORE_CHUNK") ? std::max(16, std::atoi(std::getenv("NB_IDX_SCORE_CHUNK"))) : 128);
     const size_t mandatory_n_bytes =
         size_t(n_h_slots_pre + n_h_ckpts_pre) * n_gdp * (H_one_sz_pre + conv_one_sz_pre) * sizeof(float) +
         size_t(n_mqa) * N * Hd * 4ULL * sizeof(float) +
         (need_sparse_pre ? (size_t(n_mqa) * N * m.idx_head_dim + size_t(idx_score_chunk_pre) * N) * sizeof(float) : 0ULL) +
+        (need_sparse_pre && trunk_bwd ? size_t(std::max(1, h_stride_pre)) * size_t(std::max(1, n_mqa)) * mc_mqa_tk_1 * sizeof(int32_t) : 0ULL) +
         (want_mtp ? size_t(N) * D * sizeof(float) : 0ULL) +
         (size_t(3) << 30);
     const size_t raw_cache_budget = nb_dynamic_uma_cache_budget_bytes();
@@ -3761,7 +3764,7 @@ static bool nb_run_episode(
         st.b_mc_latout.release(); st.b_mc_rids.release(); st.b_mc_rw.release(); st.b_mc_rwraw.release();
         st.b_mc_rwsum.release(); st.b_mc_offsets.release(); st.b_mc_sorted_te.release(); st.b_mc_tiles.release();
         st.b_mc_n_tiles.release(); st.b_mc_lora_tmp_up.release(); st.b_mc_lora_tmp_dn.release();
-        st.b_mc_mqa_q.release(); st.b_mc_mqa_O.release(); st.b_mc_mqa_LSE.release(); st.b_mc_mqa_att.release();
+        st.b_mc_mqa_q.release(); st.b_mc_mqa_O.release(); st.b_mc_mqa_LSE.release(); st.b_mc_mqa_att.release(); st.b_mc_mqa_tk.release();
     };
     if (st.b_S_in_layers.cap > S_in_need_bytes + (size_t(512) << 20)) {
         st.b_S_in_layers.release();
@@ -3866,9 +3869,10 @@ static bool nb_run_episode(
         st.b_idx_k_all.release(); st.b_idx_q.release(); st.b_idx_w.release();
         st.b_idx_ln.release(); st.b_idx_scores.release(); st.b_idx_topk.release(); st.b_idx_topk_all.release();
     }
-    // 524k fix: NEVER materialize n_mqa * N * K_sp * 4B (32 GiB at 524k!) in b_idx_topk_all;
-    // recompute deterministic top-K per leg into b_idx_topk (16 MiB) and chunk b_idx_scores (4 GiB -> 256 MiB)!
-    if (st.b_idx_topk_all.cap > 0) st.b_idx_topk_all.release();
+    // Bounded h_stride-block sparse top-K cache [eff_tk_stride, n_mqa, Tmax, K_sp] (1.00 GiB for h_stride=8, 128 MiB for h_stride=1)
+    // + tail-window mc_mqa_tk [n_s_cache_legs, n_mqa, Tmax, K_sp] (128 MiB/leg): eliminates 100% of PASS 2a and PASS 2c O(N^2) indexer/radix recomputes!
+    const int eff_tk_stride = std::max(1, h_stride);
+    if ((!need_sparse || !trunk_bwd) && st.b_idx_topk_all.cap > 0) st.b_idx_topk_all.release();
     const int idx_score_chunk = std::min(Tmax, std::getenv("NB_IDX_SCORE_CHUNK") ? std::max(16, std::atoi(std::getenv("NB_IDX_SCORE_CHUNK"))) : 128);
     float   * idx_k_all     = need_sparse ? st.b_idx_k_all.ensure<float>(size_t(n_mqa) * N * m.idx_head_dim) : nullptr;
     float   * idx_q         = need_sparse ? st.b_idx_q.ensure<float>(size_t(Tmax) * m.idx_n_head * m.idx_head_dim) : nullptr;
@@ -3876,6 +3880,7 @@ static bool nb_run_episode(
     float   * idx_ln        = need_sparse ? st.b_idx_ln.ensure<float>(size_t(Tmax) * D) : nullptr;
     float   * idx_scores    = need_sparse ? st.b_idx_scores.ensure<float>(size_t(idx_score_chunk) * N) : nullptr;
     int32_t * idx_topk      = need_sparse ? st.b_idx_topk.ensure<int32_t>(size_t(Tmax) * K_sp) : nullptr;
+    int32_t * blk_mqa_tk    = (need_sparse && trunk_bwd) ? st.b_idx_topk_all.ensure<int32_t>(size_t(eff_tk_stride) * size_t(std::max(1, n_mqa)) * mc_mqa_tk_1) : nullptr;
     int32_t * idx_topk_all  = nullptr;
 
     auto * ffn_u   = st.b_ffn_u.ensure<float>(size_t(Tmax) * m.dense_ff);
@@ -3954,11 +3959,15 @@ static bool nb_run_episode(
     float            * mc_mqa_O       = (mc_mqa_slots > 0) ? st.b_mc_mqa_O.ensure<float>(mc_mqa_slots * mc_mqa_q_1)     : nullptr;
     float            * mc_mqa_LSE     = (mc_mqa_slots > 0) ? st.b_mc_mqa_LSE.ensure<float>(mc_mqa_slots * mc_mqa_lse_1) : nullptr;
     float            * mc_mqa_att     = (mc_mqa_slots > 0) ? st.b_mc_mqa_att.ensure<float>(mc_mqa_slots * mc_mqa_att_1) : nullptr;
+    if ((!need_sparse || mc_mqa_slots == 0) && st.b_mc_mqa_tk.cap > 0) st.b_mc_mqa_tk.release();
+    int32_t          * mc_mqa_tk      = (need_sparse && mc_mqa_slots > 0) ? st.b_mc_mqa_tk.ensure<int32_t>(mc_mqa_slots * mc_mqa_tk_1) : nullptr;
     std::vector<int>   mc_max_tiles(mc_slots, 0);
+    std::vector<int>   blk_tk_tag(size_t(eff_tk_stride) * size_t(std::max(1, n_mqa)), -1);
+    std::vector<int>   mc_tk_leg(mc_mqa_slots, -1);
     const bool moe_cache_ok = (n_moe_cache_legs > 0 && mc_uexp && mc_oexp && mc_sh_u && mc_lat && mc_latout &&
                                mc_rids && mc_rw && mc_rwraw && mc_rwsum && mc_offsets && mc_sorted_te && mc_tiles && mc_n_tiles &&
                                mc_lora_tmp_up && mc_lora_tmp_dn);
-    const bool mqa_cache_ok = (moe_cache_ok && mc_mqa_q && mc_mqa_O && mc_mqa_LSE && mc_mqa_att);
+    const bool mqa_cache_ok = (moe_cache_ok && mc_mqa_q && mc_mqa_O && mc_mqa_LSE && mc_mqa_att && (!need_sparse || mc_mqa_tk));
     auto * lora_tmp     = st.b_lora_tmp.ensure<float>(size_t(Tmax) * max_r_dense);
     auto * lora_dtmp    = st.b_lora_dtmp.ensure<float>(size_t(Tmax) * max_r_dense);
     auto * moe_lora_tmp = st.b_moe_lora_tmp.ensure<float>(size_t(Tmax) * m.n_expert_used * max_r_exp);
@@ -3970,7 +3979,7 @@ static bool nb_run_episode(
     auto * lm_dlogits_bf16 = fast_tc ? st.b_lm_dlogits_bf16.ensure<__nv_bfloat16>(size_t(LM_CHUNK) * m.V) : nullptr;
 
     float * h_last_ep = want_mtp ? st.b_h_last_ep.ensure<float>(size_t(N) * D) : nullptr;
-    if (!S_in_layers || !H_legs || !conv_legs || (h_stride > 1 && (!H_ckpt || !conv_ckpt)) || (need_sparse && (!idx_k_all || !idx_scores || !idx_topk)) || !uexp_b || !lm_logits || (!fast_tc && !lm_dlogits) || (fast_tc && !lm_dlogits_bf16) || (want_mtp && !h_last_ep)) {
+    if (!S_in_layers || !H_legs || !conv_legs || (h_stride > 1 && (!H_ckpt || !conv_ckpt)) || (need_sparse && (!idx_k_all || !idx_scores || !idx_topk || (trunk_bwd && !blk_mqa_tk))) || !uexp_b || !lm_logits || (!fast_tc && !lm_dlogits) || (fast_tc && !lm_dlogits_bf16) || (want_mtp && !h_last_ep)) {
         snprintf(err_buf, err_cap, "OOM allocating NemoChonk Baton scratch buffers");
         return false;
     }
@@ -4006,13 +4015,47 @@ static bool nb_run_episode(
         }
     };
 
-    // Helper: compute sparse top-K indices on host-assisted or device for N > 2048 (cached across PASS 1 -> PASS 2c!)
-    auto compute_sparse_topk = [&](const nemochonk_baton_layer_desc & L, int mi, const float * x_a, int p0, int T, bool from_cache) -> const int32_t * {
+    // Helper: compute sparse top-K indices on device for N > 2048, cached in mc_mqa_tk (tail legs) + blk_mqa_tk (h_stride block)!
+    auto compute_sparse_topk = [&](const nemochonk_baton_layer_desc & L, int mi, const float * x_a, int lg, int p0, int T, int mc_slot_hint) -> const int32_t * {
         if (!need_sparse) return nullptr;
         const int N_kv_cur = p0 + T;
         if (N_kv_cur <= K_sp) return nullptr;
-        int32_t * dst_tk = idx_topk_all ? (idx_topk_all + (size_t(mi) * N + p0) * K_sp) : idx_topk;
-        if (from_cache && idx_topk_all) return dst_tk;
+        if (mqa_cache_ok && mc_mqa_tk && mc_slot_hint >= 0) {
+            const size_t mslot = size_t(mc_slot_hint) * size_t(n_mqa) + size_t(mi);
+            if (mslot < mc_tk_leg.size() && mc_tk_leg[mslot] == lg) {
+                return mc_mqa_tk + mslot * mc_mqa_tk_1;
+            }
+        }
+        if (mqa_cache_ok && mc_mqa_tk && lg >= mc_leg_start && lg <= last_active_leg) {
+            const size_t mslot_tail = size_t(lg - mc_leg_start) * size_t(n_mqa) + size_t(mi);
+            if (mslot_tail < mc_tk_leg.size() && mc_tk_leg[mslot_tail] == lg) {
+                return mc_mqa_tk + mslot_tail * mc_mqa_tk_1;
+            }
+        }
+        if (blk_mqa_tk && lg >= 0) {
+            const size_t bslot = size_t(lg % eff_tk_stride) * size_t(n_mqa) + size_t(mi);
+            if (bslot < blk_tk_tag.size() && blk_tk_tag[bslot] == lg) {
+                return blk_mqa_tk + bslot * mc_mqa_tk_1;
+            }
+        }
+
+        int32_t * dst_tk = idx_topk;
+        int write_kind = 0; // 0: scratch, 1: mc_mqa_tk, 2: blk_mqa_tk
+        size_t write_slot = 0;
+        if (mqa_cache_ok && mc_mqa_tk && mc_slot_hint >= 0) {
+            write_slot = size_t(mc_slot_hint) * size_t(n_mqa) + size_t(mi);
+            if (write_slot < mc_tk_leg.size()) {
+                dst_tk = mc_mqa_tk + write_slot * mc_mqa_tk_1;
+                write_kind = 1;
+            }
+        } else if (blk_mqa_tk && lg >= 0) {
+            write_slot = size_t(lg % eff_tk_stride) * size_t(n_mqa) + size_t(mi);
+            if (write_slot < blk_tk_tag.size()) {
+                dst_tk = blk_mqa_tk + write_slot * mc_mqa_tk_1;
+                write_kind = 2;
+            }
+        }
+
         const int ih = m.idx_n_head, id = m.idx_head_dim;
         k_nb_layernorm_fwd<<<T, 256, 0, stream>>>(x_a, L.idx_q_norm, L.idx_q_norm_b, idx_ln, T, D, m.ln_eps);
         if (fast_tc && cb) {
@@ -4029,14 +4072,19 @@ static bool nb_run_episode(
             nemochonk_rl_exact_f32_mm(reinterpret_cast<const float *>(L.idx_proj), x_a, idx_w, ih, T, D, D, D, ih, 1.0f / std::sqrt(float(ih * id)), 0.0f, stream);
         }
         const float * k_all_mi = idx_k_all + size_t(mi) * N * id;
-        for (int t0 = 0; t0 < T; t0 += idx_score_chunk) {
-            const int Tc = std::min(idx_score_chunk, T - t0);
+        // Keep [eff_score_chunk, N_kv_cur] <= ~16 MiB so all 6 radix/scatter passes hit GB10's 24 MiB L2 cache!
+        const int l2_rows = int((16ULL << 20) / std::max<size_t>(size_t(N_kv_cur) * sizeof(float), 1));
+        const int eff_score_chunk = std::min(idx_score_chunk, std::max(std::min(24, idx_score_chunk), l2_rows));
+        for (int t0 = 0; t0 < T; t0 += eff_score_chunk) {
+            const int Tc = std::min(eff_score_chunk, T - t0);
             k_nb_indexer_scores<<<dim3((N_kv_cur + 63) / 64, Tc), dim3(32, 8), 0, stream>>>(
                 idx_q + size_t(t0) * ih * id, k_all_mi, idx_w + size_t(t0) * ih,
                 idx_scores, Tc, N_kv_cur, p0 + t0);
             k_nb_sparse_topk_radix<<<Tc, 256, 0, stream>>>(
                 idx_scores, dst_tk + size_t(t0) * K_sp, Tc, N_kv_cur, p0 + t0, K_sp);
         }
+        if (write_kind == 1) mc_tk_leg[write_slot] = lg;
+        else if (write_kind == 2) blk_tk_tag[write_slot] = lg;
         return dst_tk;
     };
 
@@ -4168,7 +4216,7 @@ static bool nb_run_episode(
                     bctx->d_suf_off, bctx->d_tok_ep, bctx->d_tok_tloc,
                     mqa_O, mqa_LSE, T, H_mqa, bctx->P, 1.0f / std::sqrt(float(Hd)));
             } else {
-                const int32_t * tk = compute_sparse_topk(L, mi, x_att, p0, T, /*from_cache=*/!write_kv_cache);
+                const int32_t * tk = compute_sparse_topk(L, mi, x_att, lg, p0, T, mc_leg_slot);
                 k_nb_mqa_fwd<<<T, dim3(32, 16), 0, stream>>>(
                     q_buf, K_all + size_t(mi) * N * Hd, V_all + size_t(mi) * N * Hd,
                     tk, mqa_O, mqa_LSE, T, H_mqa, p0, K_sp, 1.0f / std::sqrt(float(Hd)));
@@ -4754,7 +4802,7 @@ static bool nb_run_episode(
                     if (L.ffn_kind != 0) {
                         CUDA_CHECK(cudaMemcpyAsync(att_out, mc_mqa_att + mslot * mc_mqa_att_1, size_t(T) * D * sizeof(float), cudaMemcpyDeviceToDevice, stream));
                     }
-                    if (!is_batched) mqa_tk = compute_sparse_topk(L, mi, x_att, p0, T, /*from_cache=*/true);
+                    if (!is_batched) mqa_tk = compute_sparse_topk(L, mi, x_att, lg, p0, T, cur_leg_mc_slot);
                 } else {
                     dense_fwd_recomp(L, NB_PROJ_Q, x_att, q_buf, T);
                     if (mqa_ste_f8) {
@@ -4766,7 +4814,7 @@ static bool nb_run_episode(
                             bctx->d_suf_off, bctx->d_tok_ep, bctx->d_tok_tloc,
                             mqa_O, mqa_LSE, T, H_mqa, bctx->P, 1.0f / std::sqrt(float(Hd)));
                     } else {
-                        mqa_tk = compute_sparse_topk(L, mi, x_att, p0, T, /*from_cache=*/true);
+                        mqa_tk = compute_sparse_topk(L, mi, x_att, lg, p0, T, cur_leg_mc_slot);
                         k_nb_mqa_fwd<<<T, dim3(32, 16), 0, stream>>>(
                             q_buf, K_all + size_t(mi) * N * Hd, V_all + size_t(mi) * N * Hd,
                             mqa_tk, mqa_O, mqa_LSE, T, H_mqa, p0, K_sp, 1.0f / std::sqrt(float(Hd)));
