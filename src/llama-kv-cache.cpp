@@ -401,8 +401,8 @@ llama_kv_cache::llama_kv_cache(
             }
         }
         if (all_mtp_layers) {
-            int32_t win = 327680;
-            int32_t snk = 32768;
+            int32_t win = 65536;
+            int32_t snk = 8192;
             if (const char * e = std::getenv("LLAMA_MTP_DRAFT_KV_WINDOW"); e && e[0]) {
                 win = std::max<int32_t>(0, std::atoi(e));
             }
@@ -1545,6 +1545,41 @@ uint32_t llama_kv_cache::get_n_kv_slices(const llama_ubatch & ubatch) {
     return 1;
 }
 
+static inline void resolve_mtp_kv_window_for_slices(
+        uint32_t base_win,
+        uint32_t base_snk,
+        uint32_t n_slices,
+        uint32_t & out_win,
+        uint32_t & out_snk) {
+    if (base_win == 0) {
+        out_win = 0;
+        out_snk = 0;
+        return;
+    }
+    static const uint32_t env_win_c2 = []() -> uint32_t {
+        if (const char * e = std::getenv("LLAMA_MTP_DRAFT_KV_WINDOW_C2"); e && e[0]) {
+            const int v = std::atoi(e);
+            return (v > 0) ? (uint32_t) std::max<int>(2048, v) : 0u;
+        }
+        return 32768u;
+    }();
+    static const uint32_t env_win_c4 = []() -> uint32_t {
+        if (const char * e = std::getenv("LLAMA_MTP_DRAFT_KV_WINDOW_C4"); e && e[0]) {
+            const int v = std::atoi(e);
+            return (v > 0) ? (uint32_t) std::max<int>(2048, v) : 0u;
+        }
+        return 16384u;
+    }();
+    out_win = base_win;
+    if (n_slices >= 4 && env_win_c4 > 0) {
+        out_win = std::min<uint32_t>(out_win, env_win_c4);
+    } else if (n_slices >= 2 && env_win_c2 > 0) {
+        out_win = std::min<uint32_t>(out_win, env_win_c2);
+    }
+    const uint32_t max_snk = (n_slices >= 2) ? std::max<uint32_t>(1024u, out_win / 8u) : (out_win / 2u);
+    out_snk = std::min<uint32_t>(base_snk, max_snk);
+}
+
 // per slice: the sequences whose cells form the list of the slice and the min position of the cells that are not masked by the SWA
 static std::vector<llama_kv_rows_slice> get_kv_rows_slices(
         const llama_ubatch & ubatch,
@@ -1553,6 +1588,9 @@ static std::vector<llama_kv_rows_slice> get_kv_rows_slices(
         llama_swa_type swa_type,
         uint32_t mtp_kv_window = 0,
         uint32_t mtp_kv_sinks = 0) {
+    uint32_t eff_mtp_win = 0;
+    uint32_t eff_mtp_snk = 0;
+    resolve_mtp_kv_window_for_slices(mtp_kv_window, mtp_kv_sinks, n_slices, eff_mtp_win, eff_mtp_snk);
     std::vector<llama_kv_rows_slice> res(n_slices);
 
     if (n_slices == 1) {
@@ -1565,13 +1603,13 @@ static std::vector<llama_kv_rows_slice> get_kv_rows_slices(
         }
     }
 
-    if (mtp_kv_window > 0) {
+    if (eff_mtp_win > 0) {
         for (uint32_t s = 0; s < n_slices; ++s) {
             // Only apply Sink+Local slice windowing to single-sequence slices; multi-sequence union slices
             // (after clone_slot / copy_prefix_to) must use deduplicated bitset union (#1237 / #1239)!
             if (res[s].seq_ids.size() == 1) {
-                res[s].sink_local_window = (int32_t) mtp_kv_window;
-                res[s].n_sinks           = (int32_t) mtp_kv_sinks;
+                res[s].sink_local_window = (int32_t) eff_mtp_win;
+                res[s].n_sinks           = (int32_t) eff_mtp_snk;
             }
         }
     }
@@ -1607,6 +1645,9 @@ uint32_t llama_kv_cache::get_n_kv_rows(const llama_ubatch & ubatch) const {
 
     uint32_t n_max = 0;
 
+    uint32_t eff_mtp_win = 0;
+    uint32_t eff_mtp_snk = 0;
+    resolve_mtp_kv_window_for_slices(mtp_kv_window, mtp_kv_sinks, n_slices, eff_mtp_win, eff_mtp_snk);
     const auto slices = get_kv_rows_slices(ubatch, n_slices, n_swa, swa_type, mtp_kv_window, mtp_kv_sinks);
 
     for (uint32_t s = 0; s < n_slices; ++s) {
@@ -1614,8 +1655,8 @@ uint32_t llama_kv_cache::get_n_kv_rows(const llama_ubatch & ubatch) const {
         uint32_t n = 0;
         for (const llama_seq_id seq_id : slices[s].seq_ids) {
             uint32_t sn = slices[s].p_min < 0 ? cells.seq_n_cells(seq_id) : cells.seq_n_cells(seq_id, slices[s].p_min);
-            if (mtp_kv_window > 0 && slices[s].seq_ids.size() == 1 && sn > mtp_kv_window) {
-                sn = mtp_kv_window;
+            if (eff_mtp_win > 0 && slices[s].seq_ids.size() == 1 && sn > eff_mtp_win) {
+                sn = eff_mtp_win;
             }
             n += sn;
         }
