@@ -6674,7 +6674,7 @@ private:
             // #1338(1): Any warm conversation delta (f_keep >= 0.55 and delta <= 64K, or <= 4K delta on >= 512 cached
             // prefix, or short <= 4K prompt) ALWAYS preempts cold bulk prefills 100% exclusively from start to finish!
             const bool is_warm_session_delta =
-                (base_cached >= 1024 && f_keep >= 0.55f && init_delta <= 65536) ||
+                (base_cached >= 1024 && f_keep >= 0.55f && init_delta <= 131072) ||
                 (base_cached >= 512  && init_delta <= 4096);
             out_interactive = (tot <= 4096) || is_warm_session_delta;
             return true;
@@ -6808,7 +6808,7 @@ private:
         } else if (has_gen_any && has_ready_pre_any && params_base.cont_batching && mixed_duty_enabled) {
             const double eff_wait_cap_ms = (has_warm_interactive_pre && min_pending_pre_rem <= 512 && short_pre_burst < 4)
                 ? std::min<double>(env_max_decode_wait_ms, 180.0)
-                : (has_warm_interactive_pre
+                : ((has_warm_interactive_pre && min_pending_pre_rem <= 4096)
                     ? std::min<double>(env_max_decode_wait_ms, 950.0)
                     : env_max_decode_wait_ms);
             const double req_decode_ms = (last_mixed_prefill_ms > 0.0)
@@ -7713,17 +7713,18 @@ private:
                     if ((defer_generating || !generating.empty()) && !mixed_budget_sized_to_slot && rl_prefill_budget > 0) {
                         mixed_budget_sized_to_slot = true;
                         const int32_t eff_n_past_slot = slot.prompt.n_tokens() + std::max<int32_t>(0, slot.mtmd_chunk_row_off);
+                        const int32_t rem_all = std::max<int32_t>(0, slot.task->n_tokens() - eff_n_past_slot);
+                        const bool is_fast_turnaround_delta = slot_is_inter && (rem_all <= 4096);
                         int32_t dyn_cap = compute_mixed_prefill_step_cap(
                             slot, eff_n_past_slot, n_ubatch, max_mixed_chunk_cfg,
-                            heavy_prefill_backlog, slot_is_inter, eff_cold_age_boost_s);
-                        const int32_t rem_all = std::max<int32_t>(0, slot.task->n_tokens() - eff_n_past_slot);
-                        if (slot_is_inter) {
-                            const int32_t warm_delta_floor = (rem_all <= 8192) ? 512 : 384;
+                            heavy_prefill_backlog, is_fast_turnaround_delta, eff_cold_age_boost_s);
+                        if (is_fast_turnaround_delta) {
+                            const int32_t warm_delta_floor = (eff_n_past_slot <= 131072) ? 512 : 256;
                             dyn_cap = std::max<int32_t>(dyn_cap, std::min<int32_t>(n_ubatch, warm_delta_floor));
                         }
                         const int32_t rem_to_ckpt = std::max<int32_t>(0, rem_all - 24);
-                        const int32_t single_pass_absorb_floor = slot_is_inter
-                            ? ((rem_all <= 8192) ? 640 : 512)
+                        const int32_t single_pass_absorb_floor = is_fast_turnaround_delta
+                            ? ((eff_n_past_slot <= 131072) ? 640 : 512)
                             : ((eff_n_past_slot <= 131072) ? 256 : 160);
                         const int32_t max_absorb  = std::min<int32_t>(
                             n_ubatch,
