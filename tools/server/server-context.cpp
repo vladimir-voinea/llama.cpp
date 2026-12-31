@@ -998,7 +998,9 @@ struct server_slot {
     }
 
     bool can_batch_with(server_slot & other_slot) const {
-        GGML_ASSERT(task);
+        if (!task || !other_slot.task) {
+            return false;
+        }
 
         // a joint decision head reads the whole batch
         if (!task->decision.span.empty() || !other_slot.task->decision.span.empty()) {
@@ -7092,12 +7094,12 @@ private:
                 }
                 for (int32_t off = 0; off < n_slots_tot; ++off) {
                     const int32_t cand = (pre_rr_start + off) % n_slots_tot;
-                    if (slot_batched && !slot_batched->can_batch_with(slots[cand])) {
-                        continue;
-                    }
                     int32_t r = -1, np = 0;
                     bool is_inter = false;
                     if (!classify_prompt_slot(slots[cand], r, np, is_inter) || r <= 0) {
+                        continue;
+                    }
+                    if (slot_batched && !slot_batched->can_batch_with(slots[cand])) {
                         continue;
                     }
                     if (is_inter) {
