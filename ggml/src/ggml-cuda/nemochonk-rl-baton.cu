@@ -3551,15 +3551,17 @@ static __global__ void k_nb_fill_f32(float * __restrict__ dst, float val, int64_
 
 // Query live unified CPU+GPU MemAvailable on Grace-Blackwell GB10 UMA and size
 // transient end-of-wave Baton activation caches dynamically while keeping a hard
-// 16 GiB safety reserve (100% freed when ggml_cuda_nemochonk_rl_baton_step exits!).
+// >= 13.0 GiB MemAvailable safety floor during KV-suspended backward (100% freed when baton_step exits!).
 static size_t nb_dynamic_uma_cache_budget_bytes() {
     if (const char * e_dis = std::getenv("NB_DISABLE_AUTO_CACHE"); e_dis && e_dis[0] == '1') {
         const size_t mb = std::getenv("NB_CACHE_MB") ? size_t(std::max(512, std::atoi(std::getenv("NB_CACHE_MB")))) : size_t(4096);
         return mb << 20;
     }
     const size_t floor_bytes = (std::getenv("NB_CACHE_MB") ? size_t(std::max(512, std::atoi(std::getenv("NB_CACHE_MB")))) : size_t(4096)) << 20;
-    const size_t max_bytes   = (std::getenv("NB_MAX_CACHE_MB") ? size_t(std::max(1024, std::atoi(std::getenv("NB_MAX_CACHE_MB")))) : size_t(20480)) << 20;
-    const size_t reserve_bytes = (std::getenv("NB_UMA_RESERVE_MB") ? size_t(std::max(8192, std::atoi(std::getenv("NB_UMA_RESERVE_MB")))) : size_t(16384)) << 20;
+    const size_t max_bytes   = (std::getenv("NB_MAX_CACHE_MB") ? size_t(std::max(1024, std::atoi(std::getenv("NB_MAX_CACHE_MB")))) : size_t(36864)) << 20;
+    const bool force_res     = (std::getenv("NB_FORCE_UMA_RESERVE") && std::getenv("NB_FORCE_UMA_RESERVE")[0] == '1');
+    const size_t env_res_mb  = std::getenv("NB_UMA_RESERVE_MB") ? size_t(std::max(8192, std::atoi(std::getenv("NB_UMA_RESERVE_MB")))) : size_t(16384);
+    const size_t susp_res_mb = std::getenv("NB_SUSPENDED_RESERVE_MB") ? size_t(std::max(10240, std::atoi(std::getenv("NB_SUSPENDED_RESERVE_MB")))) : size_t(13312);
 
     size_t avail_kb = 0;
     if (FILE * fp = std::fopen("/proc/meminfo", "r")) {
@@ -3577,6 +3579,9 @@ static size_t nb_dynamic_uma_cache_budget_bytes() {
         return floor_bytes;
     }
     const size_t avail_bytes = avail_kb * 1024ULL;
+    // When 8x262K KV pool is suspended for Baton backward (avail >= 32 GiB), use the 13 GiB hard safety floor
+    // even if the outer worker shell still carries legacy NB_UMA_RESERVE_MB=18432 (unless NB_FORCE_UMA_RESERVE=1).
+    const size_t reserve_bytes = ((!force_res && avail_bytes >= (size_t(32) << 30)) ? std::min(env_res_mb, susp_res_mb) : env_res_mb) << 20;
     if (avail_bytes <= reserve_bytes + floor_bytes) {
         return floor_bytes;
     }
@@ -3734,25 +3739,46 @@ static bool nb_run_episode(
         st.b_mc_lora_tmp_up.cap + st.b_mc_lora_tmp_dn.cap +
         st.b_mc_mqa_q.cap + st.b_mc_mqa_O.cap + st.b_mc_mqa_LSE.cap + st.b_mc_mqa_att.cap + st.b_mc_mqa_tk.cap;
     const size_t already_cached_bytes = st.b_S_in_layers.cap + st.b_S_final_legs.cap + cur_mc_cap;
+    const size_t already_mand_bytes   = st.b_H_legs.cap + st.b_conv_legs.cap + st.b_H_ckpt.cap + st.b_conv_ckpt.cap +
+        st.b_K_all.cap + st.b_V_all.cap + st.b_dK_all.cap + st.b_dV_all.cap +
+        st.b_idx_k_all.cap + st.b_idx_scores.cap + st.b_idx_topk_all.cap + st.b_h_last_ep.cap;
     const size_t H_one_sz_pre    = size_t(H_gdp) * 64 * 128;
     const size_t conv_one_sz_pre = size_t(3) * C_gdp;
-    const int h_stride_env_pre = std::getenv("NB_H_STRIDE") ? std::max(1, std::atoi(std::getenv("NB_H_STRIDE"))) : 0;
-    const int h_stride_pre = (!bctx && n_legs > 64) ? (h_stride_env_pre > 0 ? h_stride_env_pre : 8) : ((h_stride_env_pre > 1 && !bctx) ? h_stride_env_pre : 1);
-    const int n_h_slots_pre = (h_stride_pre > 1) ? (h_stride_pre + 1) : (n_legs + 1);
-    const int n_h_ckpts_pre = (h_stride_pre > 1) ? ((n_legs + h_stride_pre - 1) / h_stride_pre + 1) : 0;
     const int idx_score_chunk_pre = std::min(Tmax, std::getenv("NB_IDX_SCORE_CHUNK") ? std::max(16, std::atoi(std::getenv("NB_IDX_SCORE_CHUNK"))) : 128);
-    const size_t mandatory_n_bytes =
-        size_t(n_h_slots_pre + n_h_ckpts_pre) * n_gdp * (H_one_sz_pre + conv_one_sz_pre) * sizeof(float) +
+    const size_t full_slot_bytes = one_leg_S_bytes + one_leg_Sfin_bytes + (want_mc ? per_leg_mc_bytes : 0);
+    const size_t one_tk_leg_bytes = (need_sparse_pre && trunk_bwd) ? (size_t(std::max(1, n_mqa)) * mc_mqa_tk_1 * sizeof(int32_t)) : 0ULL;
+    const size_t mandatory_base_bytes =
         size_t(n_mqa) * N * Hd * 4ULL * sizeof(float) +
         (need_sparse_pre ? (size_t(n_mqa) * N * m.idx_head_dim + size_t(idx_score_chunk_pre) * N) * sizeof(float) : 0ULL) +
-        (need_sparse_pre && trunk_bwd ? size_t(std::max(1, h_stride_pre)) * size_t(std::max(1, n_mqa)) * mc_mqa_tk_1 * sizeof(int32_t) : 0ULL) +
         (want_mtp ? size_t(N) * D * sizeof(float) : 0ULL) +
         (size_t(3) << 30);
     const size_t raw_cache_budget = nb_dynamic_uma_cache_budget_bytes();
-    const size_t eff_cache_budget = (raw_cache_budget > mandatory_n_bytes) ? (raw_cache_budget - mandatory_n_bytes) : 0ULL;
-    const size_t unified_cache_cap = eff_cache_budget + already_cached_bytes;
-    const size_t full_slot_bytes = one_leg_S_bytes + one_leg_Sfin_bytes + (want_mc ? per_leg_mc_bytes : 0);
+    const size_t total_uma_pool   = raw_cache_budget + already_cached_bytes + already_mand_bytes;
+
+    // Auto-upgrade h_stride -> 1 whenever full unstrided H_legs(n_legs + 1) (~2.74 GiB at 188K) + 1 full slot fits in free UMA
+    // (eliminates the entire 88-leg 40-layer PASS 2 h_stride block replay even if outer env still carries NB_H_STRIDE=8!).
+    const bool force_h_stride = (std::getenv("NB_FORCE_H_STRIDE") && std::getenv("NB_FORCE_H_STRIDE")[0] == '1');
+    const int h_stride_env_pre = std::getenv("NB_H_STRIDE") ? std::max(1, std::atoi(std::getenv("NB_H_STRIDE"))) : 0;
+    const int h_stride_cfg = (!bctx && n_legs > 64) ? (h_stride_env_pre > 0 ? h_stride_env_pre : 8) : ((h_stride_env_pre > 1 && !bctx) ? h_stride_env_pre : 1);
+    const size_t h1_bytes = size_t(n_legs + 1) * n_gdp * (H_one_sz_pre + conv_one_sz_pre) * sizeof(float);
+    const bool can_fit_h1 = (!bctx && !force_h_stride && n_legs <= 160 &&
+        (mandatory_base_bytes + h1_bytes + one_tk_leg_bytes + full_slot_bytes <= total_uma_pool));
+    const int h_stride_pre = can_fit_h1 ? 1 : h_stride_cfg;
+    const int n_h_slots_pre = (h_stride_pre > 1) ? (h_stride_pre + 1) : (n_legs + 1);
+    const int n_h_ckpts_pre = (h_stride_pre > 1) ? ((n_legs + h_stride_pre - 1) / h_stride_pre + 1) : 0;
     const int n_active_legs = trunk_bwd ? std::max(1, last_active_leg + 1) : 1;
+
+    // Priority 1: expand blk_mqa_tk LIFO ring from h_stride_pre up to n_active_legs (128 MiB/leg) so PASS 2a skips O(N^2) top-K too!
+    const size_t mand_no_tk_bytes = mandatory_base_bytes +
+        size_t(n_h_slots_pre + n_h_ckpts_pre) * n_gdp * (H_one_sz_pre + conv_one_sz_pre) * sizeof(float);
+    const int min_tk_legs = std::max(1, h_stride_pre);
+    int eff_tk_stride_pre = min_tk_legs;
+    if (one_tk_leg_bytes > 0 && total_uma_pool > mand_no_tk_bytes + full_slot_bytes + size_t(min_tk_legs) * one_tk_leg_bytes) {
+        const size_t tk_avail = total_uma_pool - (mand_no_tk_bytes + full_slot_bytes);
+        eff_tk_stride_pre = std::min<int>(n_active_legs, std::max<int>(min_tk_legs, int(tk_avail / one_tk_leg_bytes)));
+    }
+    const size_t mandatory_n_bytes = mand_no_tk_bytes + size_t(eff_tk_stride_pre) * one_tk_leg_bytes;
+    const size_t unified_cache_cap = (total_uma_pool > mandatory_n_bytes) ? (total_uma_pool - mandatory_n_bytes) : 0ULL;
     const int n_s_cache_legs = trunk_bwd
         ? std::min<int>(n_active_legs, std::max<int>(1, int(unified_cache_cap / std::max<size_t>(full_slot_bytes, 1))))
         : 1;
@@ -3845,10 +3871,11 @@ static bool nb_run_episode(
     const size_t conv_one_sz = size_t(3) * C_gdp;
     // Strided GDP state checkpointing for long trajectories (>64 legs, e.g. 524k -> 256 legs):
     // saves ~6.3 GiB at 524k with 100% bit-exact block replay in PASS 2!
-    const int h_stride_env = std::getenv("NB_H_STRIDE") ? std::max(1, std::atoi(std::getenv("NB_H_STRIDE"))) : 0;
-    const int h_stride = (!bctx && n_legs > 64) ? (h_stride_env > 0 ? h_stride_env : 8) : ((h_stride_env > 1 && !bctx) ? h_stride_env : 1);
-    const int n_h_slots = (h_stride > 1) ? (h_stride + 1) : (n_legs + 1);
-    const int n_h_ckpts = (h_stride > 1) ? ((n_legs + h_stride - 1) / h_stride + 1) : 0;
+    const int h_stride = h_stride_pre;
+    const int n_h_slots = n_h_slots_pre;
+    const int n_h_ckpts = n_h_ckpts_pre;
+    const size_t h_legs_need_bytes = size_t(n_h_slots) * n_gdp * H_one_sz * sizeof(float);
+    if (st.b_H_legs.cap > h_legs_need_bytes + (size_t(512) << 20)) { st.b_H_legs.release(); st.b_conv_legs.release(); }
     auto * H_legs      = st.b_H_legs.ensure<float>(size_t(n_h_slots) * n_gdp * H_one_sz);
     auto * conv_legs   = st.b_conv_legs.ensure<float>(size_t(n_h_slots) * n_gdp * conv_one_sz);
     auto * H_ckpt      = (n_h_ckpts > 0) ? st.b_H_ckpt.ensure<float>(size_t(n_h_ckpts) * n_gdp * H_one_sz) : nullptr;
@@ -3869,10 +3896,13 @@ static bool nb_run_episode(
         st.b_idx_k_all.release(); st.b_idx_q.release(); st.b_idx_w.release();
         st.b_idx_ln.release(); st.b_idx_scores.release(); st.b_idx_topk.release(); st.b_idx_topk_all.release();
     }
-    // Bounded h_stride-block sparse top-K cache [eff_tk_stride, n_mqa, Tmax, K_sp] (1.00 GiB for h_stride=8, 128 MiB for h_stride=1)
-    // + tail-window mc_mqa_tk [n_s_cache_legs, n_mqa, Tmax, K_sp] (128 MiB/leg): eliminates 100% of PASS 2a and PASS 2c O(N^2) indexer/radix recomputes!
-    const int eff_tk_stride = std::max(1, h_stride);
-    if ((!need_sparse || !trunk_bwd) && st.b_idx_topk_all.cap > 0) st.b_idx_topk_all.release();
+    // Bounded LIFO ring / h_stride-block sparse top-K cache [eff_tk_stride, n_mqa, Tmax, K_sp] (128 MiB/leg, dynamically sized up to n_active_legs!)
+    // + tail-window mc_mqa_tk [n_s_cache_legs, n_mqa, Tmax, K_sp]: eliminates PASS 2 h_stride replay AND PASS 2a/2c O(N^2) indexer/radix recomputes!
+    const int eff_tk_stride = eff_tk_stride_pre;
+    const size_t blk_tk_need_bytes = (need_sparse && trunk_bwd) ? (size_t(eff_tk_stride) * size_t(std::max(1, n_mqa)) * mc_mqa_tk_1 * sizeof(int32_t)) : 0ULL;
+    if ((!need_sparse || !trunk_bwd || st.b_idx_topk_all.cap > blk_tk_need_bytes + (size_t(512) << 20)) && st.b_idx_topk_all.cap > 0) {
+        st.b_idx_topk_all.release();
+    }
     const int idx_score_chunk = std::min(Tmax, std::getenv("NB_IDX_SCORE_CHUNK") ? std::max(16, std::atoi(std::getenv("NB_IDX_SCORE_CHUNK"))) : 128);
     float   * idx_k_all     = need_sparse ? st.b_idx_k_all.ensure<float>(size_t(n_mqa) * N * m.idx_head_dim) : nullptr;
     float   * idx_q         = need_sparse ? st.b_idx_q.ensure<float>(size_t(Tmax) * m.idx_n_head * m.idx_head_dim) : nullptr;
