@@ -6714,7 +6714,8 @@ private:
                         continue;
                     }
                     if (is_inter) {
-                        if (r < best_inter_rem) {
+                        const bool cand_mm_inflight = slots[cand].async_mtmd.is_inflight();
+                        if (!cand_mm_inflight && r < best_inter_rem) {
                             best_inter_rem  = r;
                             best_inter_cand = cand;
                         }
@@ -6736,7 +6737,9 @@ private:
                         }
                     }
                 }
-                if (best_inter_cand >= 0 && (short_pre_burst < 12 || best_bulk_cand < 0)) {
+                if (best_inter_cand >= 0) {
+                    // Warm turn deltas (<=16K delta on warm tab, or <=2K short request) ALWAYS run strictly ahead of
+                    // cold (>16K remaining) bulk prefills without ever yielding back after 12 slices (#1282)!
                     pre_rr_start = best_inter_cand;
                     ++short_pre_burst;
                 } else if (first_unstarted_bulk >= 0 && (has_warm_donor_ready || bulk_srpf_streak >= 6)) {
@@ -7302,9 +7305,13 @@ private:
                             slot, eff_n_past_slot, n_ubatch, max_mixed_chunk_cfg,
                             heavy_prefill_backlog, slot_is_inter);
                         const int32_t rem_all = std::max<int32_t>(0, slot.task->n_tokens() - eff_n_past_slot);
+                        if (slot_is_inter) {
+                            const int32_t warm_delta_floor = (rem_all <= 8192) ? 512 : 384;
+                            dyn_cap = std::max<int32_t>(dyn_cap, std::min<int32_t>(n_ubatch, warm_delta_floor));
+                        }
                         const int32_t rem_to_ckpt = std::max<int32_t>(0, rem_all - 24);
                         const int32_t single_pass_absorb_floor = slot_is_inter
-                            ? ((eff_n_past_slot <= 131072) ? 512 : 256)
+                            ? ((rem_all <= 8192) ? 640 : 512)
                             : ((eff_n_past_slot <= 131072) ? 256 : 160);
                         const int32_t max_absorb  = std::min<int32_t>(
                             n_ubatch,
