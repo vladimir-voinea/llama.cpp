@@ -1252,6 +1252,40 @@ public:
     std::unordered_map<std::string, rl_mm_cache_entry> rl_mm_cache;
     std::deque<std::string> rl_mm_cache_lru;
     size_t rl_mm_cache_bytes = 0;
+    bool   rl_baton_kv_suspended_tgt = false;
+    bool   rl_baton_kv_suspended_dft = false;
+
+    void ensure_rl_baton_kv_resumed() {
+        if (!rl_baton_kv_suspended_tgt && !rl_baton_kv_suspended_dft) {
+            return;
+        }
+        const bool was_tgt = rl_baton_kv_suspended_tgt;
+        const bool was_dft = rl_baton_kv_suspended_dft;
+        rl_baton_kv_suspended_tgt = false;
+        rl_baton_kv_suspended_dft = false;
+        if (was_tgt && ctx_tgt) {
+            llama_resume_after_rl_baton(ctx_tgt);
+            batch.view = common_batch(ctx_tgt);
+            common_set_adapter_lora(ctx_tgt, params_base.lora_adapters);
+        }
+        if (was_dft && ctx_dft) {
+            llama_resume_after_rl_baton(ctx_dft);
+            if (!dft_lora_adapters.empty()) {
+                common_set_adapter_lora(ctx_dft, dft_lora_adapters);
+            }
+            if (spec) {
+                spec.reset();
+                spec.reset(common_speculative_init(params_base.speculative, params_base.n_parallel));
+            }
+        }
+        if (was_tgt || was_dft) {
+            for (auto & s : slots) {
+                s.mem.init(ctx_tgt, ctx_dft);
+                s.spec = spec.get();
+            }
+            SRV_INF("%s", "[rl-baton] resumed 8x262K KV/sched pool after Baton backward\n");
+        }
+    }
 
     static size_t rl_mm_cache_max_bytes() {
         const int mb = std::getenv("LLAMA_RL_MM_CACHE_MB") ? std::max(256, std::atoi(std::getenv("LLAMA_RL_MM_CACHE_MB"))) : 3072;
@@ -3952,6 +3986,16 @@ private:
             return false;
         }
 
+        if ((rl_baton_kv_suspended_tgt || rl_baton_kv_suspended_dft) &&
+            task.type != SERVER_TASK_TYPE_RL_BATON_STEP &&
+            task.type != SERVER_TASK_TYPE_RL_BATON_GRADS_EXPORT &&
+            task.type != SERVER_TASK_TYPE_RL_BATON_FD_CHECK &&
+            task.type != SERVER_TASK_TYPE_RL_ENCODE_IMAGE &&
+            task.type != SERVER_TASK_TYPE_METRICS &&
+            task.type != SERVER_TASK_TYPE_SLOT_GET) {
+            ensure_rl_baton_kv_resumed();
+        }
+
         switch (task.type) {
             case SERVER_TASK_TYPE_COMPLETION:
             case SERVER_TASK_TYPE_INFILL:
@@ -5307,37 +5351,6 @@ private:
 
                         llama_rl_baton_step_result bres{};
                         {
-                            bool suspended_tgt_mem = false;
-                            bool suspended_dft_mem = false;
-                            struct rl_baton_kv_suspend_guard {
-                                server_context_impl * self;
-                                bool & flag_tgt;
-                                bool & flag_dft;
-                                ~rl_baton_kv_suspend_guard() {
-                                    if (flag_tgt && self->ctx_tgt) {
-                                        llama_resume_after_rl_baton(self->ctx_tgt);
-                                        self->batch.view = common_batch(self->ctx_tgt);
-                                        common_set_adapter_lora(self->ctx_tgt, self->params_base.lora_adapters);
-                                    }
-                                    if (flag_dft && self->ctx_dft) {
-                                        llama_resume_after_rl_baton(self->ctx_dft);
-                                        if (!self->dft_lora_adapters.empty()) {
-                                            common_set_adapter_lora(self->ctx_dft, self->dft_lora_adapters);
-                                        }
-                                        if (self->spec) {
-                                            self->spec.reset();
-                                            self->spec.reset(common_speculative_init(self->params_base.speculative, self->params_base.n_parallel));
-                                        }
-                                    }
-                                    if (flag_tgt || flag_dft) {
-                                        for (auto & s : self->slots) {
-                                            s.mem.init(self->ctx_tgt, self->ctx_dft);
-                                            s.spec = self->spec.get();
-                                        }
-                                    }
-                                }
-                            } kv_suspend_guard{ this, suspended_tgt_mem, suspended_dft_mem };
-
                             bool any_active_slot = false;
                             for (const auto & s : slots) {
                                 if (s.is_processing()) { any_active_slot = true; break; }
@@ -5345,9 +5358,9 @@ private:
                             const int suspend_below_mb = std::getenv("LLAMA_RL_SUSPEND_KV_BWD_BELOW_MB")
                                 ? std::atoi(std::getenv("LLAMA_RL_SUSPEND_KV_BWD_BELOW_MB"))
                                 : 57344; // default 56 GiB: auto-suspends 8 x 262K KV pools on 128 GB GB10 & 32 GB V100!
-                            size_t free_b = 0, total_b = 0;
-                            ggml_backend_dev_t gpu_dev = nullptr;
-                            if (!any_active_slot && suspend_below_mb > 0) {
+                            if (!any_active_slot && suspend_below_mb > 0 && !rl_baton_kv_suspended_tgt) {
+                                size_t free_b = 0, total_b = 0;
+                                ggml_backend_dev_t gpu_dev = nullptr;
                                 for (size_t di = 0; di < ggml_backend_dev_count(); ++di) {
                                     ggml_backend_dev_t dev_i = ggml_backend_dev_get(di);
                                     if (!dev_i) continue;
@@ -5358,25 +5371,27 @@ private:
                                         break;
                                     }
                                 }
-                            }
-                            if (!any_active_slot && suspend_below_mb > 0 && total_b > 0 && free_b < (size_t(suspend_below_mb) << 20)) {
-                                clear_all_caches_for_rl();
-                                if (ctx_dft) {
-                                    llama_suspend_for_rl_baton(ctx_dft);
-                                    suspended_dft_mem = true;
+                                if (total_b > 0 && free_b < (size_t(suspend_below_mb) << 20)) {
+                                    clear_all_caches_for_rl();
+                                    if (ctx_dft && !rl_baton_kv_suspended_dft) {
+                                        llama_suspend_for_rl_baton(ctx_dft);
+                                        rl_baton_kv_suspended_dft = true;
+                                    }
+                                    llama_suspend_for_rl_baton(ctx_tgt);
+                                    rl_baton_kv_suspended_tgt = true;
+                                    size_t free_after = 0, total_after = 0;
+                                    if (gpu_dev) {
+                                        ggml_backend_dev_memory(gpu_dev, &free_after, &total_after);
+                                    }
+                                    SRV_INF("[rl-baton] suspended idle 8x262K KV/sched for Baton backward (free_mem=%.2f GiB -> %.2f GiB)\n",
+                                            (double) free_b / (1024.0 * 1024.0 * 1024.0),
+                                            (double) free_after / (1024.0 * 1024.0 * 1024.0));
                                 }
-                                llama_suspend_for_rl_baton(ctx_tgt);
-                                suspended_tgt_mem = true;
-                                size_t free_after = 0, total_after = 0;
-                                if (gpu_dev) {
-                                    ggml_backend_dev_memory(gpu_dev, &free_after, &total_after);
-                                }
-                                SRV_INF("[rl-baton] suspended idle 8x262K KV/sched for Baton backward (free_mem=%.2f GiB -> %.2f GiB)\n",
-                                        (double) free_b / (1024.0 * 1024.0 * 1024.0),
-                                        (double) free_after / (1024.0 * 1024.0 * 1024.0));
                             }
 
-                            if (!llama_rl_baton_step_with_mtp(
+                            bool step_ok = false;
+                            try {
+                                step_ok = llama_rl_baton_step_with_mtp(
                                     ctx_tgt,
                                     want_mtp_rider ? ctx_dft : nullptr,
                                     c_eps.data(),
@@ -5384,8 +5399,20 @@ private:
                                     &cfg,
                                     &bres,
                                     want_mtp_rider ? &mcfg : nullptr,
-                                    want_mtp_rider ? &mres : nullptr) || !bres.ok) {
+                                    want_mtp_rider ? &mres : nullptr) && bres.ok;
+                            } catch (...) {
+                                ensure_rl_baton_kv_resumed();
+                                throw;
+                            }
+                            if (!step_ok) {
+                                ensure_rl_baton_kv_resumed();
                                 throw std::runtime_error(bres.err[0] ? std::string(bres.err) : std::string("llama_rl_baton_step failed"));
+                            }
+                            // Keep 8x262K KV lazily suspended across multi-segment do_step=0 gradient accumulation
+                            // (eliminates 29.4 GiB KV free/realloc OOM spikes between segments, #1471!); resume
+                            // automatically on do_step!=0, found_inf!=0, or first non-Baton task!
+                            if (cfg.do_step != 0 || bres.found_inf != 0) {
+                                ensure_rl_baton_kv_resumed();
                             }
                         }
 
@@ -5893,6 +5920,7 @@ private:
                 return; // skip further processing
 
             } else {
+                ensure_rl_baton_kv_resumed();
                 SRV_DBG("%s", "posting NEXT_RESPONSE\n");
 
                 server_task task(SERVER_TASK_TYPE_NEXT_RESPONSE);

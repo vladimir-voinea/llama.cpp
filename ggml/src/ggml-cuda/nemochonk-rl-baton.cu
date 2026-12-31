@@ -3564,7 +3564,7 @@ static size_t nb_dynamic_uma_cache_budget_bytes() {
     const size_t max_bytes   = (std::getenv("NB_MAX_CACHE_MB") ? size_t(std::max(1024, std::atoi(std::getenv("NB_MAX_CACHE_MB")))) : size_t(36864)) << 20;
     const bool force_res     = (std::getenv("NB_FORCE_UMA_RESERVE") && std::getenv("NB_FORCE_UMA_RESERVE")[0] == '1');
     const size_t env_res_mb  = std::getenv("NB_UMA_RESERVE_MB") ? size_t(std::max(8192, std::atoi(std::getenv("NB_UMA_RESERVE_MB")))) : size_t(16384);
-    const size_t susp_res_mb = std::getenv("NB_SUSPENDED_RESERVE_MB") ? size_t(std::max(10240, std::atoi(std::getenv("NB_SUSPENDED_RESERVE_MB")))) : size_t(13312);
+    const size_t susp_res_mb = std::getenv("NB_SUSPENDED_RESERVE_MB") ? size_t(std::max(10240, std::atoi(std::getenv("NB_SUSPENDED_RESERVE_MB")))) : size_t(15360);
 
     size_t avail_kb = 0;
     if (FILE * fp = std::fopen("/proc/meminfo", "r")) {
@@ -4423,7 +4423,7 @@ static bool nb_run_episode(
     std::vector<uint64_t> cur_pfx_mm_hashes;
     const bool allow_ep_pfx = (trunk_bwd && fast_tc && !bctx && router_id_mode == 0 && leg_len >= 256 && h_stride == 1);
     if (allow_ep_pfx) {
-        const int default_max_pfx_toks = want_mtp ? 32768 : 65536;
+        const int default_max_pfx_toks = want_mtp ? 24576 : 49152;
         const int env_max_pfx_toks = std::getenv("NB_PFX_MAX_TOKENS")
             ? std::clamp<int>(std::atoi(std::getenv("NB_PFX_MAX_TOKENS")), 0, 131072)
             : default_max_pfx_toks;
@@ -6313,13 +6313,19 @@ bool ggml_cuda_nemochonk_rl_baton_copy_grad(
         float        * dst_host_f32,
         int64_t        numel,
         double       * out_loss_scale) {
-    if (!backend || !f16_ptr || !dst_host_f32 || numel <= 0) return false;
+    if (!backend) return false;
     auto * ctx = reinterpret_cast<ggml_backend_cuda_context *>(backend->context);
     ggml_cuda_set_device(ctx->device);
     cudaStream_t stream = ctx->stream();
 
     auto & st = get_nb_state();
     std::lock_guard<std::mutex> lk(st.mu);
+    if (!f16_ptr && !dst_host_f32 && numel == 0) {
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        st.release_step_scratch(/*keep_prefix_cache=*/false);
+        return true;
+    }
+    if (!f16_ptr || !dst_host_f32 || numel <= 0) return false;
     if (st.b_pfx_K.cap > 0 || st.b_pfx_H.cap > 0) {
         st.release_prefix_cache();
     }
