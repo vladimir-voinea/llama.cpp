@@ -6807,9 +6807,20 @@ private:
                     : (heavy_prefill_backlog
                         ? std::min<int32_t>(env_mixed_decode_duty_pct, env_heavy_decode_duty_pct)
                         : env_mixed_decode_duty_pct)));
+        static const bool rl_cobatch_prompt_explicit = []() -> bool {
+            const char * e = std::getenv("LLAMA_COBATCH_PROMPT_MAX");
+            return (e && e[0]);
+        }();
+        static const int32_t rl_cobatch_prompt_env = []() -> int32_t {
+            const char * e = std::getenv("LLAMA_COBATCH_PROMPT_MAX");
+            return (e && e[0]) ? std::max<int32_t>(0, std::atoi(e)) : 512;
+        }();
         const int32_t eff_decode_duty_pct = base_decode_duty_pct;
         const bool mixed_duty_enabled = (eff_decode_duty_pct > 0) && (env_decode_prio_steps != 0);
         const bool rl_throughput_prefill = !mixed_duty_enabled || (env_mixed_decode_duty_pct <= 25) || env_prefill_fifo;
+        const int32_t rl_cobatch_prompt_cap = rl_cobatch_prompt_explicit
+            ? rl_cobatch_prompt_env
+            : (rl_throughput_prefill ? 0 : 512);
         const double mixed_duty_ratio = (eff_decode_duty_pct > 0)
             ? ((double) eff_decode_duty_pct / (double) (100 - eff_decode_duty_pct))
             : 0.0;
@@ -6832,6 +6843,20 @@ private:
                     : env_max_decode_wait_ms);
             const double req_decode_ms = (last_mixed_prefill_ms > 0.0)
                 ? std::clamp<double>(mixed_duty_ratio * last_mixed_prefill_ms, 25.0, eff_wait_cap_ms)
+                : 0.0;
+            if (last_mixed_prefill_ms > 0.0 && (mixed_decode_streak < 1 || accum_decode_ms < req_decode_ms)) {
+                ++mixed_decode_streak;
+                block_prefill_this_tick = true;
+            } else {
+                mixed_decode_streak = 0;
+                defer_generating = true;
+            }
+        } else if (has_gen_any && has_ready_pre_any && params_base.cont_batching && (rl_cobatch_prompt_cap <= 0 || rl_throughput_prefill)) {
+            // #1464: NEVER mix multi-slot decode + 2048-tok prefill inside one unified-KV ubatch (avoids
+            // llama_kv_cache::get_n_kv_slices union-slice fallback across 1.3M+ KV cells!). Alternate pure
+            // single-slot n_ubatch MMA prefill ticks with pure uniform DFlash-2 decode ticks even at duty=0.
+            const double req_decode_ms = (last_mixed_prefill_ms > 0.0)
+                ? std::clamp<double>(0.25 * last_mixed_prefill_ms, 20.0, 250.0)
                 : 0.0;
             if (last_mixed_prefill_ms > 0.0 && (mixed_decode_streak < 1 || accum_decode_ms < req_decode_ms)) {
                 ++mixed_decode_streak;
@@ -7116,9 +7141,9 @@ private:
         if (!defer_generating) {
             enqueue_generating_slots();
             tick_had_generating = !generating.empty();
-            // #1312(2): Keep decode ticks 100% pure decode even if a new HTTP prompt request arrived mid-tick inside
-            // yield_to_queue during common_speculative_draft (prevents split_equal double-ubatch splits & CUDA Graph breaks)!
-            if (tick_had_generating && mixed_duty_enabled && env_decode_prio_steps != 0) {
+            // #1312(2) / #1464: Keep decode ticks 100% pure decode even if a new HTTP prompt request arrived mid-tick
+            // inside yield_to_queue during common_speculative_draft (prevents multi-seq union-slice fattn & Graph breaks)!
+            if (tick_had_generating && ((mixed_duty_enabled && env_decode_prio_steps != 0) || rl_cobatch_prompt_cap <= 0 || rl_throughput_prefill)) {
                 block_prefill_this_tick = true;
             }
         }
@@ -7128,10 +7153,6 @@ private:
         // (`is_single_ubatch == true`), preserving GPU-resident RL sampling (`0 MB` PCIe D2H) and
         // full DFlash-2 batch speculation without multi-ubatch head-of-line stalls (#717 Bug B),
         // while keeping co-batched prompt rows bounded (<= 512 by default) even when `-ub 2048` is used.
-        static const int32_t rl_cobatch_prompt_cap = []() -> int32_t {
-            const char * e = std::getenv("LLAMA_COBATCH_PROMPT_MAX");
-            return (e && std::atoi(e) > 0) ? std::atoi(e) : 512;
-        }();
         static const int32_t rl_interleave_chunk = []() -> int32_t {
             if (const char * e = std::getenv("LLAMA_RL_PREFILL_CHUNK"); e && e[0]) {
                 return std::max<int32_t>(0, std::atoi(e));
@@ -7141,12 +7162,12 @@ private:
         const int32_t max_mixed_chunk_cfg = (rl_interleave_chunk > 0) ? rl_interleave_chunk : env_mixed_prefill_chunk;
         int32_t n_batch  = llama_n_batch(ctx_tgt);
         int32_t n_ubatch = llama_n_ubatch(ctx_tgt);
-        const int32_t init_mixed_cap = (has_warm_interactive_pre || heavy_prefill_backlog || eff_cold_age_boost_s > 90.0)
+        const int32_t init_mixed_cap = (rl_throughput_prefill || has_warm_interactive_pre || heavy_prefill_backlog || eff_cold_age_boost_s > 90.0)
             ? std::min(n_batch, n_ubatch)
             : std::min<int32_t>(std::min(n_batch, n_ubatch), max_mixed_chunk_cfg);
         int32_t n_batch_prompt_limit = (batch.size() > 0)
             ? std::min(std::min(n_batch, n_ubatch), (int32_t) batch.size() + rl_cobatch_prompt_cap)
-            : (defer_generating
+            : ((defer_generating || rl_throughput_prefill)
                 ? init_mixed_cap
                 : n_batch);
         int32_t rl_prefill_budget = block_prefill_this_tick
@@ -7154,8 +7175,8 @@ private:
             : (defer_generating
                 ? init_mixed_cap
                 : (!generating.empty()
-                    ? ((rl_interleave_chunk > 0) ? rl_interleave_chunk : std::max<int32_t>(1, n_batch_prompt_limit - (int32_t) batch.size()))
-                    : INT32_MAX));
+                    ? ((rl_cobatch_prompt_cap <= 0) ? 0 : ((rl_interleave_chunk > 0) ? rl_interleave_chunk : std::max<int32_t>(1, n_batch_prompt_limit - (int32_t) batch.size())))
+                    : (rl_throughput_prefill ? init_mixed_cap : INT32_MAX)));
         bool mixed_budget_sized_to_slot = false;
 
         auto & alora_scale       = batch.alora_scale;
@@ -7336,11 +7357,13 @@ private:
                     int32_t slot_rem_cls = -1, slot_np_cls = 0;
                     bool slot_is_inter = false;
                     classify_prompt_slot(slot, slot_rem_cls, slot_np_cls, slot_is_inter);
-                    if (lead_slot_selected && !rl_throughput_prefill) {
-                        if (lead_slot_is_interactive || !slot_is_inter || slot_np_cls > 32768 || batch.size() >= 512) {
+                    if (lead_slot_selected) {
+                        // #1464: Under RL throughput / unified-KV prefill, strictly keep 1 prompt sequence per ubatch
+                        // (ubatch.n_seqs_unq == 1) so llama_kv_cache::get_n_kv_slices never merges multi-slot KV spans!
+                        if (rl_throughput_prefill || lead_slot_is_interactive || !slot_is_inter || slot_np_cls > 32768 || batch.size() >= 512) {
                             return;
                         }
-                    } else if (!lead_slot_selected) {
+                    } else {
                         lead_slot_selected       = true;
                         lead_slot_is_interactive = slot_is_inter;
                         if (!rl_throughput_prefill && !has_gen_any && !defer_generating && !slot_is_inter && has_tool_turnaround_sibling) {
@@ -7866,7 +7889,8 @@ private:
                         }
                     }
 
-                    bool has_mtmd = false;
+                    bool has_mtmd  = false;
+                    bool has_rl_mm = false;
                     const bool is_mixed_prefill_tick  = (has_gen_any || defer_generating || !generating.empty());
                     const bool is_sliced_prefill_tick = is_mixed_prefill_tick || (!slot_is_inter && has_tool_turnaround_sibling);
                     bool slot_has_pending_before_mm = false;
@@ -8291,6 +8315,7 @@ private:
                             slot.stats.n_prompt_processed += cn;
                             slot.stats.update_prompt_last();
                             n_empty_consecutive = 0;
+                            has_rl_mm = true;
                             if (is_mixed_prefill_tick) {
                                 tick_was_mixed_prefill = true;
                                 tick_prefill_tokens   += cn;
@@ -8326,10 +8351,14 @@ private:
                             ? env_swa_ckpt_stride
                             : std::clamp<int32_t>(n_swa_reuse / 2, 256, std::max<int32_t>(256, params_base.checkpoint_min_step)))
                         : 0;
+                    const bool has_any_mm = has_mtmd || has_rl_mm;
                     const int32_t end_ckpt_offset = std::min(n_batch, 24);
+                    const int32_t cold_swa_safety_offset = (pure_swa_part && slot.prompt.checkpoints.empty() &&
+                        params_base.n_ctx_checkpoints >= 2 && slot.task->n_tokens() >= 8192)
+                        ? 4096 : 0;
                     const int64_t end_ckpt_pos    = std::max<int64_t>(0, (int64_t) slot.task->n_tokens() - end_ckpt_offset);
                     const int64_t last_ckpt_ntok  = slot.prompt.checkpoints.empty() ? -1 : slot.prompt.checkpoints.back()->n_tokens;
-                    bool has_uncheckpointed_media = has_mtmd;
+                    bool has_uncheckpointed_media = has_any_mm;
                     if (!has_uncheckpointed_media && (input_tokens.has_mtmd || !slot.task->rl_mm_spans.empty())) {
                         for (int32_t mp = (int32_t) std::max<int64_t>(0, last_ckpt_ntok); mp < slot.task->n_tokens(); ++mp) {
                             if (input_tokens[mp] == LLAMA_TOKEN_NULL ||
@@ -8346,7 +8375,7 @@ private:
 
                     const int32_t rem_after_mtmd = slot.task->n_tokens() - slot.prompt.n_tokens();
                     const bool defer_post_mtmd_tail_for_ckpt =
-                        has_mtmd && do_checkpoint && want_end_ckpt && rem_after_mtmd > 0 && rem_after_mtmd <= end_ckpt_offset;
+                        has_any_mm && do_checkpoint && want_end_ckpt && rem_after_mtmd > 0 && rem_after_mtmd <= end_ckpt_offset;
 
                     // add prompt tokens for processing in the current batch
                     while (!defer_post_mtmd_tail_for_ckpt &&
@@ -8424,6 +8453,8 @@ private:
                                 if (slot.task->n_tokens() == slot.prompt.n_tokens() + n_last_0) {
                                     should_break = true;
                                 }
+                            } else if (cold_swa_safety_offset > 0 && slot.task->n_tokens() == slot.prompt.n_tokens() + cold_swa_safety_offset) {
+                                should_break = true;
                             }
                             if (!should_break && slot.task->n_tokens() == slot.prompt.n_tokens() + end_ckpt_offset) {
                                 should_break = true;
@@ -8448,9 +8479,12 @@ private:
                     const int rem_start = slot.task->n_tokens() - n_tokens_start;
                     const bool post_mtmd_tail =
                         rem_start > 0 && rem_start <= end_ckpt_offset &&
-                        n_tokens_start > 0 && input_tokens[n_tokens_start - 1] == LLAMA_TOKEN_NULL;
+                        n_tokens_start > 0 && (
+                            input_tokens[n_tokens_start - 1] == LLAMA_TOKEN_NULL ||
+                            (!slot.task->rl_mm_spans.empty() && slot.task->find_rl_mm_span(n_tokens_start - 1) != nullptr));
                     const bool at_ckpt_boundary = want_end_ckpt && (
                         (!pure_swa_part && rem_start == std::min(n_batch, 24 + n_ubatch)) ||
+                        (cold_swa_safety_offset > 0 && rem_start == cold_swa_safety_offset) ||
                         (rem_start == end_ckpt_offset) ||
                         post_mtmd_tail);
 
@@ -8500,7 +8534,7 @@ private:
                     }
 
                     // do not checkpoint after mtmd chunks, or when 0 tokens were added in this pass
-                    do_checkpoint = do_checkpoint && !has_mtmd && (n_tokens_cur > 0);
+                    do_checkpoint = do_checkpoint && !has_any_mm && (n_tokens_cur > 0);
 
                     // no need to create checkpoints that are too close together, unless at an eligible turn boundary
                     do_checkpoint = do_checkpoint && (
