@@ -1,5 +1,7 @@
 #include "server-context.h"
 #include <atomic>
+#include <chrono>
+#include <future>
 #include <thread>
 #include "base64.hpp"
 #include "server-chat.h"
@@ -621,6 +623,34 @@ struct server_slot {
     mtmd_context * mctx = nullptr;
     server_mbatch mbatch;
 
+    struct async_mtmd_state {
+        std::future<std::pair<int32_t, server_mbatch>> fut;
+        bool    pending = false;
+        int32_t pos0    = -1;
+
+        async_mtmd_state() = default;
+        async_mtmd_state(async_mtmd_state &&) noexcept = default;
+        async_mtmd_state & operator=(async_mtmd_state &&) noexcept = default;
+        ~async_mtmd_state() { cancel(); }
+
+        void cancel() {
+            if (fut.valid()) {
+                fut.wait();
+                fut = {};
+            }
+            pending = false;
+            pos0    = -1;
+        }
+        bool is_ready() const {
+            return pending && fut.valid() &&
+                   fut.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
+        }
+        bool is_inflight() const {
+            return pending && fut.valid() &&
+                   fut.wait_for(std::chrono::seconds(0)) != std::future_status::ready;
+        }
+    } async_mtmd;
+
     struct tts_ctx {
         mtmd_helper::gen_audio ctx;
         std::vector<float> h_state_prompt; // the first h_state after step_prompt done
@@ -772,6 +802,7 @@ struct server_slot {
         mem.seq_rm(id, -1, -1);
 
         prompt.clear();
+        async_mtmd.cancel();
         rl_mm_sigs.clear();
         ema_prefill_ms_per_tok = 0.0;
         ema_prefill_n_past     = 0;
@@ -866,6 +897,7 @@ struct server_slot {
         preempt_tokens.clear();
         preempt_checkpoints.clear();
 
+        async_mtmd.cancel();
         task_prev = std::move(task);
         task.reset();
 
@@ -2049,6 +2081,9 @@ private:
     }
 
     void destroy() {
+        for (auto & s : slots) {
+            s.async_mtmd.cancel();
+        }
         flush_prompt_cache();
 
         spec.reset();
@@ -6644,7 +6679,7 @@ private:
                 return;
             }
             ++active_or_warm_slots;
-            if (slot.state == SLOT_STATE_GENERATING) {
+            if (slot.state == SLOT_STATE_GENERATING || slot.state == SLOT_STATE_DONE_PROMPT) {
                 has_gen_any    = true;
                 min_gen_tokens = std::min<int32_t>(min_gen_tokens, (int32_t) slot.stats.n_gen);
             } else if (slot.task->type != SERVER_TASK_TYPE_TRANSCRIBE_RT &&
@@ -7072,13 +7107,17 @@ private:
                         }
                     } else {
                         ++n_bulk_cands;
+                        const bool cand_mm_inflight = slots[cand].async_mtmd.is_inflight();
                         if (first_unstarted_bulk < 0 && slots[cand].state == SLOT_STATE_STARTED) {
                             first_unstarted_bulk = cand;
                         }
-                        if (rr_next_bulk_cand < 0 && cand != bulk_srpf_slot) {
+                        if (rr_next_bulk_cand < 0 && cand != bulk_srpf_slot && !cand_mm_inflight) {
                             rr_next_bulk_cand = cand;
                         }
-                        if (r < best_bulk_rem) {
+                        if (!cand_mm_inflight && r < best_bulk_rem) {
+                            best_bulk_rem  = r;
+                            best_bulk_cand = cand;
+                        } else if (best_bulk_cand < 0 && r < best_bulk_rem) {
                             best_bulk_rem  = r;
                             best_bulk_cand = cand;
                         }
@@ -7757,11 +7796,40 @@ private:
 
                         int32_t enc_res = 0;
                         if (!slot.mbatch.contains((size_t) cur_pos0)) {
-                            const int max_mm_chunks = is_sliced_prefill_tick ? 1 : INT32_MAX;
-                            queue_tasks.yield_to_queue([&]() {
-                                std::lock_guard<std::mutex> lk(rl_mctx_mtx);
-                                enc_res = encode_mtmd_chunk(slot, slot.mbatch, (size_t) cur_pos0, max_mm_chunks);
-                            });
+                            if (slot.async_mtmd.pending && slot.async_mtmd.pos0 != cur_pos0) {
+                                slot.async_mtmd.cancel();
+                            }
+                            if (slot.async_mtmd.pending) {
+                                if (is_mixed_prefill_tick && !slot.async_mtmd.is_ready()) {
+                                    rl_prefill_budget = 0;
+                                    break;
+                                }
+                                auto [rc, mb] = slot.async_mtmd.fut.get();
+                                slot.async_mtmd.pending = false;
+                                slot.async_mtmd.pos0    = -1;
+                                enc_res = rc;
+                                if (rc == 0) {
+                                    slot.mbatch = std::move(mb);
+                                }
+                            } else if (is_mixed_prefill_tick) {
+                                slot.async_mtmd.pos0    = cur_pos0;
+                                slot.async_mtmd.pending = true;
+                                slot.async_mtmd.fut     = std::async(std::launch::async,
+                                    [this, slot_ptr = &slot, cur_pos0]() -> std::pair<int32_t, server_mbatch> {
+                                        std::lock_guard<std::mutex> lk(rl_mctx_mtx);
+                                        server_mbatch tmp;
+                                        const int32_t rc = encode_mtmd_chunk(*slot_ptr, tmp, (size_t) cur_pos0, 1);
+                                        return { rc, std::move(tmp) };
+                                    });
+                                rl_prefill_budget = 0;
+                                break;
+                            } else {
+                                const int max_mm_chunks = is_sliced_prefill_tick ? 1 : INT32_MAX;
+                                queue_tasks.yield_to_queue([&]() {
+                                    std::lock_guard<std::mutex> lk(rl_mctx_mtx);
+                                    enc_res = encode_mtmd_chunk(slot, slot.mbatch, (size_t) cur_pos0, max_mm_chunks);
+                                });
+                            }
                         }
                         if (enc_res != 0) {
                             SLT_ERR(slot, "failed to encode mtmd chunk, res = %d\n", enc_res);
