@@ -14,6 +14,7 @@
 #include "fit.h"
 #include "llama.h"
 #include "log.h"
+#include "../../src/llama-tp-ctrl.h"
 
 #include <algorithm>
 #include <atomic>
@@ -1019,6 +1020,246 @@ static int server_run(common_params & params, int argc, char ** argv, server_rol
     GGML_ABORT("invalid server role");
 }
 
+
+static int llama_tp_worker_main(common_params & params) {
+    SRV_INF("llama-tp-worker: rank %d/%d starting (no HTTP bind)\n", llama_tp_rank(), llama_tp_world());
+    if (!llama_tp_ensure_init(0)) {
+        SRV_ERR("%s", "llama-tp-worker: NCCL init failed\n");
+        return 1;
+    }
+    auto mparams = common_model_params_to_llama(params);
+    llama_model * model = llama_model_load_from_file(params.model.path.c_str(), mparams);
+    if (!model) {
+        SRV_ERR("llama-tp-worker: failed to load trunk model %s\n", params.model.path.c_str());
+        return 1;
+    }
+    auto cparams = common_context_params_to_llama(params);
+    llama_context * ctx_tgt = llama_init_from_model(model, cparams);
+    if (!ctx_tgt) {
+        SRV_ERR("%s", "llama-tp-worker: failed to init trunk context\n");
+        llama_model_free(model);
+        return 1;
+    }
+    llama_model * model_dft = nullptr;
+    llama_context * ctx_dft = nullptr;
+    if (!params.speculative.draft.mparams.path.empty()) {
+        model_dft = llama_model_load_from_file(params.speculative.draft.mparams.path.c_str(), mparams);
+        if (model_dft) {
+            auto dparams = cparams;
+            dparams.ctx_type = LLAMA_CONTEXT_TYPE_MTP;
+            dparams.n_rs_seq = 0;
+            dparams.n_outputs_max = std::max<int32_t>(1, params.n_parallel);
+            dparams.n_outputs_max_per_seq = 1;
+            dparams.type_k = params.speculative.draft.cache_type_k;
+            dparams.type_v = params.speculative.draft.cache_type_v;
+            dparams.ctx_other = ctx_tgt;
+            ctx_dft = llama_init_from_model(model_dft, dparams);
+            if (ctx_dft) {
+                llama_set_embeddings_nextn(ctx_tgt, true, false); llama_set_embeddings_nextn_dev(ctx_tgt, true); llama_set_embeddings_nextn(ctx_dft, true, true);
+                llama_set_ctx_state_src(ctx_dft, ctx_tgt);
+            }
+        }
+    }
+    const int32_t n_embd = llama_model_n_embd(model);
+    std::vector<llama_token> tok_buf;
+    std::vector<float> embd_buf;
+    std::vector<llama_pos> pos_buf;
+    std::vector<llama_seq_id> sid_buf;
+    std::vector<int8_t> logits_buf;
+    std::vector<int32_t> n_sid_buf;
+    std::vector<llama_seq_id *> sid_ptrs;
+
+    while (true) {
+        llama_tp_step_hdr hdr{};
+        if (!llama_tp_bcast(&hdr, sizeof(hdr)) || hdr.magic != 0x54503430u) {
+            SRV_INF("%s", "llama-tp-worker: control stream ended\n");
+            break;
+        }
+        if (hdr.cmd == 0) {
+            SRV_INF("%s", "llama-tp-worker: clean shutdown\n");
+            break;
+        }
+        llama_context * ctx = (hdr.ctx_kind == 1 && ctx_dft) ? ctx_dft : ctx_tgt;
+        llama_memory_t mem = llama_get_memory(ctx);
+        if (hdr.cmd == 3) {
+            llama_memory_seq_rm(mem, hdr.seq_src, hdr.pos0, hdr.pos1);
+        } else if (hdr.cmd == 4) {
+            llama_memory_seq_cp(mem, hdr.seq_src, hdr.seq_dst, hdr.pos0, hdr.pos1);
+        } else if (hdr.cmd == 5) {
+            llama_memory_clear(mem, hdr.pos0 != 0);
+        } else if (hdr.cmd == 8) {
+            const int32_t nr = hdr.n_tokens;
+            const int32_t ne = hdr.n_embd > 0 ? hdr.n_embd : n_embd;
+            embd_buf.resize((size_t) nr * ne);
+            llama_tp_bcast(embd_buf.data(), embd_buf.size() * sizeof(float));
+            llama_set_embeddings_nextn_rows(ctx_tgt, (int64_t) hdr.pos0, (int64_t) nr, embd_buf.data());
+        } else if (hdr.cmd == 6 || hdr.cmd == 7) {
+            const int32_t nt = hdr.n_tokens;
+            pos_buf.resize(nt);
+            sid_buf.resize(nt);
+            logits_buf.resize(nt);
+            tok_buf.resize(nt);
+            llama_tp_bcast(pos_buf.data(), nt * sizeof(llama_pos));
+            llama_tp_bcast(sid_buf.data(), nt * sizeof(llama_seq_id));
+            llama_tp_bcast(logits_buf.data(), nt * sizeof(int8_t));
+            llama_tp_bcast(tok_buf.data(), nt * sizeof(llama_token));
+            std::vector<int32_t> srow_buf;
+            std::vector<float> state_buf;
+            if (hdr.cmd == 7) {
+                srow_buf.resize(nt);
+                llama_tp_bcast(srow_buf.data(), (size_t) nt * sizeof(int32_t));
+            } else {
+                const int32_t ns = hdr.seq_dst > 0 ? hdr.seq_dst : n_embd;
+                state_buf.resize((size_t) nt * ns);
+                llama_tp_bcast(state_buf.data(), state_buf.size() * sizeof(float));
+            }
+            // Rank 0 already broadcasts exact seq_rm/seq_cp/clear with ctx_kind.
+            llama_batch_ext * bext = llama_batch_ext_init(ctx);
+            const int32_t ns = hdr.seq_dst > 0 ? hdr.seq_dst : n_embd;
+            for (int32_t i = 0; i < nt; ++i) {
+                const int32_t idx = llama_batch_ext_add_token(bext, sid_buf[i], tok_buf[i]);
+                llama_batch_ext_set_pos(bext, idx, &pos_buf[i]);
+                llama_batch_ext_set_output_logits(bext, idx, logits_buf[i] != 0);
+                if (hdr.cmd == 7) {
+                    llama_batch_ext_set_embd_state_row(bext, idx, srow_buf[i]);
+                } else {
+                    llama_embd se{}; se.data = state_buf.data() + (size_t) i * ns; se.n_rows = 1; se.n_embd = (size_t) ns; llama_batch_ext_set_embd_state(bext, idx, se);
+                }
+            }
+            const int32_t rc67 = llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, bext);
+            if (rc67 != 0) {
+                fprintf(stderr, "W_CMD67_FAIL cmd=%u ck=%u nt=%d t0=%d s0=%d p0=%d rc=%d\n",
+                        hdr.cmd, hdr.ctx_kind, nt, (int) tok_buf[0], (int) sid_buf[0], (int) pos_buf[0], rc67);
+                fflush(stderr);
+            }
+            llama_batch_ext_free(bext);
+        } else if (hdr.cmd == 9 || hdr.cmd == 10) {
+            const int32_t nt = hdr.n_tokens;
+            const int32_t ne = hdr.n_embd > 0 ? hdr.n_embd : n_embd;
+            const int32_t n_erows = hdr.seq_src;
+            pos_buf.resize(nt);
+            sid_buf.resize(nt);
+            logits_buf.resize(nt);
+            tok_buf.resize(nt);
+            std::vector<uint8_t> flags(nt, 0);
+            std::vector<int32_t> eidx(nt, -1);
+            llama_tp_bcast(pos_buf.data(), nt * sizeof(llama_pos));
+            llama_tp_bcast(sid_buf.data(), nt * sizeof(llama_seq_id));
+            llama_tp_bcast(logits_buf.data(), nt * sizeof(int8_t));
+            llama_tp_bcast(tok_buf.data(), nt * sizeof(llama_token));
+            llama_tp_bcast(flags.data(), nt * sizeof(uint8_t));
+            llama_tp_bcast(eidx.data(), nt * sizeof(int32_t));
+            if (n_erows > 0) {
+                embd_buf.resize((size_t) n_erows * ne);
+                llama_tp_bcast(embd_buf.data(), embd_buf.size() * sizeof(float));
+            }
+            if (nt > 0) {
+                const llama_seq_id s0 = sid_buf[0];
+                const llama_pos p0 = pos_buf[0];
+                const llama_pos mx = llama_memory_seq_pos_max(mem, s0);
+                if (p0 == 0 && mx >= 0) {
+                    llama_memory_seq_rm(mem, s0, -1, -1);
+                } else if (mx >= p0) {
+                    llama_memory_seq_rm(mem, s0, p0, -1);
+                }
+            }
+            std::vector<int32_t> srow_buf;
+            if (hdr.cmd == 10) {
+                srow_buf.resize(nt);
+                llama_tp_bcast(srow_buf.data(), (size_t) nt * sizeof(int32_t));
+            }
+            if (hdr.cmd == 9 && n_erows == nt && nt > 0) {
+                n_sid_buf.assign(nt, 1);
+                sid_ptrs.resize(nt);
+                for (int32_t i = 0; i < nt; ++i) sid_ptrs[i] = &sid_buf[i];
+                llama_batch b{};
+                b.n_tokens = nt;
+                b.token = nullptr;
+                b.embd = embd_buf.data();
+                b.pos = pos_buf.data();
+                b.n_seq_id = n_sid_buf.data();
+                b.seq_id = sid_ptrs.data();
+                b.logits = logits_buf.data();
+                const int32_t rc = llama_decode(ctx, b);
+                if (rc != 0) {
+                    fprintf(stderr, "llama-tp-worker: cmd=9 pure-embd decode failed rc=%d nt=%d ne=%d\n", rc, nt, ne);
+                    fflush(stderr);
+                }
+            } else {
+                llama_batch_ext * bext = llama_batch_ext_init(ctx);
+                for (int32_t i = 0; i < nt; ++i) {
+                    int32_t idx = -1;
+                    if (flags[i] && eidx[i] >= 0 && eidx[i] < n_erows) {
+                        llama_embd em{};
+                        em.data = embd_buf.data() + (size_t) eidx[i] * ne;
+                        em.n_rows = 1;
+                        em.n_embd = (size_t) ne;
+                        idx = llama_batch_ext_add_embd(bext, sid_buf[i], em);
+                    } else {
+                        idx = llama_batch_ext_add_token(bext, sid_buf[i], tok_buf[i]);
+                    }
+                    llama_batch_ext_set_pos(bext, idx, &pos_buf[i]);
+                    llama_batch_ext_set_output_logits(bext, idx, logits_buf[i] != 0);
+                    if (hdr.cmd == 10) {
+                        llama_batch_ext_set_embd_state_row(bext, idx, srow_buf[i]);
+                    }
+                }
+                const int32_t rc = llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, bext);
+                if (rc != 0) {
+                    fprintf(stderr, "llama-tp-worker: cmd=9 mixed decode failed rc=%d nt=%d n_erows=%d\n", rc, nt, n_erows);
+                    fflush(stderr);
+                }
+                llama_batch_ext_free(bext);
+            }
+        } else if (hdr.cmd == 1 || hdr.cmd == 2) {
+            const int32_t nt = hdr.n_tokens;
+            pos_buf.resize(nt);
+            sid_buf.resize(nt);
+            logits_buf.resize(nt);
+            n_sid_buf.assign(nt, 1);
+            sid_ptrs.resize(nt);
+            llama_tp_bcast(pos_buf.data(), nt * sizeof(llama_pos));
+            llama_tp_bcast(sid_buf.data(), nt * sizeof(llama_seq_id));
+            llama_tp_bcast(logits_buf.data(), nt * sizeof(int8_t));
+            for (int32_t i = 0; i < nt; ++i) sid_ptrs[i] = &sid_buf[i];
+            llama_batch b{};
+            b.n_tokens = nt;
+            b.pos = pos_buf.data();
+            b.n_seq_id = n_sid_buf.data();
+            b.seq_id = sid_ptrs.data();
+            b.logits = logits_buf.data();
+            if (hdr.cmd == 1) {
+                tok_buf.resize(nt);
+                llama_tp_bcast(tok_buf.data(), nt * sizeof(llama_token));
+                b.token = tok_buf.data();
+            } else {
+                const int32_t ne = hdr.n_embd > 0 ? hdr.n_embd : n_embd;
+                embd_buf.resize((size_t) nt * ne);
+                llama_tp_bcast(embd_buf.data(), embd_buf.size() * sizeof(float));
+                b.embd = embd_buf.data();
+            }
+            if (nt > 0) {
+                const llama_seq_id s0 = sid_buf[0];
+                const llama_pos p0 = pos_buf[0];
+                const llama_pos mx = llama_memory_seq_pos_max(mem, s0);
+                if (p0 == 0 && mx >= 0) {
+                    fprintf(stderr, "TP_SYNC_RM ck=%u s=%d p0=0 mx=%d\n", hdr.ctx_kind, s0, mx);
+                    llama_memory_seq_rm(mem, s0, -1, -1);
+                } else if (mx >= p0) {
+                    fprintf(stderr, "TP_SYNC_RM ck=%u s=%d p0=%d mx=%d\n", hdr.ctx_kind, s0, p0, mx);
+                    llama_memory_seq_rm(mem, s0, p0, -1);
+                }
+            }
+            llama_decode(ctx, b);
+        }
+    }
+    if (ctx_dft) llama_free(ctx_dft);
+    if (model_dft) llama_model_free(model_dft);
+    llama_free(ctx_tgt);
+    llama_model_free(model);
+    return 0;
+}
+
 int llama_server(int argc, char ** argv) {
     server_role role;
 
@@ -1047,6 +1288,15 @@ int llama_server(int argc, char ** argv) {
     llama_backend_init();
     llama_numa_init(params.numa);
 
+    const char * is_tp_worker = std::getenv("LLAMA_TP_WORKER");
+    if (is_tp_worker && is_tp_worker[0] == '1') {
+        const int wr = llama_tp_worker_main(params);
+        common_log_flush(common_log_main());
+        return wr;
+    }
+    if (llama_tp_world() > 1 && llama_tp_rank() == 0) {
+        llama_tp_ensure_init(0);
+    }
     const int result = server_run(params, argc, argv, role, server_run_opts{});
     common_log_flush(common_log_main());
     return result;

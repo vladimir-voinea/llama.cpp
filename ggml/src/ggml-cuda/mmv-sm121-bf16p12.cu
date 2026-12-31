@@ -1,3 +1,4 @@
+#include <atomic>
 #include "mmv-sm121-bf16p12.cuh"
 
 #include "common-arch.cuh"
@@ -1270,7 +1271,8 @@ static void launch_bf16p12_gemv_mode(
         const T_y * y, T_dst * dst,
         int ncols_dst, int64_t stride_y, int64_t stride_dst,
         cudaStream_t stream) {
-    if (ncols_dst <= 4) {
+    static const int p12_tc_min_m = env_int("SM121_BF16_PACK12_TC_MIN_M", 5);
+    if (ncols_dst < p12_tc_min_m) {
         constexpr int NWARPS = 4;
         const dim3 block(32, NWARPS, 1);
         const dim3 grid((unsigned int)((e.N + NWARPS - 1) / NWARPS), 1, 1);
@@ -1289,7 +1291,8 @@ static void launch_bf16p12_gemv_mode(
     }
 
     if constexpr (std::is_same_v<T_y, nv_bfloat16>) {
-        if (e.N >= 3072 && ncols_dst <= 32) {
+        static const int p12_32r_min_n = env_int("SM121_BF16_PACK12_32R_MIN_N", 1024);
+        if (e.N >= p12_32r_min_n && ncols_dst <= 32) {
             const dim3 block32(32, 8, 1);
             const dim3 grid32((unsigned int)((e.N + 31) / 32), 1, 1);
             if (ncols_dst <= 8) {
@@ -2323,10 +2326,24 @@ bool ggml_cuda_sm121_bf16p12_try_mul_mat(
     if (!hit) {
         cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
         if (cudaStreamIsCapturing(ctx.stream(), &cap) != cudaSuccess || cap != cudaStreamCaptureStatusNone) {
+            static std::atomic<int> cap_skips{0};
+            const int cs = ++cap_skips;
+            if (cs == 1 || cs == 10 || cs == 100 || (cs % 500 == 0)) {
+                fprintf(stderr, "[sm121-bf16p12] SKIP_CAPTURE count=%d shape=[%lld,%lld] M=%lld\n",
+                        cs, (long long) K, (long long) N, (long long) M);
+            }
             return false;
         }
         (void) cache.ensure_y_scratch(ctx.device, false);
         entry = build_bf16p12(reinterpret_cast<const uint16_t *>(src0->data), N, K, ctx.stream());
+        static std::atomic<int> pack_cnt{0};
+        static std::atomic<uint64_t> pack_bytes{0};
+        const int pc = ++pack_cnt;
+        const uint64_t pb = (pack_bytes += (uint64_t) K * (uint64_t) N * 3u / 2u);
+        if (pc == 1 || pc == 50 || pc == 150 || pc == 250 || (pc % 100 == 0)) {
+            fprintf(stderr, "[sm121-bf16p12] PACKED count=%d total_MiB=%.1f last=[%lld,%lld] M=%lld disabled=%d\n",
+                    pc, pb / (1024.0 * 1024.0), (long long) K, (long long) N, (long long) M, (int) entry.disabled);
+        }
         std::lock_guard<std::mutex> lk(cache.mu);
         auto & slot = cache.p12[src0->data];
         if (slot.plane_a) slot.free_all();
@@ -2337,7 +2354,8 @@ bool ggml_cuda_sm121_bf16p12_try_mul_mat(
         return false;
     }
 
-    if (src1->type == GGML_TYPE_F32 && M >= 5 && N >= 128 && size_t(M) * size_t(K) <= sm121_cache_state::Y_SCRATCH_ELEMS) {
+    static const int p12_tc_min_m_y = env_int("SM121_BF16_PACK12_TC_MIN_M", 5);
+    if (src1->type == GGML_TYPE_F32 && M >= p12_tc_min_m_y && N >= 128 && size_t(M) * size_t(K) <= sm121_cache_state::Y_SCRATCH_ELEMS) {
         cudaStreamCaptureStatus cap_p12 = cudaStreamCaptureStatusNone;
         const bool is_cap_p12 = (cudaStreamIsCapturing(ctx.stream(), &cap_p12) != cudaSuccess || cap_p12 != cudaStreamCaptureStatusNone);
         uint16_t * y_scr = cache.ensure_y_scratch(ctx.device, is_cap_p12);

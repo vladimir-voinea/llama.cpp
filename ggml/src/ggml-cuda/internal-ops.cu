@@ -3,6 +3,7 @@
 #include "internal-ops.cuh"
 #include "lightning-indexer.cuh"
 #include "top-k-mask.cuh"
+#include "tp-nccl.cuh"
 
 #include <algorithm>
 #include <chrono>
@@ -1327,6 +1328,9 @@ static const ggml_cuda_internal_op ggml_cuda_internal_ops[] = {
     { "ggml_internal_saxpy",                  ggml_cuda_internal_saxpy_supported,                  ggml_cuda_internal_saxpy    },
     { "ggml_internal_top_k_rows",             ggml_cuda_internal_top_k_rows_supported,             ggml_cuda_op_top_k_rows     },
     { "ggml_internal_lightning_indexer_rows", ggml_cuda_internal_lightning_indexer_rows_supported, ggml_cuda_lightning_indexer },
+    { "ggml_internal_tp_allreduce",           ggml_cuda_internal_tp_allreduce_supported,           ggml_cuda_op_tp_allreduce   },
+    { "ggml_internal_tp_allgather",           ggml_cuda_internal_tp_allgather_supported,           ggml_cuda_op_tp_allgather   },
+    { "ggml_internal_tp_embd",                ggml_cuda_internal_tp_embd_supported,                ggml_cuda_op_tp_embd        },
 #ifdef GGML_CUDA_INTERNAL_CACHE_OPS
     { "ggml_internal_cache_assign", ggml_cuda_internal_cache_assign_supported, ggml_cuda_internal_cache_assign },
     { "ggml_internal_cache_book",   ggml_cuda_internal_cache_book_supported,   ggml_cuda_internal_cache_book   },

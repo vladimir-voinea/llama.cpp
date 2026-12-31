@@ -75,7 +75,6 @@
 #include "ggml-cuda/fill.cuh"
 #include "ggml-cuda/lightning-indexer.cuh"
 #include "ggml-cuda/top-k-mask.cuh"
-#include "ggml-cuda/fattn-volta-q4_1.cuh"
 #include "ggml.h"
 
 #include <algorithm>
@@ -494,23 +493,11 @@ static ggml_cuda_device_info ggml_cuda_init() {
             turing_devices_without_mma.push_back({ id, device_name });
         }
 
-        // Interrupt-driven OS blocking sync (LLAMA_CUDA_BLOCKING_SYNC=1) eliminates 100% of CPU spin-polling
-        // on low-vCPU dedicated GPU VMs (e.g. 1-core gpu1 V100); cc121 iGPUs keep spin scheduling by default.
-        if (ggml_cuda_blocking_sync_enabled()) {
-            CUDA_CHECK(cudaSetDevice(physical_id));
-            cudaError_t serr = cudaSetDeviceFlags(cudaDeviceScheduleBlockingSync);
-            if (serr == cudaErrorSetOnActiveProcess) {
-                (void) cudaGetLastError();
-#if defined(GGML_USE_VMM)
-                CUdevice cudev;
-                if (cuDeviceGet(&cudev, physical_id) == CUDA_SUCCESS) {
-                    (void) cuDevicePrimaryCtxSetFlags(cudev, CU_CTX_SCHED_BLOCKING_SYNC);
-                }
-#endif
-            } else {
-                CUDA_CHECK(serr);
-            }
-        } else if (prop.major == 12 && prop.minor == 1) {
+        // Temporary performance fix:
+        // Setting device scheduling strategy for iGPUs with cc121 to "spinning" to avoid delays in cuda synchronize calls.
+        // TODO: Check for future drivers the default scheduling strategy and
+        // remove this call again when cudaDeviceScheduleSpin is default.
+        if (prop.major == 12 && prop.minor == 1) {
             CUDA_CHECK(cudaSetDevice(physical_id));
             CUDA_CHECK(cudaSetDeviceFlags(cudaDeviceScheduleSpin));
         }
@@ -2523,7 +2510,9 @@ static void ggml_backend_cuda_synchronize(ggml_backend_t backend) {
 
     ggml_cuda_internal_async_serve(*cuda_ctx);
 
-    ggml_cuda_backend_synchronize_stream(backend);
+    CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->stream()));
+
+    GGML_UNUSED(backend);
 }
 
 #ifdef USE_CUDA_GRAPH
@@ -2915,9 +2904,6 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 }
 
                 if (nodes_to_skip != 0) {
-                    for (int j = i; j <= i + nodes_to_skip; ++j) {
-                        ggml_cuda_volta_q4k_invalidate_b16_ptr(cuda_ctx->device, cgraph->nodes[j]->data);
-                    }
 #ifdef GGML_CUDA_DEBUG
                     const int last_fused = i + nodes_to_skip;
                     GGML_LOG_INFO("nodes_fused: %d, first: %s (%s), last: %s (%s)\n",
@@ -2944,7 +2930,85 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 GGML_UNUSED(integrated);
 #endif  // NDEBUG
 
+                static const bool op_prof_en = []() {
+                    const char * e = getenv("LLAMA_OP_PROF");
+                    return e && e[0] == '1';
+                }();
+                const bool op_prof_do = op_prof_en && !use_cuda_graph;
+                static cudaEvent_t op_ev0 = nullptr, op_ev1 = nullptr;
+                static struct op_prof_stats {
+                    double ms[12] = {};
+                    uint64_t cnt[12] = {};
+                    uint64_t graphs = 0;
+                    double total_ms = 0.0;
+                } op_ps;
+                auto op_prof_cat = [](const ggml_tensor * n) -> int {
+                    if (n->op == GGML_OP_MUL_MAT) {
+                        return (n->src[0] && n->src[0]->type == GGML_TYPE_BF16) ? 0 : 1;
+                    }
+                    if (n->op == GGML_OP_MUL_MAT_ID) {
+                        return (n->src[0] && n->src[0]->type == GGML_TYPE_MXFP4) ? 2 : 3;
+                    }
+                    if (n->op == GGML_OP_CUSTOM) {
+                        const ggml_custom_op_params * cp = (const ggml_custom_op_params *) n->op_params;
+                        const char * nm = (const char *) cp->userdata;
+                        if (nm && nm[0]) {
+                            if (strstr(nm, "allreduce")) return 4;
+                            if (strstr(nm, "allgather")) return 5;
+                            if (strstr(nm, "lightning")) return 6;
+                            if (strstr(nm, "top_k"))     return 7;
+                            if (strstr(nm, "embd"))      return 8;
+                        }
+                    }
+                    if (n->op == GGML_OP_FLASH_ATTN_EXT) return 9;
+                    if (n->op == GGML_OP_GATED_DELTA_NET) return 10;
+                    return 11;
+                };
+                int op_cat = 11;
+                if (op_prof_do) {
+                    if (!op_ev0) {
+                        cudaEventCreate(&op_ev0);
+                        cudaEventCreate(&op_ev1);
+                    }
+                    op_cat = op_prof_cat(node);
+                    cudaEventRecord(op_ev0, cuda_ctx->stream());
+                }
                 bool ok = ggml_cuda_compute_forward(*cuda_ctx, node);
+                if (op_prof_do) {
+                    cudaEventRecord(op_ev1, cuda_ctx->stream());
+                    cudaEventSynchronize(op_ev1);
+                    float ems = 0.0f;
+                    cudaEventElapsedTime(&ems, op_ev0, op_ev1);
+                    op_ps.ms[op_cat] += ems;
+                    op_ps.cnt[op_cat] += 1;
+                    op_ps.total_ms += ems;
+                    static double other_ms[GGML_OP_COUNT] = {};
+                    static uint64_t other_cnt[GGML_OP_COUNT] = {};
+                    if (op_cat == 11) { other_ms[node->op] += ems; other_cnt[node->op] += 1; }
+                    if (i == cgraph->n_nodes - 1) {
+                        op_ps.graphs += 1;
+                        if (op_ps.graphs >= 5 && op_ps.graphs <= 25 && (op_ps.graphs % 5 == 0)) {
+                            const char * names[12] = {"MM_BF16","MM_OTH","ID_MXFP4","ID_OTH","TP_AR","TP_AG","LI_IDX","TOPK","TP_EMBD","FATTN","GDN","OTHER"};
+                            fprintf(stderr, "OP_PROF g=%llu n=%d tot=%.2fms |", (unsigned long long) op_ps.graphs, cgraph->n_nodes, op_ps.total_ms);
+                            for (int c = 0; c < 12; ++c) {
+                                if (op_ps.cnt[c] > 0) fprintf(stderr, " %s=%.2f(%llu)", names[c], op_ps.ms[c], (unsigned long long) op_ps.cnt[c]);
+                            }
+                            fprintf(stderr, "\n");
+                            fflush(stderr);
+                        }
+                        if (op_ps.graphs == 15) {
+                            fprintf(stderr, "OP_PROF_OTHER:");
+                            for (int o = 0; o < GGML_OP_COUNT; ++o) {
+                                if (other_ms[o] >= 0.5) fprintf(stderr, " %s=%.2f(%llu)", ggml_op_name((enum ggml_op) o), other_ms[o], (unsigned long long) other_cnt[o]);
+                            }
+                            fprintf(stderr, "\n");
+                            fflush(stderr);
+                        }
+                        for (int c = 0; c < 12; ++c) { op_ps.ms[c] = 0.0; op_ps.cnt[c] = 0; }
+                        for (int o = 0; o < GGML_OP_COUNT; ++o) { other_ms[o] = 0.0; other_cnt[o] = 0; }
+                        op_ps.total_ms = 0.0;
+                    }
+                }
                 if (!ok) {
                     GGML_LOG_ERROR("%s: op not supported %s (%s)\n", __func__, node->name, ggml_op_name(node->op));
                 }
@@ -3012,7 +3076,6 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
 
     ggml_cuda_set_device(cuda_ctx->device);
     ggml_cuda_volta_q4k_reset_b16_cache(cuda_ctx->device);
-    ggml_cuda_volta_fattn_q4_1_reset_mask_cache(cuda_ctx->device);
 
     bool use_cuda_graph             = false;
     bool cuda_graph_update_required = false;
@@ -3649,25 +3712,9 @@ static void ggml_backend_cuda_device_get_props(ggml_backend_dev_t dev, ggml_back
 }
 
 static ggml_backend_t ggml_backend_cuda_device_init_backend(ggml_backend_dev_t dev, const char * params) {
-    ggml_backend_cuda_device_context * ctx = (ggml_backend_cuda_device_context *)dev->context;
-    ggml_backend_t backend = ggml_backend_cuda_init(ctx->device);
-#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
-    if (backend && backend->context) {
-        auto * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
-        int least_prio = 0, greatest_prio = 0;
-        if (cudaDeviceGetStreamPriorityRange(&least_prio, &greatest_prio) == cudaSuccess && least_prio != greatest_prio) {
-            const bool want_low = (params != nullptr && std::strstr(params, "low_priority") != nullptr);
-            const int prio = want_low ? least_prio : greatest_prio;
-            ggml_cuda_set_device(cuda_ctx->device);
-            if (cuda_ctx->streams[cuda_ctx->device][0] == nullptr) {
-                CUDA_CHECK(cudaStreamCreateWithPriority(&cuda_ctx->streams[cuda_ctx->device][0], cudaStreamNonBlocking, prio));
-            }
-        }
-    }
-#else
     GGML_UNUSED(params);
-#endif
-    return backend;
+    ggml_backend_cuda_device_context * ctx = (ggml_backend_cuda_device_context *)dev->context;
+    return ggml_backend_cuda_init(ctx->device);
 }
 
 static ggml_backend_buffer_type_t ggml_backend_cuda_device_get_buffer_type(ggml_backend_dev_t dev) {
@@ -4271,8 +4318,7 @@ static ggml_backend_event_t ggml_backend_cuda_device_event_new(ggml_backend_dev_
     ggml_cuda_set_device(dev_ctx->device);
 
     cudaEvent_t event;
-    const unsigned int ev_flags = cudaEventDisableTiming | (ggml_cuda_blocking_sync_enabled() ? cudaEventBlockingSync : 0u);
-    CUDA_CHECK(cudaEventCreateWithFlags(&event, ev_flags));
+    CUDA_CHECK(cudaEventCreateWithFlags(&event, cudaEventDisableTiming));
 
     return new ggml_backend_event {
         /* .device  = */ dev,
@@ -4430,21 +4476,6 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     if (strcmp(name, "ggml_cuda_rl_gather_lp_pol") == 0) {
         return (void *)ggml_cuda_rl_gather_lp_pol;
     }
-    if (strcmp(name, "ggml_cuda_rl_sample_rows") == 0) {
-        return (void *)ggml_cuda_rl_sample_rows;
-    }
-    if (strcmp(name, "ggml_cuda_rl_has_logits_snap") == 0) {
-        return (void *)ggml_cuda_rl_has_logits_snap;
-    }
-    if (strcmp(name, "ggml_cuda_rl_copy_snap_row") == 0) {
-        return (void *)ggml_cuda_rl_copy_snap_row;
-    }
-    if (strcmp(name, "ggml_cuda_rl_release_lse_scratch") == 0) {
-        return (void *)ggml_cuda_rl_release_lse_scratch;
-    }
-    if (strcmp(name, "ggml_cuda_fill_kq_mask") == 0) {
-        return (void *)ggml_cuda_fill_kq_mask;
-    }
     if (strcmp(name, "ggml_cuda_rl_baton_step") == 0) {
         return (void *)ggml_cuda_rl_baton_step;
     }
@@ -4453,9 +4484,6 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_cuda_volta_rl_baton_copy_grad") == 0) {
         return (void *)ggml_cuda_volta_rl_baton_copy_grad;
-    }
-    if (strcmp(name, "ggml_cuda_volta_rl_baton_release_vram") == 0) {
-        return (void *)ggml_cuda_volta_rl_baton_release_vram;
     }
     if (strcmp(name, "ggml_cuda_nemochonk_rl_baton_step") == 0) {
         return (void *)ggml_cuda_nemochonk_rl_baton_step;

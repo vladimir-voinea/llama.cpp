@@ -533,7 +533,7 @@ static __global__ void lightning_indexer_kernel_tile(
 // High-throughput Tensor-Core (mma.m16n8k16 FP16->FP32) Lightning Indexer for N_HEAD=4, N_EMBD=128, n_batch>=16:
 // Tiles BT=32 tokens x BKV=64 keys with 4 warps (each warp owns 16 tokens x 32 keys), staging K ONCE across
 // all 32 tokens and all 4 heads + block-level -INF mask early skip (50-87.5% skip on causal & unified KV).
-template <ggml_type TYPE_K>
+template <ggml_type TYPE_K, int N_HEAD = 4>
 __launch_bounds__(128, 3)
 static __global__ void lightning_indexer_kernel_mma_tok(
         const float * __restrict__ Q, const char * __restrict__ K, const float * __restrict__ W, const half * __restrict__ M, float * __restrict__ dst,
@@ -597,12 +597,12 @@ static __global__ void lightning_indexer_kernel_mma_tok(
 
     __shared__ half  sK[BKV][DP];
     __shared__ half  sQ[BT][DP];
-    __shared__ float sW[4][BT];
+    __shared__ float sW[N_HEAD][BT];
 
-    // 2. Stage W[4][32] (128 floats -> 1 per thread!)
-    {
-        const int h = tid >> 5;
-        const int r = tid & 31;
+    // 2. Stage W[N_HEAD][32]
+    for (int i = tid; i < N_HEAD * BT; i += 128) {
+        const int h = i >> 5;
+        const int r = i & 31;
         const int ib = start_batch + r;
         sW[h][r] = (ib < n_batch) ? __ldg((const float *) ((const char *) W + ib * nbw1 + i_stream * nbw3) + h) : 0.0f;
     }
@@ -665,7 +665,7 @@ static __global__ void lightning_indexer_kernel_mma_tok(
 
     // 4. Loop over all 4 heads: load Q_h[32][128], run 4x8=32 mma.m16n8k16 per warp, ReLU*W in registers!
 #pragma unroll
-    for (int h = 0; h < 4; ++h) {
+    for (int h = 0; h < N_HEAD; ++h) {
         if (h > 0) __syncthreads();
         for (int i = tid; i < BT * (D / 4); i += 128) {
             const int r  = i >> 5;
@@ -1196,6 +1196,21 @@ void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * 
             LIGHTNING_INDEXER_CASE(lightning_indexer_kernel_vec, 128, 16, k, GGML_TYPE_F32)
             GGML_ABORT("fatal error");
         }
+    } else if (ggml_cuda_rl_exact_k_mode() != 1 && ampere_mma_available(cc) && n_embd == 128 && n_head == 8 &&
+               (k->type == GGML_TYPE_F8_E4M3 || k->type == GGML_TYPE_F16)) {
+        const dim3 block(32, 4);
+        const dim3 grid((unsigned int)((n_kv + 63) / 64), (unsigned int)((n_batch + 31) / 32), (unsigned int) n_stream);
+        if (k->type == GGML_TYPE_F8_E4M3) {
+            lightning_indexer_kernel_mma_tok<GGML_TYPE_F8_E4M3, 8><<<grid, block, 0, ctx.stream()>>>(
+                q_d, k_d, w_d, m_d, dst_d, n_stream, n_batch, n_kv,
+                nb1, nb2, nb3, nbq1, nbq2, nbq3, nbk1, nbk2, nbk3, nbw1, nbw2, nbw3, nbm1, nbm2, nbm3, nem3,
+                kv_rows_d, nbr1, n_kv_cache);
+        } else {
+            lightning_indexer_kernel_mma_tok<GGML_TYPE_F16, 8><<<grid, block, 0, ctx.stream()>>>(
+                q_d, k_d, w_d, m_d, dst_d, n_stream, n_batch, n_kv,
+                nb1, nb2, nb3, nbq1, nbq2, nbq3, nbk1, nbk2, nbk3, nbw1, nbw2, nbw3, nbm1, nbm2, nbm3, nem3,
+                kv_rows_d, nbr1, n_kv_cache);
+        }
     } else if (ggml_cuda_rl_exact_k_mode() != 1 && ampere_mma_available(cc) && n_embd == 128 && n_head == 4 && n_batch >= 9 &&
                (k->type == GGML_TYPE_F8_E4M3 || k->type == GGML_TYPE_F16)) {
         // Tensor-Core FP16->FP32 token-tiled indexer (32 tokens x 64 keys x 4 heads, 9x faster on long prefill & B>=4 mtp!)
@@ -1335,7 +1350,7 @@ bool ggml_cuda_lightning_indexer_supported(int device, const ggml_tensor * dst) 
         return false;
     }
 
-    if (neq1 != 64 && neq1 != 32 && neq1 != 16 && neq1 != 4) {
+    if (neq1 != 64 && neq1 != 32 && neq1 != 16 && neq1 != 8 && neq1 != 4) {
         return false;
     }
 
@@ -1384,7 +1399,7 @@ bool ggml_cuda_internal_lightning_indexer_rows_supported(const ggml_tensor * op)
     if (!ampere_mma_available(cc) || ggml_cuda_rl_exact_k_mode() == 1) {
         return false;
     }
-    if (q->ne[0] != 128 || q->ne[1] != 4 || q->ne[2] < 1 || k->ne[3] != 1) {
+    if (q->ne[0] != 128 || (q->ne[1] != 4 && q->ne[1] != 8) || q->ne[2] < 1 || k->ne[3] != 1) {
         return false;
     }
     if (k->type != GGML_TYPE_F8_E4M3 && k->type != GGML_TYPE_F16) {
