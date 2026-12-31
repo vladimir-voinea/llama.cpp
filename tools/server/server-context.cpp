@@ -608,11 +608,13 @@ struct server_slot {
     // this is for printing timings with slot progress, not part of metrics
     int64_t t_print_last = 0;
     int32_t n_gen_last = 0;
+    int64_t t_task_launched_us = 0;
 
     void reset() {
         SLT_DBG(*this, "%s", "\n");
 
         spec_is_replay = false;
+        t_task_launched_us = 0;
 
         last_nl_pos    = 0;
         generated      = {};
@@ -1508,6 +1510,7 @@ private:
     int32_t short_pre_burst        = 0;
     int32_t bulk_srpf_streak       = 0;
     int32_t bulk_srpf_slot         = -1;
+    int64_t t_last_interactive_pre_us = 0;
     server_slot * tick_prefill_slot = nullptr;
 
     int32_t compute_mixed_prefill_step_cap(
@@ -1516,7 +1519,8 @@ private:
             int32_t n_ubatch,
             int32_t max_chunk,
             bool heavy_backlog = false,
-            bool is_warm_interactive = false) {
+            bool is_warm_interactive = false,
+            double cold_age_boost_s = 0.0) {
         static const double env_target_ms = []() -> double {
             if (const char * e = std::getenv("LLAMA_MIXED_PREFILL_TARGET_MS"); e && e[0]) {
                 return std::clamp<double>(std::atof(e), 15.0, 1000.0);
@@ -1544,18 +1548,28 @@ private:
         // Enforce sub-220ms mixed-tick prefill slices whenever active decode slots exist (#1220 Fix 1):
         // <= 256 tokens (~200 ms) up to 128K ctx, and <= 128 tokens (~220 ms) above 128K ctx so active tabs
         // sustain 80-83% decode duty (35-40+ tok/s tg_3s) with zero <15 tok/s dips!
+        const bool aged_cold_240 = (!is_warm_interactive && cold_age_boost_s > 240.0);
+        const bool aged_cold_90  = (!is_warm_interactive && cold_age_boost_s > 90.0);
         const double target_ms_cur = is_warm_interactive
             ? std::max<double>(env_target_ms, 220.0)
-            : std::max<double>(env_target_ms, 180.0);
+            : (aged_cold_240
+                ? std::max<double>(env_target_ms, 340.0)
+                : (aged_cold_90
+                    ? std::max<double>(env_target_ms, 260.0)
+                    : std::max<double>(env_target_ms, 180.0)));
         const double eff_total_target_ms = std::max<double>(target_ms_cur, 1.25 * ema_prefill_floor_ms);
         const double net_budget_ms       = std::max<double>(20.0, eff_total_target_ms - 0.85 * ema_prefill_floor_ms);
         const int32_t raw_cap = (int32_t) (net_budget_ms / std::max<double>(0.05, est_ms_per_tok));
-        const int32_t depth_max_cap = (n_past_cur <= 65536)
-            ? (is_warm_interactive ? 512 : 384)
-            : ((n_past_cur <= 131072)
-                ? 256
-                : (is_warm_interactive ? 192 : 128));
-        const int32_t hi_lim  = std::min<int32_t>(depth_max_cap, is_warm_interactive ? n_ubatch : max_chunk);
+        const int32_t depth_max_cap = aged_cold_240
+            ? ((n_past_cur <= 131072) ? 512 : 384)
+            : (aged_cold_90
+                ? ((n_past_cur <= 131072) ? 512 : 256)
+                : ((n_past_cur <= 65536)
+                    ? (is_warm_interactive ? 512 : 384)
+                    : ((n_past_cur <= 131072)
+                        ? 256
+                        : (is_warm_interactive ? 192 : 128))));
+        const int32_t hi_lim  = std::min<int32_t>(depth_max_cap, (is_warm_interactive || aged_cold_90) ? n_ubatch : max_chunk);
         const int32_t hi_cap  = std::max<int32_t>(16, std::min<int32_t>(n_ubatch, hi_lim));
         int32_t depth_min_cap = (n_past_cur <= 65536) ? 256
                               : (n_past_cur <= 131072) ? 128 : 128;
@@ -2880,6 +2894,7 @@ private:
         slot.n_predict_max = task.params.n_predict != -1 ? task.params.n_predict : params_base.n_predict;
 
         slot.task = std::make_unique<const server_task>(std::move(task));
+        slot.t_task_launched_us = ggml_time_us();
 
         if (slot.task->type == SERVER_TASK_TYPE_TTS) {
             slot.state = SLOT_STATE_PROCESSING_PROMPT;
@@ -6265,6 +6280,7 @@ private:
 
         int32_t active_or_warm_slots = 0;
         int32_t min_gen_tokens       = INT32_MAX;
+        double  max_cold_wait_s      = 0.0;
         iterate(slots, [&](server_slot & slot) {
             if (!slot.is_processing() && slot.prompt.n_tokens() >= 2048 &&
                 slot.t_last_used > 0 && (t_sched_now_us - slot.t_last_used) < 3000000LL) {
@@ -6292,6 +6308,9 @@ private:
                     total_prefill_backlog += (int64_t) rem;
                     if (is_inter) {
                         has_warm_interactive_pre = true;
+                        t_last_interactive_pre_us = t_sched_now_us;
+                    } else if (slot.t_task_launched_us > 0 && t_sched_now_us > slot.t_task_launched_us) {
+                        max_cold_wait_s = std::max<double>(max_cold_wait_s, (double) (t_sched_now_us - slot.t_task_launched_us) * 1e-6);
                     }
                 }
             }
@@ -6354,13 +6373,24 @@ private:
         }();
         const bool heavy_prefill_backlog = (total_prefill_backlog > (int64_t) env_heavy_backlog_toks);
         const bool in_interactive_gen_burst = (has_gen_any && min_gen_tokens <= env_burst_gen_toks);
-        const int32_t eff_decode_duty_pct = has_warm_interactive_pre
+        // #1311(b) Anti-starvation age ramp for long-waiting cold tabs: once a cold tab has waited > 90s for its
+        // first token and no fresh <16K interactive delta arrived in the last 5s, ramp mixed prefill duty to 35%
+        // (after 90s) -> 50% (after 240s) so a 266K-290K cold tab finishes in < 7-9m even under nonstop sibling loops!
+        const bool no_recent_human_inter_5s = !has_warm_interactive_pre &&
+            (t_last_interactive_pre_us <= 0 || (t_sched_now_us - t_last_interactive_pre_us) > 5000000LL);
+        const double eff_cold_age_boost_s = no_recent_human_inter_5s ? max_cold_wait_s : 0.0;
+        const int32_t base_decode_duty_pct = has_warm_interactive_pre
             ? std::min<int32_t>(env_mixed_decode_duty_pct, std::max<int32_t>(78, env_heavy_decode_duty_pct))
             : (in_interactive_gen_burst
                 ? std::max<int32_t>(env_mixed_decode_duty_pct, env_burst_decode_duty_pct)
                 : (heavy_prefill_backlog
                     ? std::min<int32_t>(env_mixed_decode_duty_pct, env_heavy_decode_duty_pct)
                     : env_mixed_decode_duty_pct));
+        const int32_t eff_decode_duty_pct = (eff_cold_age_boost_s > 240.0)
+            ? std::min<int32_t>(base_decode_duty_pct, 50)
+            : ((eff_cold_age_boost_s > 90.0)
+                ? std::min<int32_t>(base_decode_duty_pct, 65)
+                : base_decode_duty_pct);
         const bool mixed_duty_enabled = (eff_decode_duty_pct > 0) && (env_decode_prio_steps != 0);
         const double mixed_duty_ratio = (eff_decode_duty_pct > 0)
             ? ((double) eff_decode_duty_pct / (double) (100 - eff_decode_duty_pct))
@@ -6662,7 +6692,7 @@ private:
             return 0;
         }();
         const int32_t max_mixed_chunk_cfg = (rl_interleave_chunk > 0) ? rl_interleave_chunk : env_mixed_prefill_chunk;
-        const int32_t init_mixed_cap = (has_warm_interactive_pre || heavy_prefill_backlog)
+        const int32_t init_mixed_cap = (has_warm_interactive_pre || heavy_prefill_backlog || eff_cold_age_boost_s > 90.0)
             ? n_ubatch
             : std::min<int32_t>(n_ubatch, max_mixed_chunk_cfg);
         int32_t rl_prefill_budget = block_prefill_this_tick
@@ -6750,7 +6780,11 @@ private:
                     bulk_srpf_slot   = first_unstarted_bulk;
                     bulk_srpf_streak = 1;
                 } else if (best_bulk_cand >= 0) {
-                    const int32_t bulk_quantum = (has_gen_any || defer_generating) ? 16 : 48;
+                    // #1311(b): Guaranteed 1:1 round-robin slice parity once any cold tab has waited > 90s for its
+                    // first token so newly spawned 45K sub-agent tabs never starve a 266K-290K cold tab under SRPF!
+                    const int32_t bulk_quantum = (max_cold_wait_s > 90.0)
+                        ? 1
+                        : ((has_gen_any || defer_generating) ? 16 : 48);
                     const bool mid_sliced_mm = (bulk_srpf_slot >= 0 && bulk_srpf_slot < n_slots_tot && slots[bulk_srpf_slot].mtmd_chunk_row_off > 0);
                     if (n_bulk_cands >= 2 && bulk_srpf_slot >= 0 && !mid_sliced_mm && bulk_srpf_streak >= bulk_quantum && rr_next_bulk_cand >= 0) {
                         pre_rr_start       = rr_next_bulk_cand;
@@ -7303,7 +7337,7 @@ private:
                         const int32_t eff_n_past_slot = slot.prompt.n_tokens() + std::max<int32_t>(0, slot.mtmd_chunk_row_off);
                         int32_t dyn_cap = compute_mixed_prefill_step_cap(
                             slot, eff_n_past_slot, n_ubatch, max_mixed_chunk_cfg,
-                            heavy_prefill_backlog, slot_is_inter);
+                            heavy_prefill_backlog, slot_is_inter, eff_cold_age_boost_s);
                         const int32_t rem_all = std::max<int32_t>(0, slot.task->n_tokens() - eff_n_past_slot);
                         if (slot_is_inter) {
                             const int32_t warm_delta_floor = (rem_all <= 8192) ? 512 : 384;
@@ -9214,7 +9248,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
         // to be sent immediately
         json first_result_json = first_result->to_json();
         if (first_result_json == nullptr) {
-            res->data = ""; // simply send HTTP headers and status code
+            res->data = ": keep-alive\n\n"; // flush HTTP 200 SSE headers + initial heartbeat comment (#1311(a))
         } else if (res_type == TASK_RESPONSE_TYPE_ANTHROPIC) {
             res->data = format_anthropic_sse(first_result_json);
         } else if (res_type == TASK_RESPONSE_TYPE_OAI_RESP) {
@@ -9288,7 +9322,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
                 if (timeout) {
                     // some clients may time out (e.g. undici) will time out if no data is received for a while, so we need to send a ping to keep the connection alive
                     SRV_DBG("%s", "sending SSE ping\n");
-                    output = ":\n\n";
+                    output = ": keep-alive\n\n";
                     return true;
                 }
 

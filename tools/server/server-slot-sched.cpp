@@ -1043,7 +1043,13 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
             SLT_TRC(slot, " - checking sim = %.3f (%zu/%zu) > %.3f, keep = %.3f, lost = %zu\n",
                     f_sim_cur, lcp_len, task_len, slot_prompt_similarity, f_keep_cur, lost_len);
 
-            if (f_sim_cur <= slot_prompt_similarity) {
+            // #1311(c) Absolute-LCP slot reuse: lcp_len >= 2048 overrides f_sim_cur <= slot_prompt_similarity
+            // when resuming a partial prefill or continuing the same session in-place (f_keep_cur >= 0.90f || lost_len <= 1024),
+            // or when all slots are occupied (!has_empty_free_slot, still subject to anti-hijack guards below),
+            // while keeping brand-new sibling tabs routed to empty slots via zero-copy prefix donation!
+            const bool allow_abs_lcp_reuse = (lcp_len >= 2048) &&
+                (!has_empty_free_slot || f_keep_cur >= 0.90f || lost_len <= 1024);
+            if (f_sim_cur <= slot_prompt_similarity && !allow_abs_lcp_reuse) {
                 continue;
             }
 
